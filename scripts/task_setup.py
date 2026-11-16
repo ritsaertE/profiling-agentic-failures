@@ -17,8 +17,8 @@ from datasets import load_dataset
 
 INSTANCE_IDS = [
     "django__django-11099",
-    "sympy__sympy-18087",
-    "django__django-11019",
+    #"sympy__sympy-18087",
+    #"django__django-11019",
 ]
 
 REPO_URLS = {
@@ -169,7 +169,7 @@ def setup_providing_args():
 
 
 def main():
-    setup_providing_args()
+    # setup_providing_args()
     print("loading SWE-bench Lite ...")
     ds = load_dataset("princeton-nlp/SWE-bench_Lite", split="test")
     by_id = {row["instance_id"]: row for row in ds}

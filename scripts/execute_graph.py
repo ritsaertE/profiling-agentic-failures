@@ -3,6 +3,8 @@
 Usage:
   python scripts/execute_graph.py graphs/rendered/<graph>.json --agent haiku --mock
   python scripts/execute_graph.py graphs/rendered/<graph>.json --agent opus
+  python scripts/execute_graph.py graphs/rendered/<graph>.json --agent opencode
+  python scripts/execute_graph.py graphs/rendered/<graph>.json --agent deepseek
 
 Artifacts per run, under runs/<graph>--agent-<model>[--mock]/ :
   trace.json    per-node record: reads (with version writer), missing deps,
@@ -26,8 +28,13 @@ from langgraph.graph import StateGraph, START, END
 
 ROOT = Path(__file__).resolve().parent.parent
 MODELS = {"opus": "claude-opus-4-8", "haiku": "claude-haiku-4-5"}
-# USD per MTok: (input, output); cache reads billed at 10% of input
-RATES = {"opus": (5.0, 25.0), "haiku": (1.0, 5.0)}
+# Added opencode model, edit from original code
+OPENAI_COMPAT_MODELS = {
+    "opencode": ("https://opencode.ai/zen/v1", "OPENCODE_API_KEY",
+                 "deepseek-v4.1-flash"),
+}
+RATES = {"opus": (5.0, 25.0, 0.5), "haiku": (1.0, 5.0, 0.1),
+         "opencode": (0.30, 1.20, 0.006)}
 MAX_TOKENS = 32000
 
 FILE_BLOCK = re.compile(r"===FILE: (.*?)===\n(.*?)===END===", re.DOTALL)
@@ -115,7 +122,8 @@ def make_node(spec, task_context, agent, mock, is_final, run_dir):
                 text = f"[mock analysis from {spec['id']}]"
             usage["input_tokens"] = (len(task_context) + len(user)) // 4
             usage["output_tokens"] = len(text) // 4
-        else:
+        #Original code, for anthropic models
+        elif agent in MODELS:
             import anthropic
             client = anthropic.Anthropic()
             try:
@@ -134,6 +142,37 @@ def make_node(spec, task_context, agent, mock, is_final, run_dir):
                     resp.usage, "cache_read_input_tokens", 0) or 0
             except Exception as e:  # node error, graph continues
                 text, status, error = "", "failure", repr(e)
+        #New code: deepseek model through opencode
+        else:
+            import os
+            from openai import OpenAI
+            base_url, key_env, model = OPENAI_COMPAT_MODELS[agent]
+            try:
+                client = OpenAI(base_url=base_url, api_key=os.environ[key_env])
+                stream = client.chat.completions.create(
+                    model=model,
+                    max_tokens=MAX_TOKENS,
+                    messages=[{"role": "system", "content": task_context},
+                              {"role": "user", "content": user}],
+                    stream=True,
+                    stream_options={"include_usage": True},
+                )
+                chunks, final_usage = [], None
+                for chunk in stream:
+                    if chunk.usage:
+                        final_usage = chunk.usage
+                    if chunk.choices and chunk.choices[0].delta.content:
+                        chunks.append(chunk.choices[0].delta.content)
+                text = "".join(chunks)
+                if final_usage:
+                    details = getattr(final_usage, "prompt_tokens_details", None)
+                    cached = (getattr(final_usage, "prompt_cache_hit_tokens", None)
+                              or getattr(details, "cached_tokens", None) or 0)
+                    usage["input_tokens"] = final_usage.prompt_tokens - cached
+                    usage["output_tokens"] = final_usage.completion_tokens
+                    usage["cache_read"] = cached
+            except Exception as e:  # node error, graph continues
+                text, status, error = "", "failure", repr(e)
         writes_update = {}
         if spec["writes"] and status == "success" and not is_final:
             found = {p: c for p, c in FILE_BLOCK.findall(text)}
@@ -145,9 +184,9 @@ def make_node(spec, task_context, agent, mock, is_final, run_dir):
                 error = "declared writes but no parseable FILE blocks in output"
         (run_dir / "nodes").mkdir(exist_ok=True, parents=True)
         wtext(run_dir / "nodes" / f"{spec['id']}.txt", text)
-        inp, out = RATES[agent]
+        inp, out, cache = RATES[agent]
         cost = (usage["input_tokens"] * inp + usage["output_tokens"] * out
-                + usage["cache_read"] * inp * 0.1) / 1e6
+                + usage["cache_read"] * cache) / 1e6
         record = {
             "node": spec["id"], "wall_s": round(time.time() - t0, 2),
             "reads": reads_meta, "missing_deps": missing,
@@ -220,7 +259,8 @@ def build_graph(graph_spec, task_context, agent, mock, run_dir):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("graph", type=Path)
-    ap.add_argument("--agent", choices=list(MODELS), required=True)
+    ap.add_argument("--agent", choices=list(MODELS) + list(OPENAI_COMPAT_MODELS),
+                    required=True)
     ap.add_argument("--mock", action="store_true")
     ap.add_argument("--tag", default="",
                     help="suffix for the run dir, e.g. rep1..rep10")
