@@ -1,9 +1,7 @@
-"""Render each harness decomposition into three execution topologies and
-inject Mermaid diagrams into docs/experiment.md.
+"""Render each harness decomposition into three execution topologies.
 
 Inputs:  graphs/<task>.<model>.decomp.txt   (raw Workbench output)
 Outputs: graphs/rendered/<task>.<model>.<topology>.json  (executable graph)
-         graphs/rendered/<task>.<model>.<topology>.mmd   (Mermaid source)
          docs/experiment.md                               (diagrams injected
          between the TOPOLOGIES markers)
 

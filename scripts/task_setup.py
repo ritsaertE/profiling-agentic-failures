@@ -16,8 +16,8 @@ from pathlib import Path
 from datasets import load_dataset
 
 INSTANCE_IDS = [
-    "django__django-11099",
-    #"sympy__sympy-18087",
+    #"django__django-11099",
+    "sympy__sympy-18087",
     #"django__django-11019",
 ]
 

@@ -35,7 +35,7 @@ OPENAI_COMPAT_MODELS = {
 }
 RATES = {"opus": (5.0, 25.0, 0.5), "haiku": (1.0, 5.0, 0.1),
          "opencode": (0.30, 1.20, 0.006)}
-MAX_TOKENS = 32000
+MAX_TOKENS = 48000
 
 FILE_BLOCK = re.compile(r"===FILE: (.*?)===\n(.*?)===END===", re.DOTALL)
 
