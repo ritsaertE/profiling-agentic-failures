@@ -17,8 +17,9 @@ from datasets import load_dataset
 
 INSTANCE_IDS = [
     #"django__django-11099",
-    "sympy__sympy-18087",
+    #"sympy__sympy-18087",
     #"django__django-11019",
+    "django__django-16100"
 ]
 
 REPO_URLS = {
@@ -170,13 +171,13 @@ def setup_providing_args():
 
 def main():
     # setup_providing_args()
-    print("loading SWE-bench Lite ...")
-    ds = load_dataset("princeton-nlp/SWE-bench_Lite", split="test")
+    print("loading SWE-bench ...")
+    ds = load_dataset("princeton-nlp/SWE-bench", split="test")
     by_id = {row["instance_id"]: row for row in ds}
 
     for iid in INSTANCE_IDS:
         if iid not in by_id:
-            sys.exit(f"instance {iid} not found in SWE-bench Lite")
+            sys.exit(f"instance {iid} not found in SWE-bench")
         row = by_id[iid]
         tdir = TASKS_DIR / iid
         repo_dir = tdir / "repo"
