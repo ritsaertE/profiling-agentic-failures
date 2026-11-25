@@ -1,0 +1,98 @@
+Imports: `django/contrib/admin/options.py` already contains:
+
+```python
+from django.db import models, router, transaction
+```
+
+So `transaction` and `router` are available; no import change is needed.
+
+Current POST/list-editable block in `ModelAdmin.changelist_view()`:
+
+```python
+        # Handle POSTed bulk-edit data.
+        if request.method == "POST" and cl.list_editable and "_save" in request.POST:
+            if not self.has_change_permission(request):
+                raise PermissionDenied
+            FormSet = self.get_changelist_formset(request)
+            modified_objects = self._get_list_editable_queryset(
+                request, FormSet.get_default_prefix()
+            )
+            formset = cl.formset = FormSet(
+                request.POST, request.FILES, queryset=modified_objects
+            )
+            if formset.is_valid():
+                changecount = 0
+                for form in formset.forms:
+                    if form.has_changed():
+                        obj = self.save_form(request, form, change=True)
+                        self.save_model(request, obj, form, change=True)
+                        self.save_related(request, form, formsets=[], change=True)
+                        change_msg = self.construct_change_message(request, form, None)
+                        self.log_change(request, obj, change_msg)
+                        changecount += 1
+
+                if changecount:
+                    msg = ngettext(
+                        "%(count)s %(name)s was changed successfully.",
+                        "%(count)s %(name)s were changed successfully.",
+                        changecount,
+                    ) % {
+                        "count": changecount,
+                        "name": model_ngettext(self.opts, changecount),
+                    }
+                    self.message_user(request, msg, messages.SUCCESS)
+
+                return HttpResponseRedirect(request.get_full_path())
+```
+
+There is no `except ValidationError` in this branch itself. The only relevant `except ValidationError` is inside `_get_list_editable_queryset()`, called immediately before the formset is constructed. To keep that helper outside the `atomic()` block, leave its call:
+
+```python
+            modified_objects = self._get_list_editable_queryset(
+                request, FormSet.get_default_prefix()
+            )
+```
+
+outside the `with`, and begin the atomic block at the formset construction.
+
+Replacement indentation: add one level of indentation to every line from `formset = cl.formset = FormSet(` through `return HttpResponseRedirect(request.get_full_path())`, and insert the `with` immediately before the formset construction:
+
+```python
+            FormSet = self.get_changelist_formset(request)
+            modified_objects = self._get_list_editable_queryset(
+                request, FormSet.get_default_prefix()
+            )
+            with transaction.atomic(using=router.db_for_write(self.model)):
+                formset = cl.formset = FormSet(
+                    request.POST, request.FILES, queryset=modified_objects
+                )
+                if formset.is_valid():
+                    changecount = 0
+                    for form in formset.forms:
+                        if form.has_changed():
+                            obj = self.save_form(request, form, change=True)
+                            self.save_model(request, obj, form, change=True)
+                            self.save_related(
+                                request, form, formsets=[], change=True
+                            )
+                            change_msg = self.construct_change_message(
+                                request, form, None
+                            )
+                            self.log_change(request, obj, change_msg)
+                            changecount += 1
+
+                    if changecount:
+                        msg = ngettext(
+                            "%(count)s %(name)s was changed successfully.",
+                            "%(count)s %(name)s were changed successfully.",
+                            changecount,
+                        ) % {
+                            "count": changecount,
+                            "name": model_ngettext(self.opts, changecount),
+                        }
+                        self.message_user(request, msg, messages.SUCCESS)
+
+                    return HttpResponseRedirect(request.get_full_path())
+```
+
+The `with` line itself should sit at the same indentation as the current `formset = ...` line, i.e. 12 spaces inside the POST branch. The `except ValidationError` inside `_get_list_editable_queryset()` remains lexically and operationally outside the atomic block because that helper call executes before entering the `with`. If the formset is invalid, no redirect or database write occurs and execution falls through to the normal changelist rendering path.
