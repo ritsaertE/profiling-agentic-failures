@@ -154,16 +154,6 @@ def test_issue_3210():
         ]
 
 
-def test_issue_18087():
-    x = Symbol('x')
-    expr = cos(x) + sqrt(sin(x)**2)
-    assert trigsimp(expr) == expr
-    assert trigsimp(expr) != cos(x) + sin(x)
-
-    xr = Symbol('xr', real=True)
-    assert trigsimp(cos(xr) + sqrt(sin(xr)**2)) == cos(xr) + Abs(sin(xr))
-
-
 def test_trigsimp_issues():
     a, x, y = symbols('a x y')
 
@@ -208,6 +198,18 @@ def test_trigsimp_issues():
     assert trigsimp(1).is_Integer
 
     assert trigsimp(-sin(x)**4 - 2*sin(x)**2*cos(x)**2 - cos(x)**4) == -1
+
+
+def test_issue_18087():
+    # sqrt(sin(x)**2) is not sin(x) for general complex x
+    x = Symbol('x')
+    assert trigsimp(cos(x) + sqrt(sin(x)**2)) == \
+        cos(x) + sqrt(sin(x)**2)
+
+    # with a real symbol, sqrt(sin(xr)**2) is Abs(sin(xr))
+    xr = Symbol('xr', real=True)
+    assert trigsimp(cos(xr) + sqrt(sin(xr)**2)) == \
+        cos(xr) + Abs(sin(xr))
 
 
 def test_trigsimp_issue_2515():

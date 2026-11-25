@@ -17,7 +17,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 GRAPHS = ROOT / "graphs"
 RENDERED = GRAPHS / "rendered"
-DOC = ROOT / "docs" / "experiment.md"
 
 # every graphs/<task>.<label>.decomp.txt is rendered; label is the harness
 # model for generated decompositions, or a probe name for constructed ones
@@ -214,30 +213,6 @@ def main():
             jpath = RENDERED / f"{task}.{model}.{topo}.json"
             jpath.write_text(
                 json.dumps(out, indent=2), encoding="utf-8")
-            """
-            This was mermaid graph creation from the original code, removed in this repo:
-            mmd = mermaid(decomp, topo, waves)
-                        (RENDERED / f"{task}.{model}.{topo}.mmd").write_text(
-                            mmd, encoding="utf-8")
-                        if topo in doc_topos:
-                            width = max(len(w) for w in waves)
-                            sections[phase].append(
-                                f"**{topo}** - {len(waves)} waves, max width {width}\n\n"
-                                f"```mermaid\n{mmd}\n```\n")
-            """
-            
-    doc = DOC.read_text(encoding="utf-8")
-    for begin, end, secs in ((BEGIN, END, sections[1]),
-                             (BEGIN2, END2, sections[2])):
-        block = begin + "\n\n" + "\n".join(secs) + "\n" + end
-        if begin not in doc or end not in doc:
-            sys.exit(f"experiment.md is missing the {begin} markers")
-        doc = re.sub(re.escape(begin) + r".*?" + re.escape(end), block,
-                     doc, flags=re.DOTALL)
-    DOC.write_text(doc, encoding="utf-8")
-    print(f"wrote {len(DECOMPS) * len(TOPOLOGIES)} rendered graphs, "
-          f"updated {DOC.relative_to(ROOT)}")
-
 
 if __name__ == "__main__":
     main()
