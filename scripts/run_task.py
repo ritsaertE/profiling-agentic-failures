@@ -48,6 +48,12 @@ decomposition; they are correlates, not proven causes):
   lost_update          a file written by one node was overwritten by another
                        (trace overwrite_events, WAW)
   write_missing        the node declared writes but did not write them all
+  undeclared_writes    the node emitted FILE blocks for files outside its
+                       declared writes; the executor drops these, so they
+                       never reach the workspace (nodes.csv also lists
+                       attempted_writes: every FILE block path). Taken from
+                       trace.json, or recomputed from nodes/<id>.txt for runs
+                       made before execute_graph recorded it
   hit_token_limit      output_tokens >= the current MAX_TOKENS
                        (execute_graph does not record finish_reason, so a
                        truncation under an older, lower limit is not seen)
@@ -86,6 +92,9 @@ GRAPHS = ROOT / "graphs"
 RENDERED = GRAPHS / "rendered"
 RUNS = ROOT / "runs"
 ANALYSIS = ROOT / "analysis"
+# same pattern as execute_graph.FILE_BLOCK (not imported: that module needs
+# langgraph); used to recompute attempted writes for older runs
+FILE_BLOCK = re.compile(r"===FILE: (.*?)===\n(.*?)===END===", re.DOTALL)
 PLOGS = ANALYSIS / "pipeline_logs"
 STAMP = datetime.now().strftime("%Y%m%d-%H%M%S")
 
@@ -322,7 +331,7 @@ def node_signals(graph: dict, trace: dict, max_tokens: int,
                 undeclared.append(f"{p}<-{w}")
         declared = s.get("writes", []) if nid != graph["final_node"] else []
         written = rec.get("files_written", [])
-        unterminated, empty = False, False
+        unterminated, empty, txt = False, False, None
         try:
             txt = (run_dir / "nodes" / f"{nid}.txt").read_text(
                 encoding="utf-8", errors="replace")
@@ -330,6 +339,19 @@ def node_signals(graph: dict, trace: dict, max_tokens: int,
             empty = not txt.strip() and rec.get("output_tokens", 0) > 0
         except OSError:
             pass
+        # writes outside the plan: recorded by execute_graph since it stores
+        # attempted_writes; for older traces recomputed the same way from the
+        # node's raw output (successful non-final nodes only, as there)
+        if "attempted_writes" in rec:
+            attempted = rec["attempted_writes"]
+        elif (txt is not None and rec.get("status") == "success"
+              and nid != graph["final_node"]):
+            attempted = sorted({p for p, _ in FILE_BLOCK.findall(txt)})
+        else:
+            attempted = []
+        undeclared = rec.get("undeclared_writes",
+                             [p for p in attempted
+                              if p not in s.get("writes", [])])
         out[nid] = {
             "wave": wave.get(nid),
             "is_final": nid == graph["final_node"],
@@ -347,6 +369,8 @@ def node_signals(graph: dict, trace: dict, max_tokens: int,
             "hit_token_limit": rec.get("output_tokens", 0) >= max_tokens,
             "output_unterminated": unterminated,
             "empty_output": empty,
+            "attempted_writes": attempted,
+            "undeclared_writes": undeclared,
         }
     return out
 

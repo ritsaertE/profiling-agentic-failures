@@ -12,6 +12,8 @@ Artifacts per run, under runs/<graph>--agent-<model>[--mock]/ :
   patch.diff    raw output of the final node
   nodes/<id>.txt  raw output of every node
   files_after/  workspace state at end of run
+  undeclared_writes/<id>/<path>  contents of FILE blocks a node emitted for
+                files outside its declared writes (recorded, never applied)
 """
 
 import argparse
@@ -174,6 +176,23 @@ def make_node(spec, task_context, agent, mock, is_final, run_dir):
             except Exception as e:  # node error, graph continues
                 text, status, error = "", "failure", repr(e)
         writes_update = {}
+        # Edit from original code: record every FILE block a (non-final) node
+        # emitted, including paths outside its declared writes. Those are
+        # still dropped from the workspace as before; they are only recorded
+        # (trace: attempted_writes / undeclared_writes, contents under
+        # undeclared_writes/<id>/), so execution is unchanged.
+        attempted, undeclared = [], []
+        if status == "success" and not is_final:
+            emitted = {p: c for p, c in FILE_BLOCK.findall(text)}
+            attempted = sorted(emitted)
+            undeclared = [p for p in attempted if p not in spec["writes"]]
+            for p in undeclared:
+                rel = Path(p.strip())
+                if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+                    continue  # unsafe path: listed in the trace, not saved
+                dest = run_dir / "undeclared_writes" / spec["id"] / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                wtext(dest, emitted[p])
         if spec["writes"] and status == "success" and not is_final:
             found = {p: c for p, c in FILE_BLOCK.findall(text)}
             for p in spec["writes"]:
@@ -196,6 +215,8 @@ def make_node(spec, task_context, agent, mock, is_final, run_dir):
             "cost_usd": round(cost, 5),
             "status": status, "error": error,
             "files_written": sorted(writes_update),
+            "attempted_writes": attempted,    # edit: all FILE block paths
+            "undeclared_writes": undeclared,  # edit: attempted, not declared
         }
         return {"files": writes_update,
                 "node_outputs": {spec["id"]: {"text": text, "status": status}},
