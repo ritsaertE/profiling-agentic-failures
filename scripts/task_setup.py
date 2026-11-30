@@ -5,7 +5,13 @@ The context file is the single source of truth fed to every harness model and
 every executor node. The gold patch and test patch are stored separately under
 tasks/<id>/gold/ and must never enter any model context.
 
-Usage:  python scripts/task_setup.py
+After cloning, each task's official SWE-bench evaluation setup (Docker image
++ eval.sh) is fetched and checked against the gold patch (scripts/task_env.py;
+needs Docker Desktop running).
+
+Usage:  python scripts/task_setup.py                  # the INSTANCE_IDS below
+        python scripts/task_setup.py <instance_id> ...
+        python scripts/task_setup.py ... --no-env       # skip the Docker check
 """
 
 import json
@@ -14,6 +20,8 @@ import sys
 from pathlib import Path
 
 from datasets import load_dataset
+
+import task_env
 
 INSTANCE_IDS = [
     #"django__django-11099",
@@ -49,10 +57,10 @@ def wtext(path, text):
 
 # ---- authored task for the paper's Figure 1 (providing_args removal) ----
 # Not a SWE-bench instance. Same repo and base commit as django-11019, so the
-# clone is taken from the local 11019 checkout when present (no network) and
-# the .venv38 grading environment applies unchanged. The "gold" artifacts are
-# authored: the test patch is a marker file creation (nothing to exclude from
-# the mechanical diff - the shared test fixture the probe writes must stay
+# clone is taken from the local 11019 checkout when present (no network).
+# The "gold" artifacts are authored: the test patch is a marker file
+# creation (nothing to exclude from the mechanical diff - the shared test
+# fixture the probe writes must stay
 # graded), and the FAIL_TO_PASS list holds six real regression tests that
 # pass at the base commit and gate the composed refactor.
 
@@ -170,12 +178,16 @@ def setup_providing_args():
 
 
 def main():
+    task_env.ensure_utf8_mode()
+    args = sys.argv[1:]
+    build_envs = "--no-env" not in args
+    instance_ids = [a for a in args if not a.startswith("--")] or INSTANCE_IDS
     # setup_providing_args()
     print("loading SWE-bench ...")
     ds = load_dataset("princeton-nlp/SWE-bench", split="test")
     by_id = {row["instance_id"]: row for row in ds}
 
-    for iid in INSTANCE_IDS:
+    for iid in instance_ids:
         if iid not in by_id:
             sys.exit(f"instance {iid} not found in SWE-bench")
         row = by_id[iid]
@@ -192,7 +204,6 @@ def main():
         sh(["git", "clean", "-fdx"], cwd=repo_dir)
 
         # gold artifacts: for grading reference only, never model-visible
-        wtext(gold_dir / "patch.diff", row["patch"])
         wtext(gold_dir / "test_patch.diff", row["test_patch"])
         wtext(gold_dir / "tests.json", json.dumps(
                 {
@@ -239,6 +250,12 @@ def main():
             encoding="utf-8",
         )
         print(f"  {iid}: repo ready, context {len(context)} chars")
+
+        if build_envs:
+            try:
+                task_env.setup(iid, log=lambda m: print(f"  {m}"))
+            except task_env.EnvError as e:
+                print(f"  {iid}: EVALUATION SETUP NOT CHECKED: {e}")
 
     print("done. Read both task_context.md files now and verify the problem "
           "statements match the selection rationale before generating graphs.")

@@ -25,51 +25,32 @@ dropped: resolved and test_frac replace it. Raw artifacts are never
 modified; the mechanical diff is saved as patch.mechanical.diff and the
 repaired emitted diff as patch.normalized.diff (repairs logged).
 
+Stage 4 is SWE-bench's own evaluation (task_env.evaluate): the patch is
+applied in the task's official Docker image, the task's eval.sh applies the
+gold test patch and runs the tests, SWE-bench's log parser reads the result.
+resolved = every FAIL_TO_PASS test passes (this project's definition);
+swebench_resolved additionally requires every PASS_TO_PASS test to pass.
+Each row records env_status (valid / INVALID / unchecked): INVALID means the
+gold patch itself does not pass in that setup, so the row's test results say
+nothing about the agents. Needs Docker Desktop running.
+
 Usage:
   python scripts/grade.py                          # all non-mock runs
-  python scripts/grade.py --python C:\\py38\\python.exe   # + stage-4 test runs
+  python scripts/grade.py --runs <run_dir> ...     # selected runs
+  python scripts/grade.py --no-tests               # stages 0-3 only (no Docker)
 """
 
 import argparse
 import json
-import os
 import re
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
+import task_env
+
 ROOT = Path(__file__).resolve().parent.parent
 RUNS = ROOT / "runs"
-
-# pytest repos list bare test names in FAIL_TO_PASS; map name -> file.
-# django-style repos need no mapping (ids carry the module path).
-PYTEST_F2P_FILES = {
-    "sympy__sympy-18087": {
-        "test_Factors": "sympy/core/tests/test_exprtools.py",
-        "test_fu": "sympy/simplify/tests/test_fu.py",
-    },
-}
-
-
-def f2p_commands(task: str):
-    """[(test_id, argv)] - one interpreter invocation per FAIL_TO_PASS test,
-    so each test yields its own pass/fail via the return code."""
-    ids = json.loads((ROOT / "tasks" / task / "gold" / "tests.json")
-                     .read_text(encoding="utf-8"))["FAIL_TO_PASS"]
-    cmds = []
-    if task.startswith("django__"):
-        for tid in ids:
-            m = re.match(r"(\S+) \((\S+)\)", tid)
-            target = f"{m.group(2)}.{m.group(1)}" if m else tid
-            cmds.append((tid, ["tests/runtests.py", target,
-                               "--parallel", "1"]))
-        return cmds
-    files = PYTEST_F2P_FILES[task]
-    for tid in ids:
-        cmds.append((tid, ["-m", "pytest", f"{files[tid]}::{tid}",
-                           "-p", "no:cacheprovider", "-q"]))
-    return cmds
 
 # (regex on the patch text, minimum count). content = mean of min(1, n/min).
 RUBRICS = {
@@ -175,8 +156,8 @@ def mechanical_diff(run_dir: Path, task: str):
             sh(["git", "worktree", "prune"], cwd=repo)
 
 
-def ladder(task: str, patch_path: Path, python_exe, run_dir: Path,
-           label: str) -> dict:
+def ladder(task: str, patch_path: Path, run_dir: Path,
+           label: str, run_tests: bool = True) -> dict:
     """Run one patch file up the stage ladder. patch_path must exist."""
     repo = ROOT / "tasks" / task / "repo"
     gold_tests = ROOT / "tasks" / task / "gold" / "test_patch.diff"
@@ -203,27 +184,47 @@ def ladder(task: str, patch_path: Path, python_exe, run_dir: Path,
                 if r.returncode == 0:
                     row["test_patch_applies"] = True
                     row["stage"] = 3
-                    if python_exe:
-                        results, logs = [], []
-                        for tid, argv in f2p_commands(task):
-                            r = sh([python_exe] + argv, cwd=wt,
-                                   env={**os.environ, "PYTHONPATH": str(wt)})
-                            ok = r.returncode == 0
-                            results.append((tid, ok))
-                            logs.append(f"===== {tid}: "
-                                        f"{'PASS' if ok else 'FAIL'} =====\n"
-                                        + r.stdout
-                                        + "\n--- stderr ---\n" + r.stderr)
-                        passed = sum(1 for _, ok in results if ok)
-                        total = len(results)
-                        row["f2p_pass"], row["f2p_total"] = passed, total
-                        row["test_frac"] = round(passed / total, 3) if total else 0.0
-                        row["resolved"] = total > 0 and passed == total
-                        row["tests"] = f"{passed}/{total}"
-                        wtext(run_dir / f"test_output.{label}.txt",
-                              "\n\n".join(logs))
-                        if row["resolved"]:
-                            row["stage"] = 4
+                    if run_tests:
+                        # SWE-bench's own evaluation: the task's official
+                        # image, its eval.sh (applies the gold test patch,
+                        # runs the tests) and its log parser
+                        try:
+                            out = task_env.evaluate(
+                                task, patch_path.read_text(encoding="utf-8"),
+                                label)
+                        except task_env.EnvError as e:
+                            row["tests"] = f"env error: {e}"
+                            out = None
+                        if out is not None:
+                            f2p = task_env.f2p_list(task)
+                            ok = set(out["f2p_pass"])
+                            passed, total = len(ok), len(f2p)
+                            row["f2p_pass"], row["f2p_total"] = passed, total
+                            row["test_frac"] = (round(passed / total, 3)
+                                                if total else 0.0)
+                            row["resolved"] = total > 0 and passed == total
+                            row["tests"] = f"{passed}/{total}"
+                            row["p2p_pass"] = len(out["p2p_pass"])
+                            row["p2p_total"] = (len(out["p2p_pass"])
+                                                + len(out["p2p_fail"]))
+                            row["swebench_resolved"] = out["swebench_resolved"]
+                            row["eval_log"] = out["log_dir"]
+                            if out.get("infra_failure") or out.get(
+                                    "no_test_output"):
+                                row["tests"] += " (no test output)"
+                            summary = "\n".join(
+                                f"{'PASS' if t in ok else 'FAIL'}  {t}"
+                                for t in f2p)
+                            body = ""
+                            if out.get("test_output"):
+                                body = (ROOT / out["test_output"]).read_text(
+                                    encoding="utf-8", errors="replace")
+                            wtext(run_dir / f"test_output.{label}.txt",
+                                  "===== FAIL_TO_PASS =====\n" + summary
+                                  + f"\n\n(log: {out['log_dir']})\n\n"
+                                  + body)
+                            if row["resolved"]:
+                                row["stage"] = 4
                 else:
                     row["apply_error"] = r.stderr.strip()[:200]
             else:
@@ -234,7 +235,7 @@ def ladder(task: str, patch_path: Path, python_exe, run_dir: Path,
     return row
 
 
-def grade_run(run_dir: Path, python_exe):
+def grade_run(run_dir: Path, run_tests: bool = True):
     task = run_dir.name.split(".")[0]
     row = {"run": run_dir.name, "task": task}
 
@@ -248,7 +249,7 @@ def grade_run(run_dir: Path, python_exe):
     else:
         mech_path = run_dir / "patch.mechanical.diff"
         wtext(mech_path, diff_text)
-        mech = ladder(task, mech_path, python_exe, run_dir, "mechanical")
+        mech = ladder(task, mech_path, run_dir, "mechanical", run_tests)
     row.update(mech)
     row["excluded_gold_test_files"] = excluded
 
@@ -263,16 +264,21 @@ def grade_run(run_dir: Path, python_exe):
     else:
         norm_path = run_dir / "patch.normalized.diff"
         wtext(norm_path, normalize(raw_path.read_text(encoding="utf-8")))
-        row["emitted"] = ladder(task, norm_path, python_exe, run_dir,
-                                "emitted")
+        row["emitted"] = ladder(task, norm_path, run_dir, "emitted",
+                                run_tests)
+    if run_tests:
+        row["env_status"] = task_env.status(task)
     return row
 
 
 def main():
+    task_env.ensure_utf8_mode()
     ap = argparse.ArgumentParser()
-    ap.add_argument("--python", default=None)
     ap.add_argument("--runs", nargs="*", default=None)
+    ap.add_argument("--no-tests", action="store_true",
+                    help="skip the test runs (stages 0-3 only)")
     args = ap.parse_args()
+    run_tests = not args.no_tests
 
     for task_dir in (ROOT / "tasks").iterdir():
         repo = task_dir / "repo"
@@ -295,10 +301,19 @@ def main():
         # since-deleted runs are dropped
         merged = {k: v for k, v in merged.items()
                   if k in {d.name for d in dirs}}
+    if run_tests:
+        # every task's evaluation setup is checked once against the gold
+        # patch before its runs are graded (cached in tasks/<id>/env.json)
+        for task in sorted({d.name.split(".")[0] for d in dirs}):
+            try:
+                task_env.setup(task)
+            except task_env.EnvError as e:
+                print(f"{task}: ERROR: {e}")
+        print()
     rows = []
     for i, d in enumerate(dirs, 1):
         print(f"[{i}/{len(dirs)}] {d.name} ...", flush=True)
-        r = grade_run(d, args.python)
+        r = grade_run(d, run_tests)
         rows.append(r)
         merged[r["run"]] = r
         # incremental write: progress survives interruption
@@ -307,16 +322,19 @@ def main():
                                     indent=2), encoding="utf-8")
     w = max((len(r["run"]) for r in rows), default=10)
     print(f"{'run':<{w}}  {'ws':>2}  {'m.cont':>6}  {'m.f2p':>6}  "
-          f"{'m.res':>5}  {'e.stage':>7}  {'e.cont':>6}  {'e.f2p':>6}")
+          f"{'m.res':>5}  {'e.stage':>7}  {'e.cont':>6}  {'e.f2p':>6}  env")
     for r in rows:
         e = r["emitted"]
         ws = "y" if r["stage"] >= 3 else "n"
         print(f"{r['run']:<{w}}  {ws:>2}  {r['content']:>6}  "
               f"{r['tests']:>6}  {str(r['resolved']):>5}  "
-              f"{e['stage']:>7}  {e['content']:>6}  {e['tests']:>6}")
+              f"{e['stage']:>7}  {e['content']:>6}  {e['tests']:>6}  "
+              f"{r.get('env_status', '-')}")
     print("\nws = workspace diff exists; m.* = mechanical grade of "
           "files_after/ (primary); e.* = grade of the final node's "
-          "emitted diff (secondary). wrote runs/grades.json")
+          "emitted diff (secondary); env = gold check of the task's test "
+          "environment (INVALID: test results are not trustworthy). "
+          "wrote runs/grades.json")
 
 
 if __name__ == "__main__":
