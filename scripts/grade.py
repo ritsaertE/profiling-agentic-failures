@@ -30,9 +30,11 @@ applied in the task's official Docker image, the task's eval.sh applies the
 gold test patch and runs the tests, SWE-bench's log parser reads the result.
 resolved = every FAIL_TO_PASS test passes (this project's definition);
 swebench_resolved additionally requires every PASS_TO_PASS test to pass.
-Each row records env_status (valid / INVALID / unchecked): INVALID means the
-gold patch itself does not pass in that setup, so the row's test results say
-nothing about the agents. Needs Docker Desktop running.
+Each row records gold_check (valid / unchecked / "invalid: <reason>"), the
+task's gold check: "gold patch fails" means the environment does not
+reproduce the fix, so the row's test results say nothing about the agents;
+"F2P pass without fix" means some FAIL_TO_PASS tests do not depend on the
+fix, which inflates test_frac. Needs Docker Desktop running.
 
 Usage:
   python scripts/grade.py                          # all non-mock runs
@@ -267,7 +269,7 @@ def grade_run(run_dir: Path, run_tests: bool = True):
         row["emitted"] = ladder(task, norm_path, run_dir, "emitted",
                                 run_tests)
     if run_tests:
-        row["env_status"] = task_env.status(task)
+        row["gold_check"] = task_env.status(task)
     return row
 
 
@@ -322,18 +324,18 @@ def main():
                                     indent=2), encoding="utf-8")
     w = max((len(r["run"]) for r in rows), default=10)
     print(f"{'run':<{w}}  {'ws':>2}  {'m.cont':>6}  {'m.f2p':>6}  "
-          f"{'m.res':>5}  {'e.stage':>7}  {'e.cont':>6}  {'e.f2p':>6}  env")
+          f"{'m.res':>5}  {'e.stage':>7}  {'e.cont':>6}  {'e.f2p':>6}  gold_check")
     for r in rows:
         e = r["emitted"]
         ws = "y" if r["stage"] >= 3 else "n"
         print(f"{r['run']:<{w}}  {ws:>2}  {r['content']:>6}  "
               f"{r['tests']:>6}  {str(r['resolved']):>5}  "
               f"{e['stage']:>7}  {e['content']:>6}  {e['tests']:>6}  "
-              f"{r.get('env_status', '-')}")
+              f"{r.get('gold_check', '-')}")
     print("\nws = workspace diff exists; m.* = mechanical grade of "
           "files_after/ (primary); e.* = grade of the final node's "
-          "emitted diff (secondary); env = gold check of the task's test "
-          "environment (INVALID: test results are not trustworthy). "
+          "emitted diff (secondary); gold_check = gold check of the task's test "
+          "environment and test list (see grade.py docstring). "
           "wrote runs/grades.json")
 
 

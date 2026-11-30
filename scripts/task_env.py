@@ -363,10 +363,22 @@ def setup(iid: str, recheck=False, refetch=False, log=print) -> dict:
 
 
 def status(iid: str) -> str:
+    """The gold check in one value: "valid", "unchecked", or "invalid: ..."
+    naming every part that failed. The check covers the environment (the
+    gold patch applies and passes) and the task's test list (no
+    FAIL_TO_PASS test passes without a fix)."""
     m = load_manifest(iid)
     if not m or not m.get("validation"):
         return "unchecked"
-    return "valid" if m["validation"].get("valid") else "INVALID"
+    v = m["validation"]
+    if v.get("valid"):
+        return "valid"
+    why = []
+    if v.get("f2p_fail_with_gold"):
+        why.append(f"gold patch fails {len(v['f2p_fail_with_gold'])} F2P")
+    if v.get("f2p_pass_without_fix"):
+        why.append(f"{len(v['f2p_pass_without_fix'])} F2P pass without fix")
+    return "invalid: " + ("; ".join(why) or "gold patch did not apply")
 
 
 def f2p_list(iid: str) -> list:

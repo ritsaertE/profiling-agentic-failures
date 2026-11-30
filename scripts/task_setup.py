@@ -30,11 +30,6 @@ INSTANCE_IDS = [
     "django__django-16100"
 ]
 
-REPO_URLS = {
-    "django/django": "https://github.com/django/django.git",
-    "sympy/sympy": "https://github.com/sympy/sympy.git",
-}
-
 ROOT = Path(__file__).resolve().parent.parent
 TASKS_DIR = ROOT / "tasks"
 
@@ -55,9 +50,64 @@ def wtext(path, text):
         f.write(text)
 
 
+# ---- repository clones ----
+# A SWE-bench row's "repo" field is the GitHub owner/name, so no table of
+# URLs is needed. Before downloading, a clone of the same repository that
+# another task already has is reused: a local `git clone` needs no network
+# and hard-links the object files, so it costs almost no disk space.
+
+def github_url(repo: str) -> str:
+    return f"https://github.com/{repo}.git"
+
+
+def local_clone_of(repo: str, exclude: Path):
+    """tasks/<other>/repo of a task with the same repo, if there is one."""
+    for meta in sorted(TASKS_DIR.glob("*/meta.json")):
+        d = meta.parent / "repo"
+        if d == exclude or not (d / ".git").exists():
+            continue
+        try:
+            if json.loads(meta.read_text(encoding="utf-8")).get("repo") == repo:
+                return d
+        except ValueError:
+            continue
+    return None
+
+
+def has_commit(repo_dir: Path, commit: str) -> bool:
+    return subprocess.run(["git", "cat-file", "-e", f"{commit}^{{commit}}"],
+                          cwd=repo_dir, capture_output=True).returncode == 0
+
+
+def ensure_repo(repo: str, commit: str, repo_dir: Path):
+    """Make repo_dir a clone of `repo` that contains `commit`: keep an
+    existing clone, else clone another task's local copy, else GitHub;
+    fetch from GitHub only if the commit is still missing."""
+    url = github_url(repo)
+    if not (repo_dir / ".git").exists():
+        src = local_clone_of(repo, repo_dir)
+        if src is not None:
+            print(f"  cloning {repo} from the local copy in "
+                  f"{src.parent.name} (no download) ...")
+            sh(["git", "clone", "--no-checkout", str(src), str(repo_dir)])
+            sh(["git", "remote", "set-url", "origin", url], cwd=repo_dir)
+        else:
+            print(f"  cloning {repo} from {url} ...")
+            sh(["git", "clone", "--no-checkout", url, str(repo_dir)])
+    if not has_commit(repo_dir, commit):
+        print(f"  {commit[:12]} is not in the clone; fetching from {url} ...")
+        subprocess.run(["git", "fetch", url, "+refs/heads/*:refs/remotes/origin/*"],
+                       cwd=repo_dir, capture_output=True)
+        if not has_commit(repo_dir, commit):  # e.g. not on any branch
+            subprocess.run(["git", "fetch", url, commit], cwd=repo_dir,
+                           capture_output=True)
+        if not has_commit(repo_dir, commit):
+            sys.exit(f"commit {commit} of {repo} could not be fetched")
+
+
 # ---- authored task for the paper's Figure 1 (providing_args removal) ----
-# Not a SWE-bench instance. Same repo and base commit as django-11019, so the
-# clone is taken from the local 11019 checkout when present (no network).
+# Not a SWE-bench instance. Same repo and base commit as django-11019; the
+# clone is taken from any local django clone when present (no network).
 # The "gold" artifacts are authored: the test patch is a marker file
 # creation (nothing to exclude from the mechanical diff - the shared test
 # fixture the probe writes must stay
@@ -110,11 +160,7 @@ def setup_providing_args():
     gold_dir = tdir / "gold"
     gold_dir.mkdir(parents=True, exist_ok=True)
 
-    if not repo_dir.exists():
-        local = TASKS_DIR / "django__django-11019" / "repo"
-        src = str(local) if local.is_dir() else REPO_URLS["django/django"]
-        print(f"cloning django for {FIG1_ID} from {src} ...")
-        sh(["git", "clone", src, str(repo_dir)])
+    ensure_repo("django/django", FIG1_BASE, repo_dir)
     sh(["git", "config", "core.autocrlf", "false"], cwd=repo_dir)
     sh(["git", "config", "core.eol", "lf"], cwd=repo_dir)
     sh(["git", "checkout", "-f", FIG1_BASE], cwd=repo_dir)
@@ -196,10 +242,8 @@ def main():
         gold_dir = tdir / "gold"
         gold_dir.mkdir(parents=True, exist_ok=True)
 
-        # clone + checkout base commit
-        if not repo_dir.exists():
-            print(f"cloning {row['repo']} ...")
-            sh(["git", "clone", REPO_URLS[row["repo"]], str(repo_dir)])
+        # clone (or reuse a local clone) + checkout base commit
+        ensure_repo(row["repo"], row["base_commit"], repo_dir)
         sh(["git", "checkout", "-f", row["base_commit"]], cwd=repo_dir)
         sh(["git", "clean", "-fdx"], cwd=repo_dir)
 
