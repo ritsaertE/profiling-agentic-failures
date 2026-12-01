@@ -9,6 +9,10 @@ Usage:
 Artifacts per run, under runs/<graph>--agent-<model>[--mock]/ :
   trace.json    per-node record: reads (with version writer), missing deps,
                 tokens, cost, wall time, status
+                Edit from original code: also finish_reason (why the model
+                stopped: stop / length / ...), a sha1 of every read file
+                version (reads[].sha1) and start/end time relative to the
+                run start (started_s / finished_s)
   patch.diff    raw output of the final node
   nodes/<id>.txt  raw output of every node
   files_after/  workspace state at end of run
@@ -17,6 +21,7 @@ Artifacts per run, under runs/<graph>--agent-<model>[--mock]/ :
 """
 
 import argparse
+import hashlib
 import json
 import re
 import subprocess
@@ -47,6 +52,12 @@ def wtext(path: Path, text: str):
         f.write(text)
 
 OVERWRITE_EVENTS = []  # (path, prev_writer, new_writer)
+RUN_T0 = [0.0]  # edit: run start, for per-node started_s / finished_s
+
+
+def sha1(text: str) -> str:
+    # edit: identifies the exact file version a node read (Gap 2 analysis)
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
 
 
 def files_reducer(current: dict, update: dict) -> dict:
@@ -82,7 +93,8 @@ def build_worker_prompt(spec, state, task_context, is_final):
             parts.append(f"[file not found in workspace: {path}]")
             continue
         reads_meta.append({"path": path, "bytes": len(entry["content"]),
-                           "writer": entry["writer"]})
+                           "writer": entry["writer"],
+                           "sha1": sha1(entry["content"])})  # edit
         parts.append(f"=== CURRENT CONTENTS OF {path} ===\n{entry['content']}\n=== END OF {path} ===")
     for dep in spec["deps"]:
         out = state["node_outputs"].get(dep)
@@ -111,7 +123,12 @@ def make_node(spec, task_context, agent, mock, is_final, run_dir):
             spec, state, task_context, is_final)
         status, error = "success", None
         usage = {"input_tokens": 0, "output_tokens": 0, "cache_read": 0}
+        # edit: why the model stopped, as the API reports it (anthropic:
+        # end_turn / max_tokens / ...; openai-compatible: stop / length /
+        # ...). None if the call failed or the API did not report one.
+        finish_reason = None
         if mock:
+            finish_reason = "mock"
             if is_final:
                 text = "diff --git a/MOCK b/MOCK\n--- a/MOCK\n+++ b/MOCK\n"
             elif spec["writes"]:
@@ -138,6 +155,7 @@ def make_node(spec, task_context, agent, mock, is_final, run_dir):
                 ) as stream:
                     text = "".join(stream.text_stream)
                     resp = stream.get_final_message()
+                finish_reason = resp.stop_reason  # edit
                 usage["input_tokens"] = resp.usage.input_tokens
                 usage["output_tokens"] = resp.usage.output_tokens
                 usage["cache_read"] = getattr(
@@ -163,6 +181,8 @@ def make_node(spec, task_context, agent, mock, is_final, run_dir):
                 for chunk in stream:
                     if chunk.usage:
                         final_usage = chunk.usage
+                    if chunk.choices and chunk.choices[0].finish_reason:
+                        finish_reason = chunk.choices[0].finish_reason  # edit
                     if chunk.choices and chunk.choices[0].delta.content:
                         chunks.append(chunk.choices[0].delta.content)
                 text = "".join(chunks)
@@ -206,8 +226,12 @@ def make_node(spec, task_context, agent, mock, is_final, run_dir):
         inp, out, cache = RATES[agent]
         cost = (usage["input_tokens"] * inp + usage["output_tokens"] * out
                 + usage["cache_read"] * cache) / 1e6
+        t1 = time.time()
         record = {
-            "node": spec["id"], "wall_s": round(time.time() - t0, 2),
+            "node": spec["id"], "wall_s": round(t1 - t0, 2),
+            "started_s": round(t0 - RUN_T0[0], 2),   # edit
+            "finished_s": round(t1 - RUN_T0[0], 2),  # edit
+            "finish_reason": finish_reason,          # edit
             "reads": reads_meta, "missing_deps": missing,
             "input_tokens": usage["input_tokens"],
             "cache_read_tokens": usage["cache_read"],
@@ -310,6 +334,7 @@ def main():
     OVERWRITE_EVENTS.clear()
     app = build_graph(graph_spec, task_context, args.agent, args.mock, run_dir)
     t0 = time.time()
+    RUN_T0[0] = t0  # edit
     final_state = app.invoke(
         {"files": seed, "node_outputs": {}, "trace": []},
         config={"recursion_limit": 100})

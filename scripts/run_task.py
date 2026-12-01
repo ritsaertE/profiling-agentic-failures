@@ -19,7 +19,10 @@ Then the metrics of ALL runs in runs/ are (re)collected into analysis/:
               (mechanical / emitted) the outcome, F2P/P2P counts and the
               failing tests
   nodes.csv   one row per node per run: time, tokens, status, error, and
-              the node's coordination signals
+              the node's coordination signals; also start_s / end_s (newer
+              runs), reads (path<-writer), planned_reads, planned_writes
+  diff_pairs.csv  line similarity of the mechanical diffs of every pair of
+              runs of the same task (see "Diff metrics" below)
   tests.csv   one row per FAIL_TO_PASS test and per failing PASS_TO_PASS
               test, per run and deliverable, with an error excerpt from the
               test log when one can be found
@@ -54,15 +57,47 @@ decomposition; they are correlates, not proven causes):
                        attempted_writes: every FILE block path). Taken from
                        trace.json, or recomputed from nodes/<id>.txt for runs
                        made before execute_graph recorded it
-  hit_token_limit      output_tokens >= the current MAX_TOKENS
-                       (execute_graph does not record finish_reason, so a
-                       truncation under an older, lower limit is not seen)
+  finish_reason        why the model stopped (stop / length / end_turn /
+                       max_tokens / ...), as recorded by execute_graph;
+                       empty for runs made before it was recorded
+  hit_token_limit      finish_reason is length / max_tokens; for older runs
+                       without finish_reason: output_tokens >= the current
+                       MAX_TOKENS (a truncation under an older, lower limit
+                       is then not seen)
+  output_format        what the node's raw output looks like: file_blocks,
+                       file_blocks_unterminated (===FILE: without ===END===),
+                       malformed_file_blocks (a FILE marker the parser does
+                       not accept, e.g. a stray character), diff,
+                       fenced_diff (```diff), code_block, text, empty
+  no_file_blocks       tag: the node had to write files (declared writes,
+                       not the final node), its API call succeeded, but its
+                       output contains no parseable ===FILE=== block;
+                       output_format says what it produced instead
   output_unterminated  the node's output opens more ===FILE: blocks than it
                        closes with ===END=== (typically a truncated output)
   empty_output         the node returned no text although it used output
                        tokens (e.g. a reasoning model spent the whole budget
                        on hidden reasoning). Analysis nodes still count as
                        "success" in trace.json, so this is the only trace of it
+
+Diff metrics (scripts/diff_metrics.py; textual, from files_after/, node
+outputs and the gold patch, so ungraded runs get them too):
+  Gap 1 (runs.csv): changed_files (files of the mechanical diff),
+    mech_lines, gold_files, gold_file_recall,
+    gold_files_missed, extra_src_files, gold_line_recall,
+    gold_line_jaccard_src, and sim_to_sequential (all files),
+    sim_to_sequential_src (source files only), identical_to_sequential
+    (vs. the sequential run with the same task, planner, agent and tag).
+    diff_pairs.csv: line similarity of every pair of runs of a task.
+  Gap 2 (nodes.csv): stale_read_lines (path:lines the node missed),
+    stale_lines, premature_missed_bytes (size of the upstream outputs it
+    started without), patch_lines / patch_share (changed lines of the
+    mechanical diff this node originated), lost_lines (its changes missing
+    from the final file after an overwrite), read_hash_mismatch.
+  Gap 2 (runs.csv): stale_lines_total, premature_missed_bytes,
+    patch_authors, conflicted_patch_share (share of the mechanical diff
+    originated by nodes with a premature or stale read),
+    lost_update_lines, lost_update_detail.
 
 Usage:
   python scripts/run_task.py <instance_id> [...]
@@ -85,6 +120,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import diff_metrics
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
 TASKS = ROOT / "tasks"
@@ -96,6 +133,7 @@ ANALYSIS = ROOT / "analysis"
 # langgraph); used to recompute attempted writes for older runs
 FILE_BLOCK = re.compile(r"===FILE: (.*?)===\n(.*?)===END===", re.DOTALL)
 PLOGS = ANALYSIS / "pipeline_logs"
+LENGTH_REASONS = ("length", "max_tokens")
 STAMP = datetime.now().strftime("%Y%m%d-%H%M%S")
 
 
@@ -298,8 +336,26 @@ def ancestors(nodes: list) -> dict:
     return {i: anc(i) for i in deps}
 
 
+def output_format(txt) -> str:
+    """Coarse shape of a node's raw output (see the docstring)."""
+    if txt is None:
+        return "missing"
+    if not txt.strip():
+        return "empty"
+    if FILE_BLOCK.search(txt):
+        return "file_blocks"
+    if "===FILE:" in txt and "===END===" not in txt:
+        return "file_blocks_unterminated"
+    if "FILE:" in txt and "===" in txt:
+        return "malformed_file_blocks"
+    fenced = re.search(r"^\s*```", txt, re.MULTILINE)
+    if re.search(r"^(diff --git |--- \S|\+\+\+ \S|@@ )", txt, re.MULTILINE):
+        return "fenced_diff" if fenced else "diff"
+    return "code_block" if fenced else "text"
+
+
 def node_signals(graph: dict, trace: dict, max_tokens: int,
-                 run_dir: Path) -> dict:
+                 run_dir: Path, versions=None) -> dict:
     nodes = graph["nodes"]
     spec = {n["id"]: n for n in nodes}
     anc = ancestors(nodes)
@@ -349,9 +405,29 @@ def node_signals(graph: dict, trace: dict, max_tokens: int,
             attempted = sorted({p for p, _ in FILE_BLOCK.findall(txt)})
         else:
             attempted = []
-        undeclared = rec.get("undeclared_writes",
-                             [p for p in attempted
-                              if p not in s.get("writes", [])])
+        undeclared_w = rec.get("undeclared_writes",
+                               [p for p in attempted
+                                if p not in s.get("writes", [])])
+        fmt = output_format(txt)
+        err = rec.get("error") or ""
+        api_ok = (rec.get("status") == "success"
+                  or "no parseable FILE blocks" in err)
+        finish = rec.get("finish_reason")
+        if finish is not None or "finish_reason" in rec:
+            hit_limit = finish in LENGTH_REASONS
+        else:
+            hit_limit = rec.get("output_tokens", 0) >= max_tokens
+        gap2 = {}
+        if versions is not None:
+            planned = {p: writers_of.get(p, set()) & anc.get(nid, set())
+                       for p in stale}
+            st = diff_metrics.staleness(nid, stale, planned, trace, versions)
+            gap2 = {
+                "stale_read_lines": [f"{p}:{n}" for p, n in st.items()],
+                "stale_lines": sum(st.values()),
+                "premature_missed_bytes": diff_metrics.missed_output_bytes(
+                    rec.get("missing_deps", []), run_dir),
+            }
         out[nid] = {
             "wave": wave.get(nid),
             "is_final": nid == graph["final_node"],
@@ -359,18 +435,23 @@ def node_signals(graph: dict, trace: dict, max_tokens: int,
             "premature_read": rec.get("missing_deps", []),
             "stale_read": stale,
             "upstream_not_written": upstream,
-            "undeclared_read": undeclared,
+            "undeclared_read": undeclared,  # reads; see undeclared_w below
             "read_not_found": notfound,
             "write_missing": [p for p in declared if p not in written]
                              if rec.get("status") == "success" else [],
             "overwrote": [e["path"] for e in ow if e["new_writer"] == nid],
             "overwritten_by": [f"{e['path']}->{e['new_writer']}"
                                for e in ow if e["prev_writer"] == nid],
-            "hit_token_limit": rec.get("output_tokens", 0) >= max_tokens,
+            "finish_reason": finish or "",
+            "hit_token_limit": hit_limit,
             "output_unterminated": unterminated,
             "empty_output": empty,
+            "output_format": fmt,
+            "no_file_blocks": bool(declared) and api_ok
+                              and fmt != "file_blocks",
             "attempted_writes": attempted,
-            "undeclared_writes": undeclared,
+            "undeclared_writes": undeclared_w,
+            **gap2,
         }
     return out
 
@@ -498,6 +579,7 @@ def collect():
         MAX_TOKENS = 128000
     grades = {r["run"]: r for r in (rjson(RUNS / "grades.json") or [])}
     run_rows, node_rows, test_rows = [], [], []
+    gold_cache, mech_by_run = {}, {}
     for rdir in sorted(d for d in RUNS.iterdir() if d.is_dir()):
         trace = rjson(rdir / "trace.json")
         if trace is None:
@@ -517,8 +599,38 @@ def collect():
                          hist[0]))
         pipe["grade_s"] = next((h.get("grade_s") for h in reversed(hist)
                                 if h.get("grade_s")), None)
-        sig = node_signals(graph, trace, MAX_TOKENS, rdir)
+        spec_of = {n["id"]: n for n in graph.get("nodes", [])}
+        repo = TASKS / task / "repo"
+        versions = diff_metrics.Versions(rdir, repo)
+        sig = node_signals(graph, trace, MAX_TOKENS, rdir, versions)
         nrecs = trace.get("nodes", [])
+
+        # Gap 1: the mechanical diff (textual) and its distance to gold
+        inst = rjson(TASKS / task / "swebench_instance.json") or {}
+        if task not in gold_cache:
+            gold_cache[task] = diff_metrics.parse_patch(inst.get("patch", ""))
+        try:
+            gtests = set(re.findall(
+                r"^diff --git a/(\S+)",
+                (TASKS / task / "gold" / "test_patch.diff").read_text(
+                    encoding="utf-8"), re.MULTILINE))
+        except OSError:
+            gtests = set()
+        mech = diff_metrics.mechanical_changes(rdir, repo, gtests)
+        mech_by_run[name] = mech
+        # Gap 2: who originated the mechanical diff, what overwrites lost
+        prov = diff_metrics.provenance(mech, trace, versions)
+        hash_bad = diff_metrics.read_checks(trace, versions)
+        lost = [diff_metrics.lost_update(e, rdir, versions)
+                for e in trace.get("overwrite_events", [])]
+        total = sum(prov.values())
+        for nid, s in sig.items():
+            s["patch_lines"] = prov.get(nid, 0)
+            s["patch_share"] = round(prov.get(nid, 0) / total, 3) \
+                if total else None
+            s["lost_lines"] = sum(x["lost"] or 0 for x in lost
+                                  if x["prev"] == nid)
+            s["read_hash_mismatch"] = hash_bad.get(nid, [])
 
         for rec in nrecs:
             s = sig.get(rec["node"], {})
@@ -535,6 +647,17 @@ def collect():
                 "cost_usd": rec.get("cost_usd"),
                 "status": rec.get("status"), "error": rec.get("error") or "",
                 "files_written": " ".join(rec.get("files_written", [])),
+                # recorded start/end (newer traces); the viewer reconstructs
+                # them from the schedule when empty
+                "start_s": rec.get("started_s"),
+                "end_s": rec.get("finished_s"),
+                "reads": " ".join(f"{r['path']}<-{r['writer']}"
+                                  for r in rec.get("reads", [])
+                                  if r.get("writer")),
+                "planned_reads": " ".join(spec_of.get(rec["node"], {})
+                                          .get("reads", [])),
+                "planned_writes": " ".join(spec_of.get(rec["node"], {})
+                                           .get("writes", [])),
                 **{k: (" ".join(v) if isinstance(v, list) else v)
                    for k, v in s.items()
                    if k not in ("wave", "is_final", "deps")}})
@@ -580,6 +703,36 @@ def collect():
                 n for n, s in sig.items() if s.get("output_unterminated")),
             "nodes_empty_output": " ".join(
                 n for n, s in sig.items() if s.get("empty_output")),
+            # finish reasons as node:reason (empty for older runs)
+            "finish_reasons": " ".join(
+                f"{n}:{s['finish_reason']}" for n, s in sig.items()
+                if s.get("finish_reason")),
+            "nodes_no_file_blocks": " ".join(
+                f"{n}:{s['output_format']}" for n, s in sig.items()
+                if s.get("no_file_blocks")),
+            "planned_files": " ".join(sorted({
+                p for n in graph.get("nodes", [])
+                if n["id"] != graph.get("final_node")
+                for p in n.get("writes", [])})),
+            # Gap 1
+            **diff_metrics.gold_metrics(mech, gold_cache[task]),
+            # Gap 2
+            "stale_lines_total": sum(s.get("stale_lines", 0)
+                                     for s in sig.values()),
+            "premature_missed_bytes": sum(s.get("premature_missed_bytes", 0)
+                                          for s in sig.values()),
+            "patch_authors": " ".join(f"{n}:{k}" for n, k in
+                                      prov.most_common()),
+            "conflicted_patch_share": (round(sum(
+                prov.get(n, 0) for n, s in sig.items()
+                if s.get("premature_read") or s.get("stale_read"))
+                / total, 3) if total else None),
+            "lost_update_lines": (sum(x["lost"] or 0 for x in lost)
+                                  if lost else None),
+            "lost_update_detail": " | ".join(
+                f"{x['path']}:{x['prev']}->{x['new']} lost={x['lost']}/"
+                f"{x['of']} identical={x['identical']}" for x in lost),
+            "read_hash_mismatches": sum(len(v) for v in hash_bad.values()),
         }
         g = grades.get(name)
         row["graded"] = g is not None
@@ -593,6 +746,43 @@ def collect():
             row.update(deliverable("emit", g.get("emitted"), name, f2p,
                                    test_rows))
         run_rows.append(row)
+
+    # Gap 1 across topologies: every pair of runs of the same task and
+    # planner (all agents and tags), plus each run vs. its sequential twin
+    pair_rows = []
+    key = {r["run"]: (r["task"], r["planner_label"]) for r in run_rows}
+    info = {r["run"]: r for r in run_rows}
+    names = sorted(mech_by_run)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            if key[a] != key[b]:
+                continue
+            ra, rb = info[a], info[b]
+            pair_rows.append({
+                "task": ra["task"], "planner_label": ra["planner_label"],
+                "run_a": a, "run_b": b,
+                "topology_a": ra["topology"], "topology_b": rb["topology"],
+                "agent_a": ra["agent"], "agent_b": rb["agent"],
+                "tag_a": ra["tag"], "tag_b": rb["tag"],
+                "outcome_a": ra.get("mech_outcome", "ungraded"),
+                "outcome_b": rb.get("mech_outcome", "ungraded"),
+                **diff_metrics.similarity(mech_by_run[a], mech_by_run[b])})
+    for r in run_rows:
+        twin = next((x for x in run_rows if x["topology"] == "sequential"
+                     and (x["task"], x["planner_label"], x["agent"],
+                          x["tag"], x["mock"])
+                     == (r["task"], r["planner_label"], r["agent"],
+                         r["tag"], r["mock"])), None)
+        if twin is None or twin is r:
+            same = 1.0 if twin is r else None
+            r["sim_to_sequential"] = r["sim_to_sequential_src"] = same
+            r["identical_to_sequential"] = True if twin is r else None
+            continue
+        sim = diff_metrics.similarity(mech_by_run[r["run"]],
+                                      mech_by_run[twin["run"]])
+        r["sim_to_sequential"] = sim["line_jaccard"]
+        r["sim_to_sequential_src"] = sim["line_jaccard_src"]
+        r["identical_to_sequential"] = sim["identical"]
 
     def write_csv(path, rows):
         cols = []
@@ -608,6 +798,7 @@ def collect():
     write_csv(ANALYSIS / "runs.csv", run_rows)
     write_csv(ANALYSIS / "nodes.csv", node_rows)
     write_csv(ANALYSIS / "tests.csv", test_rows)
+    write_csv(ANALYSIS / "diff_pairs.csv", pair_rows)
     return run_rows
 
 
