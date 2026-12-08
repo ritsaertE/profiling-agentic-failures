@@ -15,6 +15,8 @@ Artifacts per run, under runs/<graph>--agent-<model>[--mock]/ :
                 run start (started_s / finished_s)
   patch.diff    raw output of the final node
   nodes/<id>.txt  raw output of every node
+  prompts/<id>.txt  edit: the exact user message sent to every node
+  system_prompt.txt  edit: the system message (task_context.md) of this run
   files_after/  workspace state at end of run
   undeclared_writes/<id>/<path>  contents of FILE blocks a node emitted for
                 files outside its declared writes (recorded, never applied)
@@ -223,6 +225,9 @@ def make_node(spec, task_context, agent, mock, is_final, run_dir):
                 error = "declared writes but no parseable FILE blocks in output"
         (run_dir / "nodes").mkdir(exist_ok=True, parents=True)
         wtext(run_dir / "nodes" / f"{spec['id']}.txt", text)
+        # edit: keep the exact prompt as well (logging only, for the viewer)
+        (run_dir / "prompts").mkdir(exist_ok=True, parents=True)
+        wtext(run_dir / "prompts" / f"{spec['id']}.txt", user)
         inp, out, cache = RATES[agent]
         cost = (usage["input_tokens"] * inp + usage["output_tokens"] * out
                 + usage["cache_read"] * cache) / 1e6
@@ -232,6 +237,7 @@ def make_node(spec, task_context, agent, mock, is_final, run_dir):
             "started_s": round(t0 - RUN_T0[0], 2),   # edit
             "finished_s": round(t1 - RUN_T0[0], 2),  # edit
             "finish_reason": finish_reason,          # edit
+            "prompt_chars": len(user),               # edit
             "reads": reads_meta, "missing_deps": missing,
             "input_tokens": usage["input_tokens"],
             "cache_read_tokens": usage["cache_read"],
@@ -322,6 +328,7 @@ def main():
                 + (f"--{args.tag}" if args.tag else ""))
     run_dir = ROOT / "runs" / run_name
     run_dir.mkdir(parents=True, exist_ok=True)
+    wtext(run_dir / "system_prompt.txt", task_context)  # edit: for the viewer
 
     # seed workspace with every file any node reads or writes
     seed = {}
@@ -352,6 +359,14 @@ def main():
     trace = {
         "graph": args.graph.name, "topology": graph_spec["topology"],
         "agent": args.agent, "mock": args.mock,
+        # edit: model call settings, for the viewer (logging only)
+        "llm": {"model": (MODELS.get(args.agent)
+                          or OPENAI_COMPAT_MODELS.get(args.agent, (None,) * 3)[2]),
+                "base_url": OPENAI_COMPAT_MODELS.get(args.agent, (None,))[0]
+                            or ("https://api.anthropic.com" if args.agent in MODELS else None),
+                "max_tokens": MAX_TOKENS, "temperature": None,
+                "rates_usd_per_mtok": dict(zip(("input", "output", "cache_read"),
+                                               RATES[args.agent]))},
         "schedule": graph_spec["schedule"], "wall_s": wall,
         "total_cost_usd": round(sum(r["cost_usd"] for r in final_state["trace"]), 4),
         "overwrite_events": OVERWRITE_EVENTS,
