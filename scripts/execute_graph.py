@@ -6,7 +6,16 @@ Usage:
   python scripts/execute_graph.py graphs/rendered/<graph>.json --agent opencode
   python scripts/execute_graph.py graphs/rendered/<graph>.json --agent deepseek
 
-Artifacts per run, under runs/<graph>--agent-<model>[--mock]/ :
+Writer nodes (non-final nodes with declared writes) output a unified diff
+(edit from original code, which had them output whole files in ===FILE===
+blocks). The executor applies the diff inside the node, to the file versions
+the node saw when it started (scripts/node_diff.py), and hands the resulting
+whole files to the workspace. The workspace itself is unchanged: last writer
+wins, overwrites are recorded, files_after/ holds whole files.
+
+Artifacts per run, under runs/<graph>--agent-<model>--diff[--mock][--<tag>]/
+(the "--diff" segment keeps these runs apart from the earlier FILE-block runs,
+which have no such segment):
   trace.json    per-node record: reads (with version writer), missing deps,
                 tokens, cost, wall time, status
                 Edit from original code: also finish_reason (why the model
@@ -16,11 +25,23 @@ Artifacts per run, under runs/<graph>--agent-<model>[--mock]/ :
   patch.diff    raw output of the final node
   nodes/<id>.txt  raw output of every node
   files_after/  workspace state at end of run
-  undeclared_writes/<id>/<path>  contents of FILE blocks a node emitted for
-                files outside its declared writes (recorded, never applied)
+  versions/<id>/<path>  the whole file a writer node produced (its diff
+                applied to the version it saw); what the analysis uses as
+                that node's version of the file
+  undeclared_writes/<id>/<path>.diff  the diff a node emitted for a file
+                outside its declared writes (recorded, never applied)
+
+trace.json also records write_format ("diff"; absent in FILE-block runs)
+and, per node, write_reports: for every declared file in the node's diff,
+whether it applied, and if not, which hunk failed and why; fuzz (0 exact,
+1 trailing whitespace ignored, 2 all surrounding whitespace ignored),
+max_offset (lines between where a hunk was found and where its @@ header
+put it), ambiguous / out_of_order / no_context hunk counts, base_sha1 (the
+version the diff was applied to).
 """
 
 import argparse
+import difflib
 import hashlib
 import json
 import re
@@ -33,6 +54,8 @@ from typing import Annotated, TypedDict
 
 from langgraph.graph import StateGraph, START, END
 
+import node_diff  # edit: writer nodes output diffs
+
 ROOT = Path(__file__).resolve().parent.parent
 MODELS = {"opus": "claude-opus-4-8", "haiku": "claude-haiku-4-5"}
 # Added opencode model, edit from original code
@@ -44,7 +67,23 @@ RATES = {"opus": (5.0, 25.0, 0.5), "haiku": (1.0, 5.0, 0.1),
          "opencode": (0.30, 1.20, 0.006)}
 MAX_TOKENS = 128000
 
-FILE_BLOCK = re.compile(r"===FILE: (.*?)===\n(.*?)===END===", re.DOTALL)
+# Edit from original code: writer nodes output a unified diff instead of
+# whole files in ===FILE=== blocks (see the module docstring)
+WRITE_FORMAT = "diff"
+WRITER_CONTRACT = (
+    "OUTPUT CONTRACT: output your changes as a unified diff against the "
+    "repository root, with a header for EVERY file you modify or create:\n"
+    "--- a/<repo/relative/path>\n"
+    "+++ b/<repo/relative/path>\n"
+    "@@ -<old line>,<old count> +<new line>,<new count> @@\n"
+    " <unchanged context line>\n"
+    "-<removed line>\n"
+    "+<added line>\n"
+    "Copy context and removed lines exactly from the current contents above, "
+    "indentation included, with 3 unchanged context lines around each change. "
+    "Hunks are located by those lines, so line numbers may be approximate. "
+    "For a new file, use --- /dev/null. Do not output whole files. "
+    "You may add brief analysis text outside the diff.")
 
 
 def wtext(path: Path, text: str):
@@ -107,9 +146,7 @@ def build_worker_prompt(spec, state, task_context, is_final):
                     "the repository root, applying cleanly with git apply. "
                     "No prose, no fences, no markers.")
     elif spec["writes"]:
-        contract = ("OUTPUT CONTRACT: for EVERY file you modify or create, output\n"
-                    "===FILE: <repo/relative/path>===\n<complete new file contents>\n===END===\n"
-                    "You may add brief analysis text outside the blocks.")
+        contract = WRITER_CONTRACT  # edit: was the ===FILE=== block contract
     else:
         contract = "OUTPUT CONTRACT: output your analysis as plain text."
     user = "\n\n".join(parts + [f"YOUR INSTRUCTION:\n{spec['instruction']}", contract])
@@ -132,11 +169,18 @@ def make_node(spec, task_context, agent, mock, is_final, run_dir):
             if is_final:
                 text = "diff --git a/MOCK b/MOCK\n--- a/MOCK\n+++ b/MOCK\n"
             elif spec["writes"]:
-                blocks = []
+                # edit: a real diff (one appended line per file), so --mock
+                # also exercises parsing and applying
+                parts = []
                 for p in spec["writes"]:
                     base = state["files"].get(p, {"content": ""})["content"]
-                    blocks.append(f"===FILE: {p}===\n{base}# MOCK EDIT by {spec['id']}\n===END===")
-                text = "\n".join(blocks)
+                    new = (base if base.endswith("\n") or not base
+                           else base + "\n") + f"# MOCK EDIT by {spec['id']}\n"
+                    old_name = f"a/{p}" if p in state["files"] else "/dev/null"
+                    parts.append("".join(difflib.unified_diff(
+                        base.splitlines(True), new.splitlines(True),
+                        old_name, f"b/{p}")))
+                text = "".join(parts)
             else:
                 text = f"[mock analysis from {spec['id']}]"
             usage["input_tokens"] = (len(task_context) + len(user)) // 4
@@ -196,31 +240,47 @@ def make_node(spec, task_context, agent, mock, is_final, run_dir):
             except Exception as e:  # node error, graph continues
                 text, status, error = "", "failure", repr(e)
         writes_update = {}
-        # Edit from original code: record every FILE block a (non-final) node
-        # emitted, including paths outside its declared writes. Those are
-        # still dropped from the workspace as before; they are only recorded
-        # (trace: attempted_writes / undeclared_writes, contents under
-        # undeclared_writes/<id>/), so execution is unchanged.
-        attempted, undeclared = [], []
+        # Edit from original code: writer nodes output a unified diff. It is
+        # parsed for every successful non-final node; files outside the
+        # node's declared writes are dropped as before, only recorded (trace:
+        # attempted_writes / undeclared_writes, the diff under
+        # undeclared_writes/<id>/<path>.diff). Declared files are patched in
+        # the versions this node saw (state at its start), each file all or
+        # nothing; the node fails only if it wrote nothing (no diff, or no
+        # declared file's diff applied), as with FILE blocks before.
+        attempted, undeclared, reports, fenced = [], [], [], None
         if status == "success" and not is_final:
-            emitted = {p: c for p, c in FILE_BLOCK.findall(text)}
-            attempted = sorted(emitted)
+            seen = {p: e["content"] for p, e in state["files"].items()}
+            res = node_diff.apply_output(text, seen)
+            attempted, fenced = res["attempted"], res["fenced"]
             undeclared = [p for p in attempted if p not in spec["writes"]]
             for p in undeclared:
                 rel = Path(p.strip())
                 if rel.is_absolute() or ".." in rel.parts or not rel.parts:
                     continue  # unsafe path: listed in the trace, not saved
-                dest = run_dir / "undeclared_writes" / spec["id"] / rel
+                dest = run_dir / "undeclared_writes" / spec["id"] / (
+                    str(rel) + ".diff")
                 dest.parent.mkdir(parents=True, exist_ok=True)
-                wtext(dest, emitted[p])
-        if spec["writes"] and status == "success" and not is_final:
-            found = {p: c for p, c in FILE_BLOCK.findall(text)}
-            for p in spec["writes"]:
-                if p in found:
-                    writes_update[p] = {"writer": spec["id"], "content": found[p]}
-            if not found:
-                status = "failure"
-                error = "declared writes but no parseable FILE blocks in output"
+                wtext(dest, res["patches"][p])
+            if spec["writes"]:
+                for p in spec["writes"]:
+                    if p not in res["results"]:
+                        continue
+                    content, rep = res["results"][p]
+                    reports.append(rep)
+                    if content is None:
+                        continue
+                    writes_update[p] = {"writer": spec["id"], "content": content}
+                    dest = run_dir / "versions" / spec["id"] / p
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    wtext(dest, content)
+                if not attempted:
+                    status = "failure"
+                    error = "declared writes but no parseable diff in output"
+                elif not writes_update and reports:
+                    status = "failure"
+                    error = "diff did not apply: " + "; ".join(
+                        f"{r['path']} ({r['error']})" for r in reports)
         (run_dir / "nodes").mkdir(exist_ok=True, parents=True)
         wtext(run_dir / "nodes" / f"{spec['id']}.txt", text)
         inp, out, cache = RATES[agent]
@@ -239,8 +299,10 @@ def make_node(spec, task_context, agent, mock, is_final, run_dir):
             "cost_usd": round(cost, 5),
             "status": status, "error": error,
             "files_written": sorted(writes_update),
-            "attempted_writes": attempted,    # edit: all FILE block paths
+            "attempted_writes": attempted,    # edit: all paths in the diff
             "undeclared_writes": undeclared,  # edit: attempted, not declared
+            "write_reports": reports,         # edit: per declared file
+            "diff_fenced": fenced,            # edit: diff was in ``` fences
         }
         return {"files": writes_update,
                 "node_outputs": {spec["id"]: {"text": text, "status": status}},
@@ -317,7 +379,7 @@ def main():
     task_context = (task_dir / "task_context.md").read_text(encoding="utf-8")
     repo = task_dir / "repo"
 
-    run_name = (f"{args.graph.stem}--agent-{args.agent}"
+    run_name = (f"{args.graph.stem}--agent-{args.agent}--{WRITE_FORMAT}"
                 + ("--mock" if args.mock else "")
                 + (f"--{args.tag}" if args.tag else ""))
     run_dir = ROOT / "runs" / run_name
@@ -351,6 +413,7 @@ def main():
 
     trace = {
         "graph": args.graph.name, "topology": graph_spec["topology"],
+        "write_format": WRITE_FORMAT,  # edit
         "agent": args.agent, "mock": args.mock,
         "schedule": graph_spec["schedule"], "wall_s": wall,
         "total_cost_usd": round(sum(r["cost_usd"] for r in final_state["trace"]), 4),

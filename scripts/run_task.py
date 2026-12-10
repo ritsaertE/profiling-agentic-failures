@@ -37,7 +37,8 @@ Outcome (where it failed), per deliverable, first matching:
 
 Coordination signals (candidate reasons, computed from trace.json and the
 decomposition; they are correlates, not proven causes):
-  node_failed          node status failure (API error, no FILE blocks, ...)
+  node_failed          node status failure (API error, no FILE blocks / no
+                       parseable diff, diff did not apply, ...)
   premature_read       the node ran before a declared dependency had output
   stale_read           the node read a file in its original (seed) version,
                        although an ancestor in the plan DID write that file
@@ -51,12 +52,13 @@ decomposition; they are correlates, not proven causes):
   lost_update          a file written by one node was overwritten by another
                        (trace overwrite_events, WAW)
   write_missing        the node declared writes but did not write them all
-  undeclared_writes    the node emitted FILE blocks for files outside its
-                       declared writes; the executor drops these, so they
-                       never reach the workspace (nodes.csv also lists
-                       attempted_writes: every FILE block path). Taken from
-                       trace.json, or recomputed from nodes/<id>.txt for runs
-                       made before execute_graph recorded it
+  undeclared_writes    the node emitted FILE blocks (diff runs: a diff) for
+                       files outside its declared writes; the executor drops
+                       these, so they never reach the workspace (nodes.csv
+                       also lists attempted_writes: every FILE block / diff
+                       path). Taken from trace.json, or recomputed from
+                       nodes/<id>.txt for runs made before execute_graph
+                       recorded it
   finish_reason        why the model stopped (stop / length / end_turn /
                        max_tokens / ...), as recorded by execute_graph;
                        empty for runs made before it was recorded
@@ -64,17 +66,34 @@ decomposition; they are correlates, not proven causes):
                        without finish_reason: output_tokens >= the current
                        MAX_TOKENS (a truncation under an older, lower limit
                        is then not seen)
+  write_format         how writer nodes had to return their edits: "file"
+                       (===FILE=== blocks, the earlier runs) or "diff" (a
+                       unified diff, runs named ...--agent-<model>--diff...)
   output_format        what the node's raw output looks like: file_blocks,
                        file_blocks_unterminated (===FILE: without ===END===),
                        malformed_file_blocks (a FILE marker the parser does
                        not accept, e.g. a stray character), diff,
                        fenced_diff (```diff), code_block, text, empty
-  no_file_blocks       tag: the node had to write files (declared writes,
-                       not the final node), its API call succeeded, but its
-                       output contains no parseable ===FILE=== block;
-                       output_format says what it produced instead
-  output_unterminated  the node's output opens more ===FILE: blocks than it
-                       closes with ===END=== (typically a truncated output)
+  no_file_blocks       file runs only. Tag: the node had to write files
+                       (declared writes, not the final node), its API call
+                       succeeded, but its output contains no parseable
+                       ===FILE=== block; output_format says what it produced
+                       instead
+  no_diff              diff runs only. Same, for a writer node whose output
+                       contains no parseable diff
+  diff_apply_failed    diff runs only. Declared files whose diff did not
+                       apply to the version the node saw (path: reason); the
+                       file was left untouched. The node still counts as
+                       success if another of its files applied
+  diff_fuzzy           diff runs only. Declared files whose diff applied,
+                       but not exactly: fuzz (1 trailing whitespace ignored,
+                       2 all surrounding whitespace ignored), ambiguous (the
+                       context occurs more than once), out_of_order,
+                       no_context. Line-number offsets alone are not listed
+                       (they are the norm; see write_reports in trace.json)
+  output_unterminated  file runs only: the node's output opens more ===FILE:
+                       blocks than it closes with ===END=== (typically a
+                       truncated output)
   empty_output         the node returned no text although it used output
                        tokens (e.g. a reasoning model spent the whole budget
                        on hidden reasoning). Analysis nodes still count as
@@ -205,10 +224,15 @@ def check_keys(agents, mock):
                      f"(needed for agent {a})")
 
 
+# mirrors execute_graph.WRITE_FORMAT (not imported: that module needs
+# langgraph); part of the run name, so diff runs never reuse FILE-block runs
+WRITE_FORMAT = "diff"
+
+
 def run_name(graph: Path, agent: str, mock: bool, tag: str) -> str:
     # mirrors execute_graph.py
-    return (f"{graph.stem}--agent-{agent}" + ("--mock" if mock else "")
-            + (f"--{tag}" if tag else ""))
+    return (f"{graph.stem}--agent-{agent}--{WRITE_FORMAT}"
+            + ("--mock" if mock else "") + (f"--{tag}" if tag else ""))
 
 
 def run_pipeline(task: str, a) -> dict:
@@ -366,6 +390,7 @@ def node_signals(graph: dict, trace: dict, max_tokens: int,
     wave = {nid: i for i, w in enumerate(graph.get("schedule", []))
             for nid in w}
     ow = trace.get("overwrite_events", [])
+    diff_run = trace.get("write_format") == "diff"
     wrote = {r["node"]: set(r.get("files_written", []))
              for r in trace.get("nodes", []) if r.get("status") == "success"}
     out = {}
@@ -391,7 +416,8 @@ def node_signals(graph: dict, trace: dict, max_tokens: int,
         try:
             txt = (run_dir / "nodes" / f"{nid}.txt").read_text(
                 encoding="utf-8", errors="replace")
-            unterminated = txt.count("===FILE:") > txt.count("===END===")
+            unterminated = (not diff_run
+                            and txt.count("===FILE:") > txt.count("===END==="))
             empty = not txt.strip() and rec.get("output_tokens", 0) > 0
         except OSError:
             pass
@@ -401,7 +427,7 @@ def node_signals(graph: dict, trace: dict, max_tokens: int,
         if "attempted_writes" in rec:
             attempted = rec["attempted_writes"]
         elif (txt is not None and rec.get("status") == "success"
-              and nid != graph["final_node"]):
+              and nid != graph["final_node"] and not diff_run):
             attempted = sorted({p for p, _ in FILE_BLOCK.findall(txt)})
         else:
             attempted = []
@@ -411,7 +437,17 @@ def node_signals(graph: dict, trace: dict, max_tokens: int,
         fmt = output_format(txt)
         err = rec.get("error") or ""
         api_ok = (rec.get("status") == "success"
-                  or "no parseable FILE blocks" in err)
+                  or "no parseable FILE blocks" in err
+                  or "no parseable diff" in err
+                  or err.startswith("diff did not apply"))
+        reports = rec.get("write_reports", [])
+        fuzzy = []
+        for r in reports:
+            notes = [f"{k}={r[k]}" for k in ("fuzz", "ambiguous",
+                                             "out_of_order", "no_context")
+                     if r.get("applied") and r.get(k)]
+            if notes:
+                fuzzy.append(f"{r['path']}:{','.join(notes)}")
         finish = rec.get("finish_reason")
         if finish is not None or "finish_reason" in rec:
             hit_limit = finish in LENGTH_REASONS
@@ -447,8 +483,14 @@ def node_signals(graph: dict, trace: dict, max_tokens: int,
             "output_unterminated": unterminated,
             "empty_output": empty,
             "output_format": fmt,
-            "no_file_blocks": bool(declared) and api_ok
-                              and fmt != "file_blocks",
+            "write_format": "diff" if diff_run else "file",
+            "no_file_blocks": (not diff_run and bool(declared) and api_ok
+                               and fmt != "file_blocks"),
+            "no_diff": diff_run and bool(declared) and api_ok
+                       and not attempted,
+            "diff_apply_failed": [f"{r['path']}: {r['error']}"
+                                  for r in reports if not r.get("applied")],
+            "diff_fuzzy": fuzzy,
             "attempted_writes": attempted,
             "undeclared_writes": undeclared_w,
             **gap2,
@@ -588,7 +630,8 @@ def collect():
         parts = name.split("--")[0].split(".")
         task, label = parts[0], parts[1] if len(parts) > 1 else ""
         extra = name.split("--agent-", 1)[-1].split("--")[1:]
-        tag = "--".join(x for x in extra if x != "mock")
+        tag = "--".join(x for x in extra if x not in ("mock", "diff"))
+        wfmt = trace.get("write_format", "file")
         graph = rjson(RENDERED / trace.get("graph", "")) or {
             "nodes": [], "final_node": None, "schedule": []}
         plan = rjson(GRAPHS / f"{task}.{label}.decomp.meta.json") or {}
@@ -658,7 +701,8 @@ def collect():
                                           .get("reads", [])),
                 "planned_writes": " ".join(spec_of.get(rec["node"], {})
                                            .get("writes", [])),
-                **{k: (" ".join(v) if isinstance(v, list) else v)
+                **{k: (" | ".join(v) if k == "diff_apply_failed"
+                       else " ".join(v) if isinstance(v, list) else v)
                    for k, v in s.items()
                    if k not in ("wave", "is_final", "deps")}})
 
@@ -668,6 +712,7 @@ def collect():
             "run": name, "task": task, "planner_label": label,
             "topology": trace.get("topology"), "agent": trace.get("agent"),
             "tag": tag, "mock": trace.get("mock"),
+            "write_format": wfmt,
             "n_nodes": len(nrecs),
             "plan_wall_s": plan.get("wall_s"),
             "plan_input_tokens": plan.get("input_tokens"),
@@ -710,6 +755,11 @@ def collect():
             "nodes_no_file_blocks": " ".join(
                 f"{n}:{s['output_format']}" for n, s in sig.items()
                 if s.get("no_file_blocks")),
+            "nodes_no_diff": " ".join(
+                f"{n}:{s['output_format']}" for n, s in sig.items()
+                if s.get("no_diff")),
+            "diff_apply_failures": count("diff_apply_failed"),
+            "diff_fuzzy_files": count("diff_fuzzy"),
             "planned_files": " ".join(sorted({
                 p for n in graph.get("nodes", [])
                 if n["id"] != graph.get("final_node")
@@ -764,15 +814,17 @@ def collect():
                 "topology_a": ra["topology"], "topology_b": rb["topology"],
                 "agent_a": ra["agent"], "agent_b": rb["agent"],
                 "tag_a": ra["tag"], "tag_b": rb["tag"],
+                "write_format_a": ra["write_format"],
+                "write_format_b": rb["write_format"],
                 "outcome_a": ra.get("mech_outcome", "ungraded"),
                 "outcome_b": rb.get("mech_outcome", "ungraded"),
                 **diff_metrics.similarity(mech_by_run[a], mech_by_run[b])})
     for r in run_rows:
         twin = next((x for x in run_rows if x["topology"] == "sequential"
                      and (x["task"], x["planner_label"], x["agent"],
-                          x["tag"], x["mock"])
+                          x["tag"], x["mock"], x["write_format"])
                      == (r["task"], r["planner_label"], r["agent"],
-                         r["tag"], r["mock"])), None)
+                         r["tag"], r["mock"], r["write_format"])), None)
         if twin is None or twin is r:
             same = 1.0 if twin is r else None
             r["sim_to_sequential"] = r["sim_to_sequential_src"] = same
@@ -825,6 +877,10 @@ def print_summary(rows, names=None):
             sig.append("truncated_output")
         if r.get("nodes_empty_output"):
             sig.append(f"empty_output={len(r['nodes_empty_output'].split())}")
+        if r.get("nodes_no_file_blocks") or r.get("nodes_no_diff"):
+            sig.append("no_edit_output")
+        if r.get("diff_apply_failures"):
+            sig.append(f"diff_apply_failed={r['diff_apply_failures']}")
         print(f"{r['run'][:52]:<52} {r['execute_wall_s'] or 0:>7.0f} "
               f"{r['exec_output_tokens']:>8} "
               f"{(r['exec_cost_usd'] or 0):>6.3f} "
