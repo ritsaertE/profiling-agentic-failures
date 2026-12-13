@@ -3,120 +3,14 @@
 For every task:
   1. setup     task_setup.py        - skipped if tasks/<id>/ is already set up
   2. gold      task_env.py          - gold check in Docker (cached in env.json)
-  3. plan      plan_task.py         - skipped if graphs/<id>.<label>.decomp.txt
-                                      exists (the decomposition is reused)
+  3. plan      plan_task.py         - skipped if graphs/<id>.<label>.decomp.txt exists
   4. render    render_topologies.py
-  5. execute   execute_graph.py     - once per rendered topology; a run whose
-                                      runs/<run>/trace.json exists is reused
-  6. grade     grade.py --runs <run>  - reused runs are only regraded if
-                                      ungraded, if their grading hit an env
-                                      error, or with --regrade
+  5. execute   execute_graph.py     - once per topology; skipped if
+                                      runs/<run>/trace.json exists
+  6. grade     grade.py             - reused runs are only regraded if ungraded,
+                                      if grading hit an env error, or with --regrade
 
-Then the metrics of ALL runs in runs/ are (re)collected into analysis/:
-
-  runs.csv    one row per run: phase times, tokens and cost (plan and
-              execute), coordination signals, and per deliverable
-              (mechanical / emitted) the outcome, F2P/P2P counts and the
-              failing tests
-  nodes.csv   one row per node per run: time, tokens, status, error, and
-              the node's coordination signals; also start_s / end_s (newer
-              runs), reads (path<-writer), planned_reads, planned_writes
-  diff_pairs.csv  line similarity of the mechanical diffs of every pair of
-              runs of the same task (see "Diff metrics" below)
-  tests.csv   one row per FAIL_TO_PASS test and per failing PASS_TO_PASS
-              test, per run and deliverable, with an error excerpt from the
-              test log when one can be found
-  invocations.jsonl   one record per task per invocation of this script
-                      (phase times, what was reused)
-  pipeline_logs/      full console output of every step
-
-Outcome (where it failed), per deliverable, first matching:
-  no_output, patch_does_not_apply, conflicts_with_test_patch, env_error,
-  no_test_output, not_tested, resolved, f2p_ok_p2p_broken, partial_f2p,
-  f2p_all_failing
-
-Coordination signals (candidate reasons, computed from trace.json and the
-decomposition; they are correlates, not proven causes):
-  node_failed          node status failure (API error, no FILE blocks / no
-                       parseable diff, diff did not apply, ...)
-  premature_read       the node ran before a declared dependency had output
-  stale_read           the node read a file in its original (seed) version,
-                       although an ancestor in the plan DID write that file
-                       in this run (an ordering/visibility problem)
-  upstream_not_written the node read the seed version because the ancestor
-                       that should write the file failed or did not write it
-                       (a consequence of that node's failure, not of timing)
-  undeclared_read      the node read a version written by a node that is not
-                       its ancestor in the plan (data flow the plan did not
-                       declare)
-  lost_update          a file written by one node was overwritten by another
-                       (trace overwrite_events, WAW)
-  write_missing        the node declared writes but did not write them all
-  undeclared_writes    the node emitted FILE blocks (diff runs: a diff) for
-                       files outside its declared writes; the executor drops
-                       these, so they never reach the workspace (nodes.csv
-                       also lists attempted_writes: every FILE block / diff
-                       path). Taken from trace.json, or recomputed from
-                       nodes/<id>.txt for runs made before execute_graph
-                       recorded it
-  finish_reason        why the model stopped (stop / length / end_turn /
-                       max_tokens / ...), as recorded by execute_graph;
-                       empty for runs made before it was recorded
-  hit_token_limit      finish_reason is length / max_tokens; for older runs
-                       without finish_reason: output_tokens >= the current
-                       MAX_TOKENS (a truncation under an older, lower limit
-                       is then not seen)
-  write_format         how writer nodes had to return their edits: "file"
-                       (===FILE=== blocks, the earlier runs) or "diff" (a
-                       unified diff, runs named ...--agent-<model>--diff...)
-  output_format        what the node's raw output looks like: file_blocks,
-                       file_blocks_unterminated (===FILE: without ===END===),
-                       malformed_file_blocks (a FILE marker the parser does
-                       not accept, e.g. a stray character), diff,
-                       fenced_diff (```diff), code_block, text, empty
-  no_file_blocks       file runs only. Tag: the node had to write files
-                       (declared writes, not the final node), its API call
-                       succeeded, but its output contains no parseable
-                       ===FILE=== block; output_format says what it produced
-                       instead
-  no_diff              diff runs only. Same, for a writer node whose output
-                       contains no parseable diff
-  diff_apply_failed    diff runs only. Declared files whose diff did not
-                       apply to the version the node saw (path: reason); the
-                       file was left untouched. The node still counts as
-                       success if another of its files applied
-  diff_fuzzy           diff runs only. Declared files whose diff applied,
-                       but not exactly: fuzz (1 trailing whitespace ignored,
-                       2 all surrounding whitespace ignored), ambiguous (the
-                       context occurs more than once), out_of_order,
-                       no_context. Line-number offsets alone are not listed
-                       (they are the norm; see write_reports in trace.json)
-  output_unterminated  file runs only: the node's output opens more ===FILE:
-                       blocks than it closes with ===END=== (typically a
-                       truncated output)
-  empty_output         the node returned no text although it used output
-                       tokens (e.g. a reasoning model spent the whole budget
-                       on hidden reasoning). Analysis nodes still count as
-                       "success" in trace.json, so this is the only trace of it
-
-Diff metrics (scripts/diff_metrics.py; textual, from files_after/, node
-outputs and the gold patch, so ungraded runs get them too):
-  Gap 1 (runs.csv): changed_files (files of the mechanical diff),
-    mech_lines, gold_files, gold_file_recall,
-    gold_files_missed, extra_src_files, gold_line_recall,
-    gold_line_jaccard_src, and sim_to_sequential (all files),
-    sim_to_sequential_src (source files only), identical_to_sequential
-    (vs. the sequential run with the same task, planner, agent and tag).
-    diff_pairs.csv: line similarity of every pair of runs of a task.
-  Gap 2 (nodes.csv): stale_read_lines (path:lines the node missed),
-    stale_lines, premature_missed_bytes (size of the upstream outputs it
-    started without), patch_lines / patch_share (changed lines of the
-    mechanical diff this node originated), lost_lines (its changes missing
-    from the final file after an overwrite), read_hash_mismatch.
-  Gap 2 (runs.csv): stale_lines_total, premature_missed_bytes,
-    patch_authors, conflicted_patch_share (share of the mechanical diff
-    originated by nodes with a premature or stale read),
-    lost_update_lines, lost_update_detail.
+Then the metrics of all runs in runs/ are collected into analysis/.
 
 Usage:
   python scripts/run_task.py <instance_id> [...]
@@ -124,6 +18,7 @@ Usage:
   python scripts/run_task.py <id> --reps 3          # runs tagged rep1..rep3
   python scripts/run_task.py <id> --mock            # no API calls, no grading
                                                     # (needs an existing plan)
+  python scripts/run_task.py <id> --regrade         # regrade reused runs
   python scripts/run_task.py --collect-only         # only rebuild analysis/
 Options --agent (workers), --planner-agent and --label as in the scripts.
 """

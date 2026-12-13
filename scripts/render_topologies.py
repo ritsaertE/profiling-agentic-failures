@@ -176,7 +176,7 @@ def schedule(decomp: dict, topology: str):
     sys.exit(f"unknown topology {topology}")
 
 """
-Here used to be a mermaid function to create graphs. That was removed.
+EDIT to originial repo: Here used to be a mermaid function to create graphs. That was removed.
 """
 
 def main():
@@ -213,6 +213,7 @@ def main():
             jpath = RENDERED / f"{task}.{model}.{topo}.json"
             jpath.write_text(
                 json.dumps(out, indent=2), encoding="utf-8")
+            # EDIT to originial repo: More mermaid graph removal
 
 if __name__ == "__main__":
     main()

@@ -4,42 +4,36 @@ Usage:
   python scripts/execute_graph.py graphs/rendered/<graph>.json --agent haiku --mock
   python scripts/execute_graph.py graphs/rendered/<graph>.json --agent opus
   python scripts/execute_graph.py graphs/rendered/<graph>.json --agent opencode
-  python scripts/execute_graph.py graphs/rendered/<graph>.json --agent deepseek
 
+EDIT to originial repo: 
 Writer nodes (non-final nodes with declared writes) output a unified diff
-(edit from original code, which had them output whole files in ===FILE===
+(edit from original code, which output whole files in ===FILE===
 blocks). The executor applies the diff inside the node, to the file versions
-the node saw when it started (scripts/node_diff.py), and hands the resulting
-whole files to the workspace. The workspace itself is unchanged: last writer
-wins, overwrites are recorded, files_after/ holds whole files.
+the node saw when it started (this happens in scripts/node_diff.py), and hands the resulting
+whole files to the workspace. 
 
-Artifacts per run, under runs/<graph>--agent-<model>--diff[--mock][--<tag>]/
-(the "--diff" segment keeps these runs apart from the earlier FILE-block runs,
-which have no such segment):
+Artifacts per run, under runs/<graph>--agent-<model>--diff[--mock][--<tag>]/:
   trace.json    per-node record: reads (with version writer), missing deps,
                 tokens, cost, wall time, status
-                Edit from original code: also finish_reason (why the model
+                EDIT to originial repo: also finish_reason (why the model
                 stopped: stop / length / ...), a sha1 of every read file
                 version (reads[].sha1) and start/end time relative to the
                 run start (started_s / finished_s)
   patch.diff    raw output of the final node
   nodes/<id>.txt  raw output of every node
+  EDIT to originial repo, for profiling reasons:
   prompts/<id>.txt  edit: the exact user message sent to every node
   system_prompt.txt  edit: the system message (task_context.md) of this run
+
   files_after/  workspace state at end of run
-  versions/<id>/<path>  the whole file a writer node produced (its diff
-                applied to the version it saw); what the analysis uses as
+
+  EDIT to originial repo, for profiling reasons:
+  versions/<id>/<path>  the whole file a writer node produced (the diff
+                applied to the version it read); what the analysis uses as
                 that node's version of the file
   undeclared_writes/<id>/<path>.diff  the diff a node emitted for a file
                 outside its declared writes (recorded, never applied)
 
-trace.json also records write_format ("diff"; absent in FILE-block runs)
-and, per node, write_reports: for every declared file in the node's diff,
-whether it applied, and if not, which hunk failed and why; fuzz (0 exact,
-1 trailing whitespace ignored, 2 all surrounding whitespace ignored),
-max_offset (lines between where a hunk was found and where its @@ header
-put it), ambiguous / out_of_order / no_context hunk counts, base_sha1 (the
-version the diff was applied to).
 """
 
 import argparse
@@ -69,8 +63,8 @@ RATES = {"opus": (5.0, 25.0, 0.5), "haiku": (1.0, 5.0, 0.1),
          "opencode": (0.30, 1.20, 0.006)}
 MAX_TOKENS = 128000
 
-# Edit from original code: writer nodes output a unified diff instead of
-# whole files in ===FILE=== blocks (see the module docstring)
+# Edit from original code: writer nodes output a diff instead of
+# whole files in ===FILE=== blocks
 WRITE_FORMAT = "diff"
 WRITER_CONTRACT = (
     "OUTPUT CONTRACT: output your changes as a unified diff against the "
@@ -208,7 +202,7 @@ def make_node(spec, task_context, agent, mock, is_final, run_dir):
                     resp.usage, "cache_read_input_tokens", 0) or 0
             except Exception as e:  # node error, graph continues
                 text, status, error = "", "failure", repr(e)
-        #New code: deepseek model through opencode
+        #EDIT to originial repo: deepseek model through opencode
         else:
             import os
             from openai import OpenAI
@@ -242,14 +236,7 @@ def make_node(spec, task_context, agent, mock, is_final, run_dir):
             except Exception as e:  # node error, graph continues
                 text, status, error = "", "failure", repr(e)
         writes_update = {}
-        # Edit from original code: writer nodes output a unified diff. It is
-        # parsed for every successful non-final node; files outside the
-        # node's declared writes are dropped as before, only recorded (trace:
-        # attempted_writes / undeclared_writes, the diff under
-        # undeclared_writes/<id>/<path>.diff). Declared files are patched in
-        # the versions this node saw (state at its start), each file all or
-        # nothing; the node fails only if it wrote nothing (no diff, or no
-        # declared file's diff applied), as with FILE blocks before.
+        # EDIT to originial repo: writer nodes output a unified diff. 
         attempted, undeclared, reports, fenced = [], [], [], None
         if status == "success" and not is_final:
             seen = {p: e["content"] for p, e in state["files"].items()}
@@ -293,6 +280,7 @@ def make_node(spec, task_context, agent, mock, is_final, run_dir):
                 + usage["cache_read"] * cache) / 1e6
         t1 = time.time()
         record = {
+            # EDIT to originial repo: added profiling measurements
             "node": spec["id"], "wall_s": round(t1 - t0, 2),
             "started_s": round(t0 - RUN_T0[0], 2),   # edit
             "finished_s": round(t1 - RUN_T0[0], 2),  # edit
@@ -305,10 +293,10 @@ def make_node(spec, task_context, agent, mock, is_final, run_dir):
             "cost_usd": round(cost, 5),
             "status": status, "error": error,
             "files_written": sorted(writes_update),
-            "attempted_writes": attempted,    # edit: all paths in the diff
-            "undeclared_writes": undeclared,  # edit: attempted, not declared
-            "write_reports": reports,         # edit: per declared file
-            "diff_fenced": fenced,            # edit: diff was in ``` fences
+            "attempted_writes": attempted,    # edit
+            "undeclared_writes": undeclared,  # edit
+            "write_reports": reports,         # edit
+            "diff_fenced": fenced,            # edit
         }
         return {"files": writes_update,
                 "node_outputs": {spec["id"]: {"text": text, "status": status}},
@@ -422,7 +410,7 @@ def main():
         "graph": args.graph.name, "topology": graph_spec["topology"],
         "write_format": WRITE_FORMAT,  # edit
         "agent": args.agent, "mock": args.mock,
-        # edit: model call settings, for the viewer (logging only)
+        # EDIT to originial repo: model settings for logging
         "llm": {"model": (MODELS.get(args.agent)
                           or OPENAI_COMPAT_MODELS.get(args.agent, (None,) * 3)[2]),
                 "base_url": OPENAI_COMPAT_MODELS.get(args.agent, (None,))[0]

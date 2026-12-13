@@ -1,29 +1,13 @@
-"""Grade patches in SWE-bench's official per-task Docker images.
+"""Check a task's SWE-bench evaluation setup in its official Docker image.
+Also provides evaluate(), which grade.py uses to grade patches.
 
-Nothing in this file is specific to a task, repo or version. Since swebench 5,
-every SWE-bench instance carries its own evaluation setup in the dataset:
+Per task, run once:
+  - fetch the instance from Hugging Face -> tasks/<id>/swebench_instance.json
+  - check the setup                       -> tasks/<id>/env.json
+      without fix: no FAIL_TO_PASS test may pass
+      gold patch:  every FAIL_TO_PASS test must pass
 
-  image        a prebuilt Docker image with the repo at the base commit and
-               the exact environment the benchmark uses
-  eval_script  eval.sh: applies the gold test patch, runs the task's test
-               command between markers, resets the test files
-  log_parser   which SWE-bench parser turns the test log into per-test status
-
-evaluate() does what swebench's own run_instance() does - start the image,
-apply the patch with the same fallback chain, run eval.sh, grade with
-get_eval_report() - with one change: the patch and eval.sh are written
-byte-exact. swebench writes them in text mode, which on Windows turns LF into
-CRLF and breaks both `git apply` and bash inside the Linux container.
-
-Per task, the instance record is fetched once from the SWE-bench dataset on
-Hugging Face and kept in tasks/<id>/swebench_instance.json, and the setup is
-checked once (validate()), with the result in tasks/<id>/env.json:
-
-  without fix  eval.sh on the untouched repo -> no FAIL_TO_PASS test may pass
-  gold patch   eval.sh after the gold patch  -> every FAIL_TO_PASS test passes
-
-Container logs: logs/swebench/<id>/<label>-<hash>/ (report.json is reused
-when the same patch is graded again).
+Container logs go to logs/swebench/<id>/.
 
 Usage:
   python scripts/task_env.py <instance_id> [...]    fetch + check (once)

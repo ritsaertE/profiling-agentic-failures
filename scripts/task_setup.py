@@ -1,4 +1,4 @@
-"""Pull the two selected SWE-bench Lite instances, clone their repos at the
+"""Pull the selected SWE-bench instances, clone their repos at the
 base commit, and write a frozen task_context.md per task.
 
 The context file is the single source of truth fed to every harness model and
@@ -50,11 +50,8 @@ def wtext(path, text):
         f.write(text)
 
 
-# ---- repository clones ----
-# A SWE-bench row's "repo" field is the GitHub owner/name, so no table of
-# URLs is needed. Before downloading, a clone of the same repository that
-# another task already has is reused: a local `git clone` needs no network
-# and hard-links the object files, so it costs almost no disk space.
+# EDIT to originial repo: clone task repository. 
+# Clones of previously run tasks from same repo are reused if applicable
 
 def github_url(repo: str) -> str:
     return f"https://github.com/{repo}.git"

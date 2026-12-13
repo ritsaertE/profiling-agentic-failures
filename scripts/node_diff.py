@@ -1,34 +1,14 @@
 """Unified diffs written by worker nodes: find them, parse them, apply them.
 
 Shared by execute_graph.py (applies the diffs of writer nodes) and by the
-analysis (run_task.py, diff_metrics.py). Pure Python, no langgraph, so the
-analysis scripts can import it.
+analysis (run_task.py, diff_metrics.py).
 
-Write model (option A): a node's diff is applied inside the node, to the
+Write model  a node's diff is applied inside the node, to the
 file versions the node saw when it started. The node still hands whole
 files to the workspace, so the workspace itself is unchanged from the
 FILE-block design: last writer wins, overwrites are recorded as before,
 files_after/ holds whole files. Only the output format of writer nodes
 differs.
-
-Applying is by content, not by line number. Workers see files without line
-numbers, so the numbers in their @@ headers are often wrong. A hunk's old
-side (context and '-' lines) is searched for in the file, closest to the
-line its header names (shifted by the offset of earlier hunks). Header line
-counts are ignored. Matching levels, tried in order (reported as "fuzz"):
-  0  exact
-  1  trailing whitespace ignored
-  2  leading and trailing whitespace ignored
-The replacement is the hunk's new side exactly as the model wrote it.
-
-Per file all or nothing: if one hunk of a file does not apply, the file is
-left untouched (like git apply). Files are independent of each other, as
-FILE blocks were. Not supported (reported as a failure for that file):
-deleting a file, creating a file that already has content.
-
-Tolerated model errors: the diff inside a ``` fence, prose before or after
-it, a blank context line without its leading space, wrong or missing line
-numbers and counts in @@ headers, CRLF line endings, a/ b/ prefixes or not.
 """
 
 import hashlib
