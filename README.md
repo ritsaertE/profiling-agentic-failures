@@ -21,7 +21,7 @@ pip install -r requirements.txt
 ```
 
 
-The following files were copied from `delftdata/agenti-ai-guarantees`. Where they are edited is visible in the code.
+The following files were copied from `delftdata/agenti-ai-guarantees`. Where they are edited is indicated in the code.
 
 ```
 profiling-agentic-failures  

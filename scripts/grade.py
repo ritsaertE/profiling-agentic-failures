@@ -25,16 +25,10 @@ dropped: resolved and test_frac replace it. Raw artifacts are never
 modified; the mechanical diff is saved as patch.mechanical.diff and the
 repaired emitted diff as patch.normalized.diff (repairs logged).
 
-Stage 4 is SWE-bench's own evaluation (task_env.evaluate): the patch is
-applied in the task's official Docker image, the task's eval.sh applies the
-gold test patch and runs the tests, SWE-bench's log parser reads the result.
-resolved = every FAIL_TO_PASS test passes (this project's definition);
-swebench_resolved additionally requires every PASS_TO_PASS test to pass.
-Each row records gold_check (valid / unchecked / "invalid: <reason>"), the
-task's gold check: "gold patch fails" means the environment does not
-reproduce the fix, so the row's test results say nothing about the agents;
-"F2P pass without fix" means some FAIL_TO_PASS tests do not depend on the
-fix, which inflates test_frac. Needs Docker Desktop running.
+EDIT to originial repo:
+Stage 4 has been replaced with SWE-Bench's own evaluation. It uses Docker desktop 
+and a docker image from the SWE-Bench dataset. It contains the Fail to pass and pass 
+pass tests. Needs Docker Desktop running to be executed
 
 Usage:
   python scripts/grade.py                          # all non-mock runs
