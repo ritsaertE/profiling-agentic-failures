@@ -16,9 +16,12 @@ Gap 1 - did the patch itself change, and how close is it to the gold patch?
 
 Gap 2 - did a conflict actually change what a node saw or what survived?
   Versions            reconstructs every file version a node could read: the
-                      seed is tasks/<id>/repo/<path>, a node's version is its
-                      FILE block in runs/<run>/nodes/<node>.txt (the same
-                      parse execute_graph applies). New traces store a sha1
+                      seed is tasks/<id>/repo/<path>; a node's version is, in
+                      diff runs, the file execute_graph stored under
+                      runs/<run>/versions/<node>/<path> (its diff applied to
+                      the version it saw), and in the earlier FILE-block runs
+                      its FILE block in runs/<run>/nodes/<node>.txt (the same
+                      parse execute_graph applied). New traces store a sha1
                       per read, which is checked against the reconstruction.
   staleness           lines between the version a node read and the version
                       the plan meant it to read
@@ -170,8 +173,15 @@ class Versions:
 
     def blocks(self, node: str) -> dict:
         if node not in self._blocks:
-            txt = read_text(self.run_dir / "nodes" / f"{node}.txt") or ""
-            self._blocks[node] = {p: c for p, c in FILE_BLOCK.findall(txt)}
+            vdir = self.run_dir / "versions" / node
+            if vdir.is_dir():  # diff runs: the stored whole files
+                self._blocks[node] = {
+                    f.relative_to(vdir).as_posix(): read_text(f)
+                    for f in vdir.rglob("*") if f.is_file()}
+            else:  # FILE-block runs: parse the node's raw output
+                txt = read_text(self.run_dir / "nodes" / f"{node}.txt") or ""
+                self._blocks[node] = {p: c
+                                      for p, c in FILE_BLOCK.findall(txt)}
         return self._blocks[node]
 
     def get(self, path: str, writer):
