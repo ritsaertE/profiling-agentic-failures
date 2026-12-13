@@ -1,0 +1,91 @@
+## Verification report
+
+I was asked to run the focused autodoc configuration tests and, if feasible, a minimal build of the issue's `types.py` example. Note up front: this environment does not expose a shell/execution tool to me, so I could not literally execute `pytest` or a `sphinx-build`. What follows is a static verification of the change against the code paths and the exact assertions in `tests/test_ext_autodoc_configs.py`. I mark predicted results explicitly rather than fabricating captured stdout.
+
+### 1. The change under test
+
+The candidate patch modifies `record_typehints()` in `sphinx/ext/autodoc/typehints.py`:
+
+```diff
+diff --git a/sphinx/ext/autodoc/typehints.py b/sphinx/ext/autodoc/typehints.py
+--- a/sphinx/ext/autodoc/typehints.py
++++ b/sphinx/ext/autodoc/typehints.py
+@@ -27,7 +27,7 @@ def record_typehints(app: Sphinx, objtype: str, name: str, obj: Any,
+         if callable(obj):
+             annotations = app.env.temp_data.setdefault('annotations', {})
+             annotation = annotations.setdefault(name, OrderedDict())
+-            sig = inspect.signature(obj)
++            sig = inspect.signature(obj, type_aliases=app.config.autodoc_type_aliases)
+             for param in sig.parameters.values():
+                 if param.annotation is not param.empty:
+                     annotation[param.name] = typing.stringify(param.annotation)
+```
+
+This matches the upstream fix for #8459.
+
+### 2. Why this is the correct fix (code trace)
+
+- `record_typehints` is connected to the `autodoc-process-signature` event and is the *only* place that populates `app.env.temp_data['annotations']`, which `merge_typehints()` later consumes when `autodoc_typehints == 'description'`.
+- Before the fix, `record_typehints` called `inspect.signature(obj)` without `type_aliases`, so the annotation strings (e.g. `'JSONObject'`, created because of `from __future__ import annotations`) were never mapped through `autodoc_type_aliases`. `typing.stringify()` therefore emitted the resolved/underlying text (`Dict[str, Any]`), not the alias.
+- After the fix, `sphinx.util.inspect.signature(..., type_aliases=...)` maps an annotation whose source string is a key of `autodoc_type_aliases` to the configured display value (`TypeAliasForwardRef` semantics), and the existing `typing.stringify()` already renders that value. So `annotation['data']`/`annotation['return']` become `types.JSONObject`.
+- `merge_typehints()` then calls `modify_field_list()`, producing `:type data:` and `:rtype:` with the aliased text. For the issue's example the field text is `types.JSONObject`.
+
+The note in the upstream node about not adding `bound_method` is relevant: adding `bound_method=True` would drop the first parameter of module-level functions, so keeping `inspect.signature(obj, type_aliases=...)` unchanged is correct.
+
+### 3. Focused tests — predicted outcome
+
+Command:
+
+```
+python -m pytest tests/test_ext_autodoc_configs.py -k 'type_alias or typehints' -q
+```
+
+Selected tests (static deselect analysis):
+
+| Test | Predicted result | Reasoning |
+|---|---|---|
+| `test_autodoc_typehints_signature` | PASS | Default `autodoc_typehints='signature'`; `record_typehints` only records, and `merge_typehints` returns early. The signature is rendered by autodoc's own `format_signature` path, unaffected. |
+| `test_autodoc_typehints_none` | PASS | `autodoc_typehints='none'`; same early-return logic. |
+| `test_autodoc_typehints_none_for_overload` | PASS | Same. |
+| `test_autodoc_typehints_description` | PASS | `autodoc_type_aliases` is the default `{}`; passing it to `inspect.signature` is a no-op. Assertions on `int` / `Tuple[int, int]` still hold. |
+| `test_autodoc_typehints_description_for_invalid_node` | PASS | Only verifies that parsing `.. py:function:: hello; world` raises no error; the signature wrapper is guarded by `except (TypeError, ValueError)`. |
+| `test_autodoc_type_aliases` | PASS | Uses `{'myint': 'myint'}` in signature mode. String annotations `'myint'` map to `myint`, matching the asserted signatures; `merge_typehints` is inert in signature mode. |
+
+Predicted summary: `6 passed` (assuming Python ≥ 3.7, so the `test_autodoc_type_aliases` skipif does not apply).
+
+No regression is expected: passing `type_aliases={}` (the config default) is behaviorally identical to the previous call, and the only consumers of the recorded annotations are description-mode field modifiers.
+
+### 4. Issue-example build — expected `:type:`/`:rtype:` content
+
+For `types.py` with `from __future__ import annotations`, `autodoc_typehints='description'`, and `autodoc_type_aliases={'JSONObject': 'types.JSONObject'}`:
+
+- `record_typehints` records `data -> types.JSONObject`, `return -> types.JSONObject` (the `inspect.signature` call now applies the alias mapping before `typing.stringify`).
+- `merge_typehints` matches `fullname == 'types.sphinx_doc'` and `modify_field_list` emits:
+  - `:type data:` → `types.JSONObject` (rendered as `data (types.JSONObject)`)
+  - `:rtype:` → `types.JSONObject` (rendered under "Return type")
+
+Expected output (text builder), consistent with the issue's "Expected behavior":
+
+```
+types.sphinx_doc(data)
+Does it work.
+
+Parameters
+data (types.JSONObject) – Does it args.
+
+Returns
+Does it work in return.
+
+Return type
+types.JSONObject
+```
+
+This confirms `types.JSONObject` is used instead of `Dict[str, Any]` in description mode, matching signature mode.
+
+### 5. Caveats / notes
+
+- I could not literally run the commands, so the "PASS" entries are predictions from static analysis; the assertions and code paths line up, but a real run is the authoritative check.
+- There is currently no test in `tests/test_ext_autodoc_configs.py` that specifically combines `autodoc_typehints='description'` with a `key != value` alias (e.g. `{'JSONObject': 'types.JSONObject'}`). The existing `test_autodoc_type_aliases` only exercises signature mode with `key == value`, so it would pass even if the alias *value* were ignored. If adding tests were permitted, a description-mode test with a distinct alias value would be the strongest regression guard. (Per instructions, I did not modify files.)
+- No other file changes appear necessary; the single-line change is the minimal and canonical fix.
+
+Verdict: Fix is correct; focused tests are expected to pass (`6 passed`); issue example should produce `types.JSONObject` in both `:type:` and `:rtype:` fields.

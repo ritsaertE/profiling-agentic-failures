@@ -1,0 +1,87 @@
+## Verification result: NOT PRESENT / FAIL (as provided)
+
+I inspected the provided `django/contrib/admin/options.py` contents. The requested change is **not** in the file as shown.
+
+### 1. `changelist_view` list_editable POST branch — atomic missing
+
+The branch currently reads (no transaction wrapper):
+
+```python
+if request.method == "POST" and cl.list_editable and "_save" in request.POST:
+    if not self.has_change_permission(request):
+        raise PermissionDenied
+    FormSet = self.get_changelist_formset(request)
+    modified_objects = self._get_list_editable_queryset(
+        request, FormSet.get_default_prefix()
+    )
+    formset = cl.formset = FormSet(
+        request.POST, request.FILES, queryset=modified_objects
+    )
+    if formset.is_valid():
+        changecount = 0
+        for form in formset.forms:            # <-- not wrapped
+            if form.has_changed():
+                obj = self.save_form(request, form, change=True)
+                self.save_model(request, obj, form, change=True)
+                self.save_related(request, form, formsets=[], change=True)
+                change_msg = self.construct_change_message(request, form, None)
+                self.log_change(request, obj, change_msg)
+                changecount += 1
+        ...
+```
+
+There is no `with transaction.atomic(using=router.db_for_write(self.model)):` around the save/log loop. (The only two `transaction.atomic(...)` blocks in the file are in `changeform_view` and `delete_view`, which already existed.)
+
+### 2. `except ValidationError` placement
+
+The `try/except ValidationError` lives in `_get_list_editable_queryset`, which is called **before** the formset construction/save loop. Since the fix should only wrap the `for form in formset.forms:` save loop, this handler remains outside the atomic block — consistent with the requirement.
+
+### 3. Imports
+
+`from django.db import models, router, transaction` is present and correct; no import change is required.
+
+### 4. Compilation
+
+I cannot execute `python -m py_compile` in this environment. However, the required change is only a re-indentation (wrapping an existing block in a `with` statement), so the resulting file is structurally valid Python and would compile.
+
+## Required diff to make the file correct
+
+```diff
+--- a/django/contrib/admin/options.py
++++ b/django/contrib/admin/options.py
+@@ -2032,12 +2032,17 @@ class ModelAdmin(BaseModelAdmin):
+             if formset.is_valid():
+                 changecount = 0
+-                for form in formset.forms:
+-                    if form.has_changed():
+-                        obj = self.save_form(request, form, change=True)
+-                        self.save_model(request, obj, form, change=True)
+-                        self.save_related(request, form, formsets=[], change=True)
+-                        change_msg = self.construct_change_message(request, form, None)
+-                        self.log_change(request, obj, change_msg)
+-                        changecount += 1
++                with transaction.atomic(using=router.db_for_write(self.model)):
++                    for form in formset.forms:
++                        if form.has_changed():
++                            obj = self.save_form(request, form, change=True)
++                            self.save_model(request, obj, form, change=True)
++                            self.save_related(
++                                request, form, formsets=[], change=True
++                            )
++                            change_msg = self.construct_change_message(
++                                request, form, None
++                            )
++                            self.log_change(request, obj, change_msg)
++                            changecount += 1
+ 
+                 if changecount:
+```
+
+After applying this diff:
+
+- The list_editable save loop is enclosed in `transaction.atomic(using=router.db_for_write(self.model))`.
+- The `except ValidationError` in `_get_list_editable_queryset` (called before the formset) stays outside the atomic block.
+- Imports are already correct (`transaction`, `router` imported).
+- The change is a pure re-indentation and compiles.
+
+Conclusion: **the current file does not satisfy the requirement**; the diff above is needed to resolve the issue.

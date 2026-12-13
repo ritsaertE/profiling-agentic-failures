@@ -1,0 +1,174 @@
+ANALYSIS: COLLECTING ANNOTATION ALIAS REFERENCES
+
+1. There is no get_refs() in the inspected revision
+-----------------------------------------------
+In the supplied versions of django/db/models/expressions.py, django/db/models/sql/where.py, and django/db/models/sql/query.py, no class defines a get_refs() method. There is also no Query.get_refs(), WhereNode.get_refs(), or BaseExpression.get_refs().
+
+The available equivalent is to walk the expression tree through get_source_expressions() and look for Ref nodes. The only expression node in these files that carries an annotation-alias-like name is Ref, whose attribute is .refs.
+
+2. Core traversal API
+-----------------------------------------------
+BaseExpression (expressions.py):
+  - get_source_expressions() -> [] by default; subclasses override.
+  - set_source_expressions(exprs).
+  - flatten() -> yields self and recursively yields descendant expressions. It handles children that have flatten(); otherwise yields the child as-is. Useful for simple trees, but it assumes each child is either a nested expression with flatten() or an opaque leaf.
+  - contains_aggregate, contains_over_clause, contains_column_references are cached properties that recurse exactly via get_source_expressions(). They show the intended recursion pattern.
+  - replace_expressions(replacements) shallow-copies the expression and recursively replaces source expressions. It uses "if replacement := replacements.get(self)" first.
+  - copy(), relabeled_clone(change_map), prefix_references(), get_group_by_cols(), get_source_fields().
+
+Concrete subclasses:
+  - Func.get_source_expressions() -> self.source_expressions.
+  - Value -> no sources; get_group_by_cols() -> [].
+  - Col -> no sources; contains_column_references = True; get_group_by_cols() -> [self].
+  - OrderBy.get_source_expressions() -> [self.expression].
+  - Case.get_source_expressions() -> self.cases + [self.default].
+  - When.get_source_expressions() -> [self.condition, self.result].
+  - Subquery/Exists.get_source_expressions() -> [self.query].
+  - Window.get_source_expressions() -> [source_expression, partition_by, order_by, frame].
+  - F is NOT a BaseExpression: it inherits only Combinable. It has .name and resolve_expression(), but no get_source_expressions()/get_refs(). A collector that sees F must treat F.name specially or resolve it first.
+
+WhereNode (where.py):
+  - WhereNode subclasses tree.Node, not BaseExpression.
+  - get_source_expressions() -> self.children[:].
+  - set_source_expressions(children).
+  - leaves() yields non-WhereNode descendants.
+  - clone(), relabeled_clone(), replace_expressions().
+  - replace_expressions() recursively calls child.replace_expressions(replacements) on every child. Caveat: NothingNode, ExtraWhere, and SubqueryConstraint in this module do not implement replace_expressions(), so applying WhereNode.replace_expressions() to a tree containing those will fail.
+  - contains_aggregate and contains_over_clause are cached recursive properties.
+  - get_group_by_cols() recursively walks children.
+  - No get_refs().
+
+Query (query.py):
+  - Does not override get_source_expressions(); inherited BaseExpression default returns [].
+  - query.where, query.annotations, query.annotation_select, query.annotation_select_mask, query.order_by, query.extra_order_by, query.select, query.group_by are the data structures to inspect.
+  - _gen_cols(exprs, include_external=False) is the existing safe recursive walker. It:
+      yields Col instances;
+      optionally follows get_external_cols();
+      otherwise recurses through expr.get_source_expressions() if that attribute exists.
+    It is a good model for a guarded alias walker.
+  - _gen_col_aliases(exprs) yields expr.alias for each Col found.
+  - get_external_cols() walks chain(self.annotations.values(), self.where.children).
+  - resolve_ref(name, allow_joins=True, reuse=None, summarize=False):
+      If name is an annotation and summarize is False, returns the annotation expression itself (inlined), NOT a Ref.
+      If summarize is True, returns Ref(name, self.annotation_select[name]).
+  - rewrite_cols(annotation, col_cnt) walks annotation.get_source_expressions(); it reuses selected annotation aliases by creating Ref(col_alias, expr), and creates generated "__colN" aliases for columns/aggregates not already selected.
+  - set_group_by(allow_aliases=True) may create Ref(alias, annotation) for non-aggregate annotations when grouping by alias.
+  - set_annotation_mask(names), append_annotation_mask(names), annotation_select (cached via _annotation_select_cache).
+  - reset_refcounts(to_counts), ref_alias(alias), unref_alias(alias), count_active_tables().
+  - get_count(using): clones the query, adds Count("*") as alias "__count" with is_summary=True, then calls get_aggregation(using, ["__count"]).
+  - get_aggregation(using, added_aggregate_names): decides whether to use a subquery. Its existing_annotations list is built from self.annotations, not from annotation_select. The subquery condition checks isinstance(self.group_by, tuple), is_sliced, existing_annotations, distinct, and combinator. It then moves is_summary annotations into the outer AggregateQuery using rewrite_cols/relabeled_clone and removes them from the inner query annotations/mask.
+
+3. Ref source-expression behavior
+-----------------------------------------------
+Ref is defined in expressions.py as:
+
+    class Ref(Expression):
+        def __init__(self, refs, source):
+            super().__init__()
+            self.refs, self.source = refs, source
+
+  - .refs is a string naming a query column alias. In this codebase it is used for:
+      * annotation alias references (resolve_ref(summarize=True), set_group_by),
+      * generated subquery column aliases such as "__col1" (rewrite_cols).
+  - .source is the expression being referenced.
+  - get_source_expressions() -> [self.source].
+  - set_source_expressions(exprs) assigns (self.source,) = exprs.
+  - resolve_expression() returns self unchanged; the source is assumed already resolved.
+  - relabeled_clone(relabels) returns self unchanged; Ref names are not table-alias relabeled.
+  - as_sql() returns connection.ops.quote_name(self.refs), [].
+  - get_group_by_cols() -> [self].
+  - Ref does not override replace_expressions(); it inherits BaseExpression.replace_expressions(), which will recurse into .source when Ref itself is not replaced.
+  - Ref does not define get_refs(). A get_refs() override would normally return {self.refs}; whether it should also recurse into .source depends on whether one wants transitive source refs collected at the same time.
+
+Important: Ref is the only node whose .refs explicitly names an annotation/column alias. A filter or ordering expression that was built by inlining an annotation does not contain Ref; it contains the annotation expression object itself (or a transform of it). See section 6.
+
+4. Existing annotation-lookup helper, refs_expression
+-----------------------------------------------
+query_utils.refs_expression(lookup_parts, annotations) is imported and used by Query.solve_lookup_type(). For a lookup path such as "n__gt", it finds the longest prefix present in annotations and returns (annotation_expression, remaining_lookup_parts). It returns the annotation expression itself, not a Ref. This is what causes annotation filters to inline the annotation expression in the WHERE tree.
+
+5. Recommended generic alias collector (equivalent to get_refs)
+-----------------------------------------------
+A guarded recursive helper over the available API:
+
+    def collect_refs(expr):
+        refs = set()
+        if expr is None:
+            return refs
+        if isinstance(expr, Ref):
+            refs.add(expr.refs)
+            # Either return here for direct refs only, or keep descending
+            # into expr.source for nested refs.
+        if hasattr(expr, "get_source_expressions"):
+            for child in expr.get_source_expressions():
+                refs |= collect_refs(child)
+        return refs
+
+Notes:
+  - The hasattr guard is required because WhereNode children can include ExtraWhere, NothingNode, and SubqueryConstraint, which do not expose get_source_expressions().
+  - Lookup instances (from django/db/models/lookups.py, not shown here) are Expression subclasses; they expose get_source_expressions() returning [lhs, rhs]. They are the normal leaves of a WhereNode.
+  - F has no get_source_expressions(); handle F specially by checking F.name against annotations.
+
+If the eventual patch adds methods, the natural locations are:
+  - BaseExpression.get_refs(): recursively union child.get_refs() over get_source_expressions(), skipping None.
+  - Ref.get_refs(): return {self.refs} (and possibly not recurse into source).
+  - WhereNode.get_refs(): either add explicitly using its get_source_expressions(), or make the collector a free function because WhereNode does not inherit BaseExpression.
+  - Query: a method that explicitly inspects query.where, query.order_by/extra_order_by, and query.annotations, because Query itself has no get_source_expressions() payload.
+
+6. Computing a transitive closure of referenced aliases
+-----------------------------------------------
+Root references:
+  A. Filters: walk query.where and collect aliases from Ref nodes. WhereNode.get_source_expressions() and WhereNode.leaves() give access.
+  B. Ordering: walk query.order_by and query.extra_order_by.
+       - If an item is a string, strip a leading "-" and check the first LOOKUP_SEP part against query.annotations. add_ordering() explicitly permits annotation aliases as strings without validating them, so a bare alias here is a real reference.
+       - If an item is OrderBy, recurse via get_source_expressions().
+       - If an item is F, check F.name's first LOOKUP_SEP component against query.annotations.
+       - extra_order_by can contain strings or (column, direction) forms; treat string/expression roots conservatively.
+  C. Other kept annotations: for each alias already kept, collect refs from query.annotations[alias].
+
+Transitive closure algorithm:
+
+    referenced = collect_refs(query.where) | collect_order_refs(query)
+    changed = True
+    while changed:
+        changed = False
+        for alias in list(referenced):
+            annotation = query.annotations.get(alias)
+            if annotation is None:
+                continue
+            refs = collect_refs(annotation)
+            if not refs <= referenced:
+                referenced |= refs
+                changed = True
+
+    unused_aliases = set(query.annotations) - referenced
+
+This yields the set of annotation aliases that must remain if annotations are stripped: aliases directly or indirectly referenced by filters, ordering, or other kept annotations.
+
+Potential extension: if query.select or query.group_by are expected to remain meaningful in a general implementation, include their expressions as roots too. For the specific count() path, get_aggregation() clears select/ordering on the outer query, so the relevant roots are filter references and annotation-to-annotation dependencies, plus whatever ordering policy is chosen per the ticket description.
+
+7. Critical caveat: annotations inlined into filters/order_by are not Ref nodes
+-----------------------------------------------
+Because Query.resolve_ref(name, summarize=False) returns the annotation expression itself, the WHERE tree for:
+
+    qs.annotate(n=Count("chapters")).filter(n__gt=1)
+
+contains the Count("chapters") expression (or a transform of it) directly, not Ref("n", ...). Therefore collect_refs(query.where) will NOT discover "n" by alias. To handle this, one of the following is needed:
+
+  (a) Identity/equality scan: recursively walk query.where (and ordering expressions) and, for every node, check whether it is the same object (or equal by Expression.identity) as any query.annotations[alias]. This can over-keep when annotations compare equal, but over-keeping is conservative and safe.
+
+  (b) Substitution pass: on a clone, use replace_expressions() to replace each annotation expression with Ref(alias, annotation_expression), then collect_refs on the substituted tree. Caveats:
+        - WhereNode.replace_expressions() unconditionally calls replace_expressions() on every child; ExtraWhere, NothingNode, and SubqueryConstraint do not implement it.
+        - Expression equality/hash uses Expression.identity, so distinct but equal annotations can collide.
+        - F explicitly implements replace_expressions() as replacements.get(self, self).
+
+  (c) Additional guard in get_aggregation: if annotations are stripped, do not rely only on existing_annotations to choose the subquery path; query.where.contains_aggregate (and contains_over_clause) should also be taken into account, because an inlined aggregate predicate in WHERE/HAVING still requires the subquery/GROUP BY semantics.
+
+A correct strip implementation must decide this deliberately. Simply collecting Ref aliases and deleting other annotations will not detect "annotation referenced by filter" when the filter has the annotation inlined.
+
+8. Practical notes for pruning annotations after computing the closure
+-----------------------------------------------
+  - query.annotation_select is cached in _annotation_select_cache. After changing query.annotations or the mask, call query.set_annotation_mask(...) (or otherwise invalidate the cache) to avoid stale annotation_select results.
+  - get_aggregation() builds existing_annotations from query.annotations, so deleting aliases can change whether count() takes the efficient non-subquery path. That is the intended effect, but see the inlined-filter caveat above.
+  - Annotation resolution may already have joined related tables and incremented alias_refcount. Deleting an annotation from query.annotations and annotation_select_mask does not by itself unref those aliases. The SQL FROM clause is driven by alias_refcount, so joins added solely for a removed annotation can remain unless refcounts are recomputed. Available helpers for this area are Query._gen_cols/_gen_col_aliases, Query.reset_refcounts(to_counts), Query.ref_alias/unref_alias, and Query.count_active_tables().
+  - Ref aliases created by set_group_by() may already be present in query.group_by if grouping was materialized. If those aliases are pruned, group_by must be kept consistent, or only prune before group_by/select materialization (e.g., at the start of get_count()/get_aggregation()).
+  - The summarize behavior of resolve_ref() (returning Ref(name, annotation_select[name])) is the main source of annotation alias Refs in aggregation-related trees; Query.rewrite_cols() is the main source of generated "__colN" Refs. Ref.refs therefore is not always an annotation alias; closure code should only follow names found in query.annotations.

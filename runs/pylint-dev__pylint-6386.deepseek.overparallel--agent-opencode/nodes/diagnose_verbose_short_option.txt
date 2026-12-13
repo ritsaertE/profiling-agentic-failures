@@ -1,0 +1,108 @@
+## Diagnosis
+
+Root cause is the mismatch between the argparse registration of the `verbose` option and the pre-processing of command-line args.
+
+- `pylint/lint/base_options.py` defines `verbose` with:
+  ```python
+  "action": _DoNothingAction,
+  "short": "v",
+  ```
+- `_DoNothingAction` (in `pylint/config/callback_actions.py`) never sets `nargs`, so it inherits the argparse default `nargs=None`. That means argparse treats both `-v` and `--verbose` as options that consume exactly one value.
+- `--verbose` only *appears* to work because `pylint/config/utils.py::_preprocess_options` strips it before argparse ever sees it:
+  ```python
+  "--verbose": (False, _set_verbose_mode)
+  ```
+  and sets `run.verbose = True`.
+- However `_preprocess_options` has an early-out:
+  ```python
+  if not argument.startswith("--"):
+      processed_args.append(argument)
+      ...
+  ```
+  so `-v` is never pre-processed. It reaches argparse, which then complains `argument --verbose/-v: expected one argument`.
+- The `VERBOSE` metavar in help comes from the same `nargs=None` + `dest="verbose"`: argparse derives the placeholder `VERBOSE` from the destination. Setting `nargs=0` makes argparse render the option as a flag (`-v, --verbose`) with no metavar.
+
+So two things are needed: (a) make the argparse action zero-argument (fixes `-v` and removes `VERBOSE`), and (b) make `-v` go through the same pre-processing as `--verbose` so it actually enables verbose mode.
+
+## Files / code shape
+
+### 1. `pylint/config/callback_actions.py` (primary fix)
+
+Give `_DoNothingAction` an `__init__` that forces `nargs=0`, mirroring the style already used by `_AccessRunObjectAction` / `_MessageHelpAction`:
+
+```python
+class _DoNothingAction(_CallbackAction):
+    """Action that just passes. ..."""
+
+    def __init__(
+        self,
+        option_strings: Sequence[str],
+        dest: str,
+        nargs: None = None,
+        const: None = None,
+        default: None = None,
+        type: None = None,
+        choices: None = None,
+        required: bool = False,
+        help: str = "",
+        metavar: str = "",
+    ) -> None:
+        super().__init__(
+            option_strings,
+            dest,
+            0,          # <-- nargs=0 makes it a flag / removes VERBOSE metavar
+            const,
+            default,
+            type,
+            choices,
+            required,
+            help,
+            metavar,
+        )
+
+    def __call__(...) -> None:   # unchanged
+        return None
+```
+
+This alone stops the `expected one argument` error for `-v` and removes the `VERBOSE` placeholder from `--help`. (A narrower alternative is to add `"kwargs": {"nargs": 0}` to the `verbose` optdict in `pylint/lint/base_options.py`; the `_DoNothingAction` change is cleaner because all of its options are pre-processed and never need an argparse value.)
+
+### 2. `pylint/config/utils.py` (make `-v` actually select verbose mode)
+
+With only `nargs=0`, `-v` is accepted but `_DoNothingAction` does nothing, so `run.verbose` stays `False`. Add the short spelling to the pre-processing map and let short options through:
+
+```python
+PREPROCESSABLE_OPTIONS: dict[...] = {
+    "--init-hook": (True, _init_hook),
+    "--rcfile": (True, _set_rcfile),
+    "--output": (True, _set_output),
+    "--load-plugins": (True, _add_plugins),
+    "--verbose": (False, _set_verbose_mode),
+    "-v": (False, _set_verbose_mode),                 # <-- add
+    "--enable-all-extensions": (False, _enable_all_extensions),
+}
+```
+
+and in `_preprocess_options` change the skip guard so short options are examined too (non-listed short options are simply appended unchanged, so this is safe):
+
+```python
+if not argument.startswith("-"):        # was startswith("--")
+    processed_args.append(argument)
+    i += 1
+    continue
+```
+
+`_set_verbose_mode` already asserts the value is `None`, which holds for `-v`; `-v=...` will correctly raise `ArgumentPreprocessingError`.
+
+### 3. `tests/config/test_argparse_config.py` (regression test)
+
+Add one test to the existing `TestArgparseOptionsProviderMixin` class (it already has `EMPTY_MODULE`, `Run`, and `pytest` imported). The test should assert both “no argparse error” and “verbose mode was enabled”, which exercises both production changes:
+
+```python
+@staticmethod
+def test_verbose_short_option() -> None:
+    """The short -v flag should behave like --verbose (no argument)."""
+    run = Run([EMPTY_MODULE, "-v"], exit=False)
+    assert run.verbose
+```
+
+(`exit=False` avoids a `SystemExit` based on the lint score of `empty.py`; if the bug were still present, `Run(...)` would raise `SystemExit(2)` from argparse’s `expected one argument`, so the test still fails on the original code. With only `nargs=0` and no pre-processing change it would also fail because `run.verbose` would be `False`.)

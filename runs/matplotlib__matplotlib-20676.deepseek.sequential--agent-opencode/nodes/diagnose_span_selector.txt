@@ -1,0 +1,112 @@
+Diagnosis
+
+The interactive-only expansion to x=0 is caused by the two edge-handle lines that `SpanSelector` creates when `interactive=True`, not by the dummy selection rectangle in this checkout.
+
+Relevant call chain:
+
+1. `SpanSelector.__init__`
+   - creates `self._rectprops` from `rectprops`
+   - stores `self._interactive = interactive`
+   - resets `self.canvas = None`, `self.artists = []`, then calls `self.new_axes(ax)`
+   - if `self._interactive`, calls `self._setup_edge_handle(props)`
+
+2. `SpanSelector.new_axes`
+   - creates `self._rect`:
+     ```python
+     self._rect = Rectangle((0, 0), w, h,
+                            transform=trans,
+                            visible=False,
+                            **self._rectprops)
+     self.ax.add_patch(self._rect)
+     ```
+   - for horizontal selectors, `w, h = 0, 1` and `trans = ax.get_xaxis_transform()`.
+   - so `self.extents` is initially `(0, 0)`: `_rect.get_x()` is 0 and width is 0.
+
+3. `SpanSelector._setup_edge_handle`
+   - calls:
+     ```python
+     self._edge_handles = ToolLineHandles(
+         self.ax, self.extents, direction=self.direction,
+         line_props=props, useblit=self.useblit)
+     ```
+   - thus `positions == (0, 0)`.
+
+4. `ToolLineHandles.__init__`
+   - sets `line_props['visible'] = False` and `line_props['animated'] = useblit`
+   - calls:
+     ```python
+     line_fun = ax.axvline if self.direction == 'horizontal' else ax.axhline
+     self.artists = [line_fun(p, **line_props) for p in positions]
+     ```
+   - for a horizontal selector this executes essentially `ax.axvline(0, visible=False, ...)`.
+   - `Axes.axvline` goes through `Axes.plot`/`Axes.add_line`; `Axes.add_line` in `lib/matplotlib/axes/_base.py` unconditionally calls `self._update_line_limits(line)`.
+   - `_update_line_limits` updates `self.dataLim` via `dataLim.update_from_path(...)`. The line transform is the x-axis blended transform (`ax.get_xaxis_transform()`), so the x branch maps to `transData` and x=0 is inserted into `dataLim.intervalx`.
+   - `visible=False` does not prevent this, because neither `add_line` nor `_update_line_limits` checks artist visibility.
+
+Later autoscaling/drawing uses the now-poisoned `dataLim.intervalx == (0, 20)` and expands the x-limits to include 0. This is exactly why the bug is interactive-only: without interactive handles, no `axvline`/`axhline` at 0 is added.
+
+About the dummy Rectangle
+
+In the checked-out source, `self._rect` is already constructed with `visible=False`:
+
+```python
+self._rect = Rectangle((0, 0), w, h,
+                       transform=trans,
+                       visible=False,
+                       **self._rectprops)
+```
+
+So it is not “added while visible” in this version. Also, `ax.add_patch` calls `_update_patch_limits` regardless of visibility, so relying only on `visible=False` is not a general guarantee against data-limit changes. Nevertheless, the rectangle is not the interactive-specific trigger here; `self._edge_handles.artists` are.
+
+There is also a latent “duplicate `visible` keyword” hazard if a user supplies `rectprops={'visible': ...}`. To make the rectangle construction robust and ensure only one `visible` key is present, merge props before construction:
+
+```python
+rectprops = dict(self._rectprops, visible=False)
+self._rect = Rectangle((0, 0), w, h, transform=trans, **rectprops)
+```
+
+That is a good defensive cleanup, but it does not by itself fix the reported bug.
+
+Minimal fix for the actual bug
+
+Do not add the edge handles through `Axes.axvline`/`Axes.axhline` (`add_line` path), because that updates `dataLim`. Instead construct `Line2D` artists directly and add them with `Axes.add_artist`, which does not call `_update_line_limits`.
+
+In `ToolLineHandles.__init__`, replace the `line_fun`/`axvline`/`axhline` block with something equivalent to:
+
+```python
+if self.direction == 'horizontal':
+    self.artists = [
+        Line2D([p, p], [0, 1], transform=ax.get_xaxis_transform(),
+               **line_props)
+        for p in positions
+    ]
+else:
+    self.artists = [
+        Line2D([0, 1], [p, p], transform=ax.get_yaxis_transform(),
+               **line_props)
+        for p in positions
+    ]
+for artist in self.artists:
+    ax.add_artist(artist)
+```
+
+This preserves the invisible, animated handle artists and their data positions, while preventing `Axes.add_line` from extending `ax.dataLim` to 0. Alternatively, keep using `ax.axvline`/`axhline` but then restore `ax.dataLim`, which is more fragile and not recommended.
+
+Minimal regression test
+
+Add to `lib/matplotlib/tests/test_widgets.py`:
+
+```python
+def test_span_selector_interactive_does_not_change_xlim():
+    fig, ax = plt.subplots()
+    ax.plot([10, 20], [10, 20])
+    expected = ax.get_xlim()  # Settle the initial autoscale.
+
+    widgets.SpanSelector(ax, lambda *args: None, 'horizontal',
+                         interactive=True)
+
+    ax.autoscale_view()
+    assert_allclose(ax.get_xlim(), expected)
+```
+
+Before the fix, constructing the interactive `SpanSelector` inserts x=0 into `dataLim`; the subsequent `autoscale_view()` expands `get_xlim()` to include 0. After the fix, the limits remain the same as the plain plotted data limits.

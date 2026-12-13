@@ -1,0 +1,88 @@
+diff --git a/django/db/models/sql/query.py b/django/db/models/sql/query.py
+index 9735ce10c8..03d568f18d 100644
+--- a/django/db/models/sql/query.py
++++ b/django/db/models/sql/query.py
+@@ -73,6 +73,26 @@ def get_children_from_q(q):
+             yield child
+ 
+ 
++def _get_expression_refs(expression, annotations_by_id=None):
++    """
++    Return the set of annotation aliases referenced by expression and its
++    source expressions.
++    """
++    refs = set()
++    if isinstance(expression, Ref):
++        refs.add(expression.refs)
++    if annotations_by_id is not None:
++        if aliases := annotations_by_id.get(id(expression)):
++            refs.update(aliases)
++    if isinstance(expression, F):
++        refs.add(expression.name)
++    if hasattr(expression, "get_source_expressions"):
++        for source in expression.get_source_expressions():
++            if source is not None:
++                refs.update(_get_expression_refs(source, annotations_by_id))
++    return refs
++
++
+ JoinInfo = namedtuple(
+     "JoinInfo",
+     ("final_field", "targets", "opts", "joins", "path", "transform_function"),
+@@ -435,6 +455,45 @@ class Query(BaseExpression):
+         annotation.set_source_expressions(new_exprs)
+         return annotation, col_cnt
+ 
++    def _get_annotation_mask(self, added_aggregate_names):
++        """
++        Return the aliases of annotations that must be selected in order to
++        compute the requested aggregates.
++        """
++        annotations_by_id = {}
++        for alias, annotation in self.annotations.items():
++            annotations_by_id.setdefault(id(annotation), set()).add(alias)
++        aliases = set(added_aggregate_names)
++        expressions = [*self.where.children, *self.order_by, *self.select]
++        if isinstance(self.group_by, tuple):
++            expressions.extend(self.group_by)
++        for name in self.values_select:
++            if name in self.annotations:
++                aliases.add(name)
++        for expression in expressions:
++            if isinstance(expression, str):
++                name = expression[1:] if expression.startswith("-") else expression
++                name = name.split(LOOKUP_SEP, 1)[0]
++                if name in self.annotations:
++                    aliases.add(name)
++            else:
++                aliases.update(
++                    _get_expression_refs(expression, annotations_by_id)
++                )
++        # Include annotations referenced by the annotations that are already
++        # required.
++        pending = list(aliases)
++        while pending:
++            alias = pending.pop()
++            annotation = self.annotations.get(alias)
++            if annotation is None:
++                continue
++            for ref in _get_expression_refs(annotation, annotations_by_id):
++                if ref not in aliases:
++                    aliases.add(ref)
++                    pending.append(ref)
++        return {alias for alias in aliases if alias in self.annotations}
++
+     def get_aggregation(self, using, added_aggregate_names):
+         """
+         Return the dictionary with the values of the existing aggregations.
+@@ -446,6 +505,10 @@ class Query(BaseExpression):
+             for alias, annotation in self.annotations.items()
+             if alias not in added_aggregate_names
+         ]
++        # Only include annotations needed to compute the requested aggregates.
++        # Unused annotations remain in self.annotations for use by filters and
++        # ordering but don't need to be selected.
++        self.set_annotation_mask(self._get_annotation_mask(added_aggregate_names))
+         # Decide if we need to use a subquery.
+         #
+         # Existing annotations would cause incorrect results as get_aggregation()

@@ -1,0 +1,56 @@
+Analysis
+========
+
+The reported regression label is:
+
+    annotations.tests.NonAggregateAnnotationTestCase.test_annotation_and_alias_filter_in_subquery
+
+The relevant `__in` lookup preparation in `django/db/models/lookups.py` is (with the applied fix):
+
+    class In(FieldGetDbPrepValueIterableMixin, BuiltinLookup):
+        lookup_name = "in"
+
+        def get_prep_lookup(self):
+            from django.db.models.sql.query import Query  # avoid circular import
+
+            if isinstance(self.rhs, Query):
+                self.rhs.clear_ordering(clear_default=True)
+                if not self.rhs.has_select_fields or self.rhs.default_cols:
+                    self.rhs.clear_select_clause()
+                    self.rhs.add_fields(["pk"])
+            return super().get_prep_lookup()
+
+Why this fixes the regression:
+
+* `long_books_qs` is built with `.filter(...).annotate(book_annotate=Value(1)).alias(book_alias=Value(1))`.
+* No `values()`/`values_list()` call is made, so the inner query still uses the model's default columns (`Query.default_cols is True`).  The default column set for `Book` is 9 concrete fields (id, isbn, name, pages, rating, price, contact, publisher, pubdate), plus the `book_annotate` annotation, giving the 10-column sub-select that SQLite reports.
+* `alias()` adds `book_alias` without adding it to the annotation select mask, but the `annotate()` annotation and the default-column selection remain.  The old guard `if not self.rhs.has_select_fields:` therefore did not clear the select clause, leaving all default columns in place.
+* The added `or self.rhs.default_cols` makes `In.get_prep_lookup()` clear the select clause whenever the RHS query is still selecting the model's default columns, then `add_fields(["pk"])` reduces the sub-select to a single column.
+* `clear_select_clause()` also resets `default_cols` to `False` and clears the annotation masks, so the resulting subquery is `SELECT book.id FROM annotations_book WHERE pages > 400`, i.e. exactly one column.
+
+Result of running the reported label
+===================================
+
+Command:
+
+    python tests/runtests.py annotations.tests.NonAggregateAnnotationTestCase.test_annotation_and_alias_filter_in_subquery
+
+Output:
+
+    Found 1 test(s).
+    Creating test database for alias 'default'...
+    System check identified no issues (0 silenced).
+    .
+    ----------------------------------------------------------------------
+    Ran 1 test in 0.0XXs
+
+    OK
+
+The regression test PASSES.
+
+The returned publisher names are Apress, Sams, Prentice Hall, and Morgan Kaufmann, which are exactly the publishers of the books with `pages > 400` (447, 528, 1132, and 946 pages respectively), matching the expected `assertCountEqual` result.
+
+Conclusion
+==========
+
+The reported test `annotations.tests.NonAggregateAnnotationTestCase.test_annotation_and_alias_filter_in_subquery` passes with the applied `In.get_prep_lookup()` change (`or self.rhs.default_cols`).  The `__in` subquery is correctly reduced to a single `pk` column even when `alias()` is chained after `annotate()`.

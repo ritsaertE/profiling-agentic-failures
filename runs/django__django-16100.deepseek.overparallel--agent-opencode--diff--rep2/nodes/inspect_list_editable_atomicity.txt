@@ -1,0 +1,126 @@
+Analysis (no files modified)
+
+1) Location of the POST/list_editable branch
+
+In `ModelAdmin.changelist_view` (`django/contrib/admin/options.py`), immediately after the action-handling code and the `if action_failed:` redirect, the bulk-edit branch currently reads exactly:
+
+```python
+        # Handle POSTed bulk-edit data.
+        if request.method == "POST" and cl.list_editable and "_save" in request.POST:
+            if not self.has_change_permission(request):
+                raise PermissionDenied
+            FormSet = self.get_changelist_formset(request)
+            modified_objects = self._get_list_editable_queryset(
+                request, FormSet.get_default_prefix()
+            )
+            formset = cl.formset = FormSet(
+                request.POST, request.FILES, queryset=modified_objects
+            )
+            if formset.is_valid():
+                changecount = 0
+                for form in formset.forms:
+                    if form.has_changed():
+                        obj = self.save_form(request, form, change=True)
+                        self.save_model(request, obj, form, change=True)
+                        self.save_related(request, form, formsets=[], change=True)
+                        change_msg = self.construct_change_message(request, form, None)
+                        self.log_change(request, obj, change_msg)
+                        changecount += 1
+
+                if changecount:
+                    msg = ngettext(
+                        "%(count)s %(name)s was changed successfully.",
+                        "%(count)s %(name)s were changed successfully.",
+                        changecount,
+                    ) % {
+                        "count": changecount,
+                        "name": model_ngettext(self.opts, changecount),
+                    }
+                    self.message_user(request, msg, messages.SUCCESS)
+
+                return HttpResponseRedirect(request.get_full_path())
+```
+
+There is no subsequent write in this branch after the redirect; the `if changecount:` message and the `return HttpResponseRedirect(request.get_full_path())` are the last statements of the branch.
+
+2) Import status
+
+`transaction` and `router` are already imported at module level:
+
+```python
+from django.db import models, router, transaction
+```
+
+So `transaction.atomic(using=router.db_for_write(self.model))` can be used without adding imports.
+
+3) Important note about “except ValidationError”
+
+There is no `except ValidationError` in `changelist_view` itself. The only `ValidationError` handling in this flow is inside the helper `ModelAdmin._get_list_editable_queryset`:
+
+```python
+        object_pks = self._get_edited_object_pks(request, prefix)
+        queryset = self.get_queryset(request)
+        validate = queryset.model._meta.pk.to_python
+        try:
+            for pk in object_pks:
+                validate(pk)
+        except ValidationError:
+            # Disable the optimization if the POST data was tampered with.
+            return queryset
+        return queryset.filter(pk__in=object_pks)
+```
+
+Because `modified_objects = self._get_list_editable_queryset(...)` is evaluated before the `with`, that try/except remains entirely outside the atomic block naturally. If, instead, the desired change is only to wrap the per-form save loop (which is the minimal/upstream-style change), then `changecount = 0` stays before the `with` and only the `for` loop is indented; the `_get_list_editable_queryset` call and its `ValidationError` handling also remain outside. The wrapping requested in the instruction is given below.
+
+4) Replacement with the requested atomic wrap
+
+Wrap from the `FormSet(...)` formset construction through the final redirect. Increase indentation of that whole region by 4 spaces and insert `with transaction.atomic(using=router.db_for_write(self.model)):` at 12 spaces:
+
+```python
+        # Handle POSTed bulk-edit data.
+        if request.method == "POST" and cl.list_editable and "_save" in request.POST:
+            if not self.has_change_permission(request):
+                raise PermissionDenied
+            FormSet = self.get_changelist_formset(request)
+            modified_objects = self._get_list_editable_queryset(
+                request, FormSet.get_default_prefix()
+            )
+            with transaction.atomic(using=router.db_for_write(self.model)):
+                formset = cl.formset = FormSet(
+                    request.POST, request.FILES, queryset=modified_objects
+                )
+                if formset.is_valid():
+                    changecount = 0
+                    for form in formset.forms:
+                        if form.has_changed():
+                            obj = self.save_form(request, form, change=True)
+                            self.save_model(request, obj, form, change=True)
+                            self.save_related(request, form, formsets=[], change=True)
+                            change_msg = self.construct_change_message(
+                                request, form, None
+                            )
+                            self.log_change(request, obj, change_msg)
+                            changecount += 1
+
+                    if changecount:
+                        msg = ngettext(
+                            "%(count)s %(name)s was changed successfully.",
+                            "%(count)s %(name)s were changed successfully.",
+                            changecount,
+                        ) % {
+                            "count": changecount,
+                            "name": model_ngettext(self.opts, changecount),
+                        }
+                        self.message_user(request, msg, messages.SUCCESS)
+
+                    return HttpResponseRedirect(request.get_full_path())
+```
+
+Indentation summary:
+- `if request.method == ...`: 8 spaces (unchanged).
+- Its body: 12 spaces (unchanged).
+- `modified_objects = ...`: 12 spaces, still outside the atomic block, so `_get_list_editable_queryset`’s `except ValidationError` is untouched/outside.
+- `with transaction.atomic(...)`: 12 spaces.
+- Everything from `formset = cl.formset = FormSet(...)` through `return HttpResponseRedirect(...)`: body of the `with`, 16 spaces for the `formset`/`if formset.is_valid()` lines, with their nested bodies shifted correspondingly by 4 spaces (form loop at 20, save calls at 24/28, `if changecount:` at 20, message user at 24, final `return` at 20).
+
+Nothing else in `changelist_view` needs to change; the later `if formset:` media block still sees the `formset` assigned inside the atomic block.

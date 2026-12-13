@@ -1,0 +1,107 @@
+Diagnosis
+---------
+
+The dummy selection artist is `SpanSelector._rect`. It is created in `SpanSelector.new_axes()` in `lib/matplotlib/widgets.py`:
+
+```python
+if self.direction == 'horizontal':
+    trans = ax.get_xaxis_transform()
+    w, h = 0, 1
+...
+self._rect = Rectangle((0, 0), w, h,
+                       transform=trans,
+                       visible=False,
+                       **self._rectprops)
+self.ax.add_patch(self._rect)
+```
+
+For a horizontal selector, `w == 0`, `h == 1`, and `trans` is the blended x-data/y-axes transform. Thus the rectangle path contains the x-coordinate `0`.
+
+In this checkout, the rectangle is actually constructed with `visible=False`. So the premise that it is added while visible is not correct for this revision. However, visibility is irrelevant to the autoscaling code here:
+
+- `Axes.add_patch()` always calls `self._update_patch_limits(p)`.
+- `_update_patch_limits()` only early-returns for a `Rectangle` when both width and height are zero. Here height is `1`, so it proceeds.
+- It transforms the rectangle vertices to data coordinates and calls `update_datalim(...)`, adding `x=0` to `ax.dataLim`.
+
+The interactive path adds further pollution in `SpanSelector.__init__()` via:
+
+```python
+if self._interactive:
+    self._edge_order = ['min', 'max']
+    self._setup_edge_handle(props)
+```
+
+`_setup_edge_handle()` calls:
+
+```python
+self._edge_handles = ToolLineHandles(self.ax, self.extents, ...)
+```
+
+At construction time, `self.extents` is derived from `self._rect` and is `(0, 0)`. `ToolLineHandles.__init__()` then does, for a horizontal selector:
+
+```python
+line_fun = ax.axvline
+self.artists = [line_fun(p, **line_props) for p in positions]
+```
+
+`axvline()` calls `Axes.add_line()`, which calls `_update_line_limits()` unconditionally, again adding `x=0` to the data limits. So the interactive selector gets extra x=0 contributions from the two edge-handle lines as well.
+
+Minimal fix
+-----------
+
+A `visible=False` argument alone is insufficient because neither `Axes.add_patch()` nor `Axes.add_line()` checks visibility before updating `dataLim`.
+
+If the goal is only to avoid the duplicate `visible` keyword and force invisibility through merged props, the safe constructor form is:
+
+```python
+rectprops = {**self._rectprops, 'visible': False}
+self._rect = Rectangle((0, 0), w, h,
+                       transform=trans,
+                       **rectprops)
+```
+
+This avoids `visible=False, **self._rectprops` raising `TypeError` if `rectprops` already contains `visible`. But for this revision, that alone is not sufficient to fix the limits.
+
+The minimal complete widget-level fix is to add the dummy artists without touching the axes data limits:
+
+- In `SpanSelector.new_axes()`, replace:
+  ```python
+  self.ax.add_patch(self._rect)
+  ```
+  with:
+  ```python
+  self.ax.add_artist(self._rect)
+  ```
+  `add_artist()` adds the rectangle for drawing but does not call `_update_patch_limits()`.
+
+- In `ToolLineHandles.__init__()`, avoid `ax.axvline()` / `ax.axhline()`, which auto-update data limits. Construct the `Line2D` objects directly with `ax.get_xaxis_transform()` / `ax.get_yaxis_transform()` and add them with `ax.add_artist()`.
+
+Alternatively, a small Axes-side fix would be to make the existing `visible=False` effective:
+
+```python
+# Axes.add_patch
+if p.get_visible():
+    self._update_patch_limits(p)
+
+# Axes.add_line
+if line.get_visible():
+    self._update_line_limits(line)
+```
+
+That is smaller but changes autoscaling behavior globally, so the widget-local `add_artist()` approach is safer.
+
+Regression test
+---------------
+
+A minimal regression test should assert that creating the selector does not introduce `0` into the data limits / x-limits:
+
+```python
+def test_span_selector_interactive_does_not_autoscale_to_zero():
+    fig, ax = plt.subplots()
+    ax.plot([10, 20], [10, 20])
+    widgets.SpanSelector(ax, lambda vmin, vmax: None, "horizontal",
+                         interactive=True)
+    assert ax.get_xlim()[0] > 0
+```
+
+This reproduces the reported example and fails when `x=0` is incorporated into `ax.dataLim`.

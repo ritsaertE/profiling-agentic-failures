@@ -1,0 +1,53 @@
+There is no `Query._annotations` attribute in these files. The authoritative mapping is `Query.annotations` (alias -> resolved expression). `_annotation_select_cache` is only a cache for the derived `annotation_select` view.
+
+What the relevant state means
+- `Query.annotations` contains every annotation known to the query, including annotations masked out of SELECT by `values()`/`alias()`.
+- `Query.annotation_select_mask` is either:
+  - `None`: all annotations are selected, or
+  - a set of aliases: only those aliases are selected.
+- `Query.annotation_select` returns the aliases/expressions that will actually be put in the SELECT clause. If the mask is `None`, it returns all `annotations`; otherwise it filters `annotations` by the mask and caches the result in `_annotation_select_cache`.
+- `Query.clone()` copies `annotations` and an explicit mask, but resets `_annotation_select_cache = None`.
+- `set_annotation_mask()`/`append_annotation_mask()` update the mask and clear `_annotation_select_cache`.
+
+How `Query.get_aggregation()` uses them
+- It first checks `if not self.annotation_select: return {}`.
+- `existing_annotations` is built from `self.annotations`, not from `annotation_select` and not from the mask:
+  - all annotations except aliases in `added_aggregate_names`.
+  - Therefore a masked-out annotation still counts as an existing annotation and can force the subquery path.
+- It uses the subquery path when any of these hold:
+  - `group_by` is a tuple,
+  - the query is sliced,
+  - `existing_annotations` is non-empty,
+  - `distinct` is set,
+  - the query is a combinator query.
+- In the subquery path it clones the query, sets `inner_query.subquery = True`, and does:
+  - `inner_query.set_annotation_mask(self.annotation_select)`, so the inner query mask is rebuilt from the currently selected annotations.
+  - If there is any existing aggregate-containing annotation and default columns are used, it groups the inner query by the model PK.
+  - It iterates `inner_query.annotation_select.items()`.
+  - For every annotation where `expression.is_summary` is true, it rewrites column references, moves the expression to the outer `AggregateQuery.annotations`, deletes it from `inner_query.annotations`, removes it from the inner mask, and resets the inner annotation mask/cache.
+  - Non-summary annotations remain in the inner query.
+- This is why an unused `Count('chapters')` annotation causes trouble for count: it is present in `self.annotations`, so it makes `existing_annotations` non-empty and forces the subquery path. Because it is also a summary expression (aggregate), it is then moved to the outer aggregate query and compiled into the outer SELECT even though count only needs `__count`.
+- `get_count()` adds `Count("*")` as `__count` with `is_summary=True`, then calls `get_aggregation(using, ["__count"])`. The `added_aggregate_names` exclusion is what keeps `__count` itself out of `existing_annotations`.
+
+How the compiler uses them
+- `SQLCompiler.get_select()` iterates `self.query.annotation_select.items()`, not `self.query.annotations` directly. Only selected annotations become SELECT columns and get entries in the annotation column map.
+- `SQLCompiler.get_group_by()` iterates `self.query.annotation_select.items()` and uses the expressions for GROUP BY handling.
+- `_order_by_pairs()` may inspect both `annotation_select` and `annotations`: selected annotations are referenced through `Ref`, while masked-out annotations can still be resolved from `annotations` when ordering by them.
+- `SQLAggregateCompiler.as_sql()`—used for the outer query in the subquery aggregation path—iterates `self.query.annotation_select.values()` to generate the aggregate SELECT list.
+- Therefore compiler output is governed by `annotation_select`; but `get_aggregation()` inspects `annotations` before compilation to decide whether a subquery is needed and which summary expressions are moved to the outer aggregate.
+
+Existing aggregate annotations
+- `existing_annotations` includes them regardless of mask.
+- `has_existing_aggregate_annotations` checks those expressions for `contains_aggregate` and can add a PK GROUP BY to the inner query.
+- In the subquery path, only expressions with `is_summary` are moved to the outer query. Aggregate annotations that should remain in the inner query are not moved by this loop.
+- An unused aggregate annotation still affects both the subquery decision and, if selected, the outer aggregate SELECT list.
+
+Is pruning `annotations` sufficient for `count()`?
+- Removing unused aliases from `Query.annotations` before `get_count()`/`get_aggregation()` is necessary. Mask-only pruning is not sufficient because `existing_annotations` and `has_existing_aggregate_annotations` read `self.annotations` directly, ignoring the mask.
+- Once an unused alias is removed from `annotations`, it will no longer appear in `existing_annotations`, will not be moved to the outer aggregate query, and will not be compiled by `SQLAggregateCompiler`.
+- However, pruning `annotations` alone is not enough operationally: if the mask or `_annotation_select_cache` still reflects the old annotations, the compiler may still see stale selected expressions. After deleting aliases:
+  - if `annotation_select_mask is None`, leaving it as `None` is correct: only the remaining annotations are selected;
+  - if it is a set, intersect it with the remaining `annotations` keys, or rebuild it with `set_annotation_mask(...)`; this also clears `_annotation_select_cache`;
+  - if mutating the mask directly, explicitly clear `_annotation_select_cache`.
+- Also, only annotations that are truly unused should be removed. An annotation referenced by filters, ordering, another annotation, or an added aggregate must remain so name resolution and expression compilation still work.
+- Finally, pruning annotations does not by itself remove the subquery forced by an already-materialized `group_by` tuple. `get_aggregation()` tests `isinstance(self.group_by, tuple)` independently of `existing_annotations`. So pruning can remove the unused `Count('chapters')` expression from SQL, but a fully simplified `SELECT COUNT(*) FROM book` with no subquery may additionally require clearing/recomputing `group_by` when no retained annotation or filter needs it.

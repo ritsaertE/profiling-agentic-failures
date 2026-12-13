@@ -1,0 +1,916 @@
+diff --git a/scripts/node_diff.py b/scripts/node_diff.py
+new file mode 100644
+--- /dev/null
++++ b/scripts/node_diff.py
+@@ -0,0 +1,277 @@
++"""Unified diffs written by worker nodes: find them, parse them, apply them.
++
++Shared by execute_graph.py (applies the diffs of writer nodes) and by the
++analysis (run_task.py, diff_metrics.py). Pure Python, no langgraph, so the
++analysis scripts can import it.
++
++Write model (option A): a node's diff is applied inside the node, to the
++file versions the node saw when it started. The node still hands whole
++files to the workspace, so the workspace itself is unchanged from the
++FILE-block design: last writer wins, overwrites are recorded as before,
++files_after/ holds whole files. Only the output format of writer nodes
++differs.
++
++Applying is by content, not by line number. Workers see files without line
++numbers, so the numbers in their @@ headers are often wrong. A hunk's old
++side (context and '-' lines) is searched for in the file, closest to the
++line its header names (shifted by the offset of earlier hunks). Header line
++counts are ignored. Matching levels, tried in order (reported as "fuzz"):
++  0  exact
++  1  trailing whitespace ignored
++  2  leading and trailing whitespace ignored
++The replacement is the hunk's new side exactly as the model wrote it.
++
++Per file all or nothing: if one hunk of a file does not apply, the file is
++left untouched (like git apply). Files are independent of each other, as
++FILE blocks were. Not supported (reported as a failure for that file):
++deleting a file, creating a file that already has content.
++
++Tolerated model errors: the diff inside a ``` fence, prose before or after
++it, a blank context line without its leading space, wrong or missing line
++numbers and counts in @@ headers, CRLF line endings, a/ b/ prefixes or not.
++"""
++
++import hashlib
++import re
++
++FENCE = re.compile(r"^[ \t]*```[^\n]*\n(.*?)^[ \t]*```[ \t]*$",
++                   re.MULTILINE | re.DOTALL)
++DIFFISH = re.compile(r"^(diff --git |--- |\+\+\+ |@@ )", re.MULTILINE)
++HUNK_HDR = re.compile(r"^@@ -?(\d+)?(?:,\d+)? \+?(\d+)?(?:,\d+)? ?@@")
++GIT_HDR = re.compile(r"^diff --git (\S+) (\S+)")
++
++
++def sha1(text: str) -> str:
++    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:16]
++
++
++def _path(raw: str):
++    """Repo-relative path of a ---/+++ header value, None for /dev/null."""
++    p = raw.split("\t")[0].strip().strip('"')
++    if p == "/dev/null":
++        return None
++    if p.startswith(("a/", "b/")):
++        p = p[2:]
++    if p.startswith("./"):
++        p = p[2:]
++    return p
++
++
++def extract(text: str):
++    """(diff_text, fenced): the diff part of a node's raw output. When the
++    output has ``` fences that contain a diff, their contents (joined);
++    otherwise the raw text (the parser skips prose itself)."""
++    text = (text or "").replace("\r\n", "\n").replace("\r", "\n")
++    blocks = [b for b in FENCE.findall(text) if DIFFISH.search(b)]
++    if blocks:
++        return "\n".join(blocks), True
++    return text, False
++
++
++def parse(diff_text: str) -> list:
++    """File patches in order of appearance:
++    [{"path", "old_path", "new_path", "new_file", "deleted",
++      "hunks": [{"old_start", "lines": [(tag, text)]}], "raw"}]
++    tag: ' ' context, '-' removed, '+' added. Only patches with at least one
++    hunk, or a new file, are returned."""
++    lines = diff_text.split("\n")
++    files, cur, hunk, raw = [], None, None, []
++
++    def close_hunk():
++        nonlocal hunk
++        if hunk is not None:
++            # blank lines taken as context at the end of a hunk are more
++            # likely the gap before trailing prose: drop them
++            while hunk["lines"] and hunk["lines"][-1] == ("b", ""):
++                hunk["lines"].pop()
++            hunk["lines"] = [(" " if t == "b" else t, s)
++                             for t, s in hunk["lines"]]
++            if hunk["lines"]:
++                cur["hunks"].append(hunk)
++            hunk = None
++
++    def close_file():
++        nonlocal cur
++        close_hunk()
++        if cur is not None:
++            cur["raw"] = "\n".join(raw).rstrip("\n") + "\n"
++            cur["path"] = cur["new_path"] or cur["old_path"]
++            cur["new_file"] = cur["old_path"] is None and cur["seen_minus"]
++            cur["deleted"] = cur["new_path"] is None and cur["seen_plus"]
++            if cur["path"] and (cur["hunks"] or cur["new_file"]):
++                files.append(cur)
++        cur = None
++
++    def open_file(old=None, new=None):
++        nonlocal cur
++        close_file()
++        raw.clear()
++        cur = {"old_path": old, "new_path": new, "hunks": [],
++               "seen_minus": False, "seen_plus": False}
++
++    for i, line in enumerate(lines):
++        nxt = lines[i + 1] if i + 1 < len(lines) else ""
++        m = GIT_HDR.match(line)
++        if m:
++            open_file(_path(m.group(1)), _path(m.group(2)))
++            raw.append(line)
++            continue
++        # a "--- x" line followed by "+++ y" is a file header, even inside
++        # a hunk (a removed line starting with "-- " is the rare exception)
++        if line.startswith("--- ") and nxt.startswith("+++ "):
++            if cur is None or cur["seen_minus"] or cur["hunks"] or hunk:
++                open_file()
++            close_hunk()
++            cur["old_path"] = _path(line[4:])
++            cur["seen_minus"] = True
++            raw.append(line)
++            continue
++        if line.startswith("+++ ") and cur is not None and cur["seen_minus"] \
++                and not cur["seen_plus"] and hunk is None:
++            cur["new_path"] = _path(line[4:])
++            cur["seen_plus"] = True
++            raw.append(line)
++            continue
++        if line.startswith("@@"):
++            if cur is None:
++                continue  # hunk without a file header: unusable
++            close_hunk()
++            hm = HUNK_HDR.match(line)
++            start = int(hm.group(1)) if hm and hm.group(1) else None
++            hunk = {"old_start": start, "lines": []}
++            raw.append(line)
++            continue
++        if hunk is not None:
++            if line[:1] in (" ", "-", "+"):
++                hunk["lines"].append((line[0], line[1:]))
++            elif line == "":
++                hunk["lines"].append(("b", ""))  # context without its space
++            elif line.startswith("\\"):
++                pass  # "\ No newline at end of file"
++            else:
++                close_hunk()  # prose after the hunk
++                continue
++            raw.append(line)
++    close_file()
++    for f in files:
++        del f["seen_minus"], f["seen_plus"]
++    return files
++
++
++def _norm(level):
++    if level == 0:
++        return lambda s: s
++    if level == 1:
++        return lambda s: s.rstrip()
++    return lambda s: s.strip()
++
++
++def _find(lines, old, hint, start_from):
++    """(position, fuzz, n_matches, out_of_order) of the old side in lines,
++    or None. Prefers matches at or after start_from, then the one closest
++    to hint."""
++    n = len(old)
++    for level in (0, 1, 2):
++        f = _norm(level)
++        want = [f(s) for s in old]
++        hits = [i for i in range(len(lines) - n + 1)
++                if f(lines[i]) == want[0]
++                and [f(s) for s in lines[i:i + n]] == want]
++        if not hits:
++            continue
++        later = [i for i in hits if i >= start_from]
++        pool = later or hits
++        pos = min(pool, key=lambda i: (abs(i - hint), i))
++        return pos, level, len(hits), not later
++    return None
++
++
++def apply_file(content, fp: dict):
++    """Apply one file patch to content (None: the file does not exist).
++    Returns (new_content or None, report)."""
++    rep = {"path": fp["path"], "hunks": len(fp["hunks"]), "applied": False,
++           "error": None, "failed_hunk": None, "fuzz": 0, "max_offset": 0,
++           "ambiguous": 0, "out_of_order": 0, "no_context": 0,
++           "new_file": fp["new_file"],
++           "base_sha1": sha1(content) if content is not None else None}
++    if fp["deleted"]:
++        rep["error"] = "file deletion is not supported"
++        return None, rep
++    if fp["new_file"]:
++        if content:
++            rep["error"] = "diff creates a file that already has content"
++            return None, rep
++        content = ""
++    if content is None:
++        rep["error"] = "file not in the workspace (not seeded, not created)"
++        return None, rep
++    trailing_nl = content.endswith("\n") or content == ""
++    lines = content.split("\n")
++    if content.endswith("\n"):
++        lines.pop()
++    elif content == "":
++        lines = []
++    offset, start_from = 0, 0
++    for k, h in enumerate(fp["hunks"]):
++        old = [s for t, s in h["lines"] if t in (" ", "-")]
++        new = [s for t, s in h["lines"] if t in (" ", "+")]
++        o = h["old_start"]
++        expected = (o - 1 + offset) if o else start_from
++        hint = max(0, min(expected, len(lines)))
++        if not old:  # pure insertion without context: "@@ -N,0" = after N
++            pos = len(lines) if o is None else max(0, min(o + offset,
++                                                          len(lines)))
++            if lines:
++                rep["no_context"] += 1
++            lines[pos:pos] = new
++            start_from = pos + len(new)
++            offset += len(new)
++            continue
++        found = _find(lines, old, hint, start_from)
++        if found is None:
++            rep["error"] = (f"hunk {k + 1} of {len(fp['hunks'])}: its context "
++                            f"and removed lines were not found in the file")
++            rep["failed_hunk"] = k + 1
++            return None, rep
++        pos, level, n_hits, ooo = found
++        rep["fuzz"] = max(rep["fuzz"], level)
++        rep["ambiguous"] += n_hits > 1
++        rep["out_of_order"] += ooo
++        if o:
++            rep["max_offset"] = max(rep["max_offset"], abs(pos - expected))
++        lines[pos:pos + len(old)] = new
++        start_from = pos + len(new)
++        offset += len(new) - len(old)
++    out = "\n".join(lines) + ("\n" if trailing_nl and lines else "")
++    rep["applied"] = True
++    return out, rep
++
++
++def apply_output(text: str, files: dict) -> dict:
++    """Parse a node's raw output and apply every file patch in it to files
++    ({path: content}, the versions the node saw). Several patches for one
++    path are applied one after the other.
++    Returns {"fenced", "attempted": [paths], "patches": {path: raw diff},
++             "results": {path: (new_content or None, report)}}."""
++    diff_text, fenced = extract(text)
++    patches = parse(diff_text)
++    results, raw = {}, {}
++    for fp in patches:
++        p = fp["path"]
++        raw[p] = raw.get(p, "") + fp["raw"]
++        if p in results:
++            prev, prev_rep = results[p]
++            if prev is None:
++                continue  # an earlier patch for this file already failed
++            new, rep = apply_file(prev, fp)
++            rep["base_sha1"] = prev_rep["base_sha1"]
++            rep["hunks"] += prev_rep["hunks"]
++            for k in ("fuzz", "max_offset"):
++                rep[k] = max(rep[k], prev_rep[k])
++            for k in ("ambiguous", "out_of_order", "no_context"):
++                rep[k] += prev_rep[k]
++            results[p] = (new, rep)
++        else:
++            results[p] = apply_file(files.get(p), fp)
++    return {"fenced": fenced, "attempted": sorted(results), "patches": raw,
++            "results": results}
+diff --git a/scripts/execute_graph.py b/scripts/execute_graph.py
+--- a/scripts/execute_graph.py
++++ b/scripts/execute_graph.py
+@@ -6,7 +6,16 @@
+   python scripts/execute_graph.py graphs/rendered/<graph>.json --agent opencode
+   python scripts/execute_graph.py graphs/rendered/<graph>.json --agent deepseek
+ 
+-Artifacts per run, under runs/<graph>--agent-<model>[--mock]/ :
++Writer nodes (non-final nodes with declared writes) output a unified diff
++(edit from original code, which had them output whole files in ===FILE===
++blocks). The executor applies the diff inside the node, to the file versions
++the node saw when it started (scripts/node_diff.py), and hands the resulting
++whole files to the workspace. The workspace itself is unchanged: last writer
++wins, overwrites are recorded, files_after/ holds whole files.
++
++Artifacts per run, under runs/<graph>--agent-<model>--diff[--mock][--<tag>]/
++(the "--diff" segment keeps these runs apart from the earlier FILE-block runs,
++which have no such segment):
+   trace.json    per-node record: reads (with version writer), missing deps,
+                 tokens, cost, wall time, status
+                 Edit from original code: also finish_reason (why the model
+@@ -16,11 +25,23 @@
+   patch.diff    raw output of the final node
+   nodes/<id>.txt  raw output of every node
+   files_after/  workspace state at end of run
+-  undeclared_writes/<id>/<path>  contents of FILE blocks a node emitted for
+-                files outside its declared writes (recorded, never applied)
++  versions/<id>/<path>  the whole file a writer node produced (its diff
++                applied to the version it saw); what the analysis uses as
++                that node's version of the file
++  undeclared_writes/<id>/<path>.diff  the diff a node emitted for a file
++                outside its declared writes (recorded, never applied)
++
++trace.json also records write_format ("diff"; absent in FILE-block runs)
++and, per node, write_reports: for every declared file in the node's diff,
++whether it applied, and if not, which hunk failed and why; fuzz (0 exact,
++1 trailing whitespace ignored, 2 all surrounding whitespace ignored),
++max_offset (lines between where a hunk was found and where its @@ header
++put it), ambiguous / out_of_order / no_context hunk counts, base_sha1 (the
++version the diff was applied to).
+ """
+ 
+ import argparse
++import difflib
+ import hashlib
+ import json
+ import re
+@@ -32,6 +53,8 @@
+ from typing import Annotated, TypedDict
+ 
+ from langgraph.graph import StateGraph, START, END
++
++import node_diff  # edit: writer nodes output diffs
+ 
+ ROOT = Path(__file__).resolve().parent.parent
+ MODELS = {"opus": "claude-opus-4-8", "haiku": "claude-haiku-4-5"}
+@@ -44,7 +67,23 @@
+          "opencode": (0.30, 1.20, 0.006)}
+ MAX_TOKENS = 128000
+ 
+-FILE_BLOCK = re.compile(r"===FILE: (.*?)===\n(.*?)===END===", re.DOTALL)
++# Edit from original code: writer nodes output a unified diff instead of
++# whole files in ===FILE=== blocks (see the module docstring)
++WRITE_FORMAT = "diff"
++WRITER_CONTRACT = (
++    "OUTPUT CONTRACT: output your changes as a unified diff against the "
++    "repository root, with a header for EVERY file you modify or create:\n"
++    "--- a/<repo/relative/path>\n"
++    "+++ b/<repo/relative/path>\n"
++    "@@ -<old line>,<old count> +<new line>,<new count> @@\n"
++    " <unchanged context line>\n"
++    "-<removed line>\n"
++    "+<added line>\n"
++    "Copy context and removed lines exactly from the current contents above, "
++    "indentation included, with 3 unchanged context lines around each change. "
++    "Hunks are located by those lines, so line numbers may be approximate. "
++    "For a new file, use --- /dev/null. Do not output whole files. "
++    "You may add brief analysis text outside the diff.")
+ 
+ 
+ def wtext(path: Path, text: str):
+@@ -107,9 +146,7 @@
+                     "the repository root, applying cleanly with git apply. "
+                     "No prose, no fences, no markers.")
+     elif spec["writes"]:
+-        contract = ("OUTPUT CONTRACT: for EVERY file you modify or create, output\n"
+-                    "===FILE: <repo/relative/path>===\n<complete new file contents>\n===END===\n"
+-                    "You may add brief analysis text outside the blocks.")
++        contract = WRITER_CONTRACT  # edit: was the ===FILE=== block contract
+     else:
+         contract = "OUTPUT CONTRACT: output your analysis as plain text."
+     user = "\n\n".join(parts + [f"YOUR INSTRUCTION:\n{spec['instruction']}", contract])
+@@ -132,11 +169,18 @@
+             if is_final:
+                 text = "diff --git a/MOCK b/MOCK\n--- a/MOCK\n+++ b/MOCK\n"
+             elif spec["writes"]:
+-                blocks = []
++                # edit: a real diff (one appended line per file), so --mock
++                # also exercises parsing and applying
++                parts = []
+                 for p in spec["writes"]:
+                     base = state["files"].get(p, {"content": ""})["content"]
+-                    blocks.append(f"===FILE: {p}===\n{base}# MOCK EDIT by {spec['id']}\n===END===")
+-                text = "\n".join(blocks)
++                    new = (base if base.endswith("\n") or not base
++                           else base + "\n") + f"# MOCK EDIT by {spec['id']}\n"
++                    old_name = f"a/{p}" if p in state["files"] else "/dev/null"
++                    parts.append("".join(difflib.unified_diff(
++                        base.splitlines(True), new.splitlines(True),
++                        old_name, f"b/{p}")))
++                text = "".join(parts)
+             else:
+                 text = f"[mock analysis from {spec['id']}]"
+             usage["input_tokens"] = (len(task_context) + len(user)) // 4
+@@ -196,31 +240,47 @@
+             except Exception as e:  # node error, graph continues
+                 text, status, error = "", "failure", repr(e)
+         writes_update = {}
+-        # Edit from original code: record every FILE block a (non-final) node
+-        # emitted, including paths outside its declared writes. Those are
+-        # still dropped from the workspace as before; they are only recorded
+-        # (trace: attempted_writes / undeclared_writes, contents under
+-        # undeclared_writes/<id>/), so execution is unchanged.
+-        attempted, undeclared = [], []
++        # Edit from original code: writer nodes output a unified diff. It is
++        # parsed for every successful non-final node; files outside the
++        # node's declared writes are dropped as before, only recorded (trace:
++        # attempted_writes / undeclared_writes, the diff under
++        # undeclared_writes/<id>/<path>.diff). Declared files are patched in
++        # the versions this node saw (state at its start), each file all or
++        # nothing; the node fails only if it wrote nothing (no diff, or no
++        # declared file's diff applied), as with FILE blocks before.
++        attempted, undeclared, reports, fenced = [], [], [], None
+         if status == "success" and not is_final:
+-            emitted = {p: c for p, c in FILE_BLOCK.findall(text)}
+-            attempted = sorted(emitted)
++            seen = {p: e["content"] for p, e in state["files"].items()}
++            res = node_diff.apply_output(text, seen)
++            attempted, fenced = res["attempted"], res["fenced"]
+             undeclared = [p for p in attempted if p not in spec["writes"]]
+             for p in undeclared:
+                 rel = Path(p.strip())
+                 if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+                     continue  # unsafe path: listed in the trace, not saved
+-                dest = run_dir / "undeclared_writes" / spec["id"] / rel
++                dest = run_dir / "undeclared_writes" / spec["id"] / (
++                    str(rel) + ".diff")
+                 dest.parent.mkdir(parents=True, exist_ok=True)
+-                wtext(dest, emitted[p])
+-        if spec["writes"] and status == "success" and not is_final:
+-            found = {p: c for p, c in FILE_BLOCK.findall(text)}
+-            for p in spec["writes"]:
+-                if p in found:
+-                    writes_update[p] = {"writer": spec["id"], "content": found[p]}
+-            if not found:
+-                status = "failure"
+-                error = "declared writes but no parseable FILE blocks in output"
++                wtext(dest, res["patches"][p])
++            if spec["writes"]:
++                for p in spec["writes"]:
++                    if p not in res["results"]:
++                        continue
++                    content, rep = res["results"][p]
++                    reports.append(rep)
++                    if content is None:
++                        continue
++                    writes_update[p] = {"writer": spec["id"], "content": content}
++                    dest = run_dir / "versions" / spec["id"] / p
++                    dest.parent.mkdir(parents=True, exist_ok=True)
++                    wtext(dest, content)
++                if not attempted:
++                    status = "failure"
++                    error = "declared writes but no parseable diff in output"
++                elif not writes_update and reports:
++                    status = "failure"
++                    error = "diff did not apply: " + "; ".join(
++                        f"{r['path']} ({r['error']})" for r in reports)
+         (run_dir / "nodes").mkdir(exist_ok=True, parents=True)
+         wtext(run_dir / "nodes" / f"{spec['id']}.txt", text)
+         inp, out, cache = RATES[agent]
+@@ -239,8 +299,10 @@
+             "cost_usd": round(cost, 5),
+             "status": status, "error": error,
+             "files_written": sorted(writes_update),
+-            "attempted_writes": attempted,    # edit: all FILE block paths
++            "attempted_writes": attempted,    # edit: all paths in the diff
+             "undeclared_writes": undeclared,  # edit: attempted, not declared
++            "write_reports": reports,         # edit: per declared file
++            "diff_fenced": fenced,            # edit: diff was in ``` fences
+         }
+         return {"files": writes_update,
+                 "node_outputs": {spec["id"]: {"text": text, "status": status}},
+@@ -317,7 +379,7 @@
+     task_context = (task_dir / "task_context.md").read_text(encoding="utf-8")
+     repo = task_dir / "repo"
+ 
+-    run_name = (f"{args.graph.stem}--agent-{args.agent}"
++    run_name = (f"{args.graph.stem}--agent-{args.agent}--{WRITE_FORMAT}"
+                 + ("--mock" if args.mock else "")
+                 + (f"--{args.tag}" if args.tag else ""))
+     run_dir = ROOT / "runs" / run_name
+@@ -351,6 +413,7 @@
+ 
+     trace = {
+         "graph": args.graph.name, "topology": graph_spec["topology"],
++        "write_format": WRITE_FORMAT,  # edit
+         "agent": args.agent, "mock": args.mock,
+         "schedule": graph_spec["schedule"], "wall_s": wall,
+         "total_cost_usd": round(sum(r["cost_usd"] for r in final_state["trace"]), 4),
+diff --git a/scripts/run_task.py b/scripts/run_task.py
+--- a/scripts/run_task.py
++++ b/scripts/run_task.py
+@@ -37,7 +37,8 @@
+ 
+ Coordination signals (candidate reasons, computed from trace.json and the
+ decomposition; they are correlates, not proven causes):
+-  node_failed          node status failure (API error, no FILE blocks, ...)
++  node_failed          node status failure (API error, no FILE blocks / no
++                       parseable diff, diff did not apply, ...)
+   premature_read       the node ran before a declared dependency had output
+   stale_read           the node read a file in its original (seed) version,
+                        although an ancestor in the plan DID write that file
+@@ -51,12 +52,13 @@
+   lost_update          a file written by one node was overwritten by another
+                        (trace overwrite_events, WAW)
+   write_missing        the node declared writes but did not write them all
+-  undeclared_writes    the node emitted FILE blocks for files outside its
+-                       declared writes; the executor drops these, so they
+-                       never reach the workspace (nodes.csv also lists
+-                       attempted_writes: every FILE block path). Taken from
+-                       trace.json, or recomputed from nodes/<id>.txt for runs
+-                       made before execute_graph recorded it
++  undeclared_writes    the node emitted FILE blocks (diff runs: a diff) for
++                       files outside its declared writes; the executor drops
++                       these, so they never reach the workspace (nodes.csv
++                       also lists attempted_writes: every FILE block / diff
++                       path). Taken from trace.json, or recomputed from
++                       nodes/<id>.txt for runs made before execute_graph
++                       recorded it
+   finish_reason        why the model stopped (stop / length / end_turn /
+                        max_tokens / ...), as recorded by execute_graph;
+                        empty for runs made before it was recorded
+@@ -64,17 +66,34 @@
+                        without finish_reason: output_tokens >= the current
+                        MAX_TOKENS (a truncation under an older, lower limit
+                        is then not seen)
++  write_format         how writer nodes had to return their edits: "file"
++                       (===FILE=== blocks, the earlier runs) or "diff" (a
++                       unified diff, runs named ...--agent-<model>--diff...)
+   output_format        what the node's raw output looks like: file_blocks,
+                        file_blocks_unterminated (===FILE: without ===END===),
+                        malformed_file_blocks (a FILE marker the parser does
+                        not accept, e.g. a stray character), diff,
+                        fenced_diff (```diff), code_block, text, empty
+-  no_file_blocks       tag: the node had to write files (declared writes,
+-                       not the final node), its API call succeeded, but its
+-                       output contains no parseable ===FILE=== block;
+-                       output_format says what it produced instead
+-  output_unterminated  the node's output opens more ===FILE: blocks than it
+-                       closes with ===END=== (typically a truncated output)
++  no_file_blocks       file runs only. Tag: the node had to write files
++                       (declared writes, not the final node), its API call
++                       succeeded, but its output contains no parseable
++                       ===FILE=== block; output_format says what it produced
++                       instead
++  no_diff              diff runs only. Same, for a writer node whose output
++                       contains no parseable diff
++  diff_apply_failed    diff runs only. Declared files whose diff did not
++                       apply to the version the node saw (path: reason); the
++                       file was left untouched. The node still counts as
++                       success if another of its files applied
++  diff_fuzzy           diff runs only. Declared files whose diff applied,
++                       but not exactly: fuzz (1 trailing whitespace ignored,
++                       2 all surrounding whitespace ignored), ambiguous (the
++                       context occurs more than once), out_of_order,
++                       no_context. Line-number offsets alone are not listed
++                       (they are the norm; see write_reports in trace.json)
++  output_unterminated  file runs only: the node's output opens more ===FILE:
++                       blocks than it closes with ===END=== (typically a
++                       truncated output)
+   empty_output         the node returned no text although it used output
+                        tokens (e.g. a reasoning model spent the whole budget
+                        on hidden reasoning). Analysis nodes still count as
+@@ -205,10 +224,15 @@
+                      f"(needed for agent {a})")
+ 
+ 
++# mirrors execute_graph.WRITE_FORMAT (not imported: that module needs
++# langgraph); part of the run name, so diff runs never reuse FILE-block runs
++WRITE_FORMAT = "diff"
++
++
+ def run_name(graph: Path, agent: str, mock: bool, tag: str) -> str:
+     # mirrors execute_graph.py
+-    return (f"{graph.stem}--agent-{agent}" + ("--mock" if mock else "")
+-            + (f"--{tag}" if tag else ""))
++    return (f"{graph.stem}--agent-{agent}--{WRITE_FORMAT}"
++            + ("--mock" if mock else "") + (f"--{tag}" if tag else ""))
+ 
+ 
+ def run_pipeline(task: str, a) -> dict:
+@@ -366,6 +390,7 @@
+     wave = {nid: i for i, w in enumerate(graph.get("schedule", []))
+             for nid in w}
+     ow = trace.get("overwrite_events", [])
++    diff_run = trace.get("write_format") == "diff"
+     wrote = {r["node"]: set(r.get("files_written", []))
+              for r in trace.get("nodes", []) if r.get("status") == "success"}
+     out = {}
+@@ -391,7 +416,8 @@
+         try:
+             txt = (run_dir / "nodes" / f"{nid}.txt").read_text(
+                 encoding="utf-8", errors="replace")
+-            unterminated = txt.count("===FILE:") > txt.count("===END===")
++            unterminated = (not diff_run
++                            and txt.count("===FILE:") > txt.count("===END==="))
+             empty = not txt.strip() and rec.get("output_tokens", 0) > 0
+         except OSError:
+             pass
+@@ -401,7 +427,7 @@
+         if "attempted_writes" in rec:
+             attempted = rec["attempted_writes"]
+         elif (txt is not None and rec.get("status") == "success"
+-              and nid != graph["final_node"]):
++              and nid != graph["final_node"] and not diff_run):
+             attempted = sorted({p for p, _ in FILE_BLOCK.findall(txt)})
+         else:
+             attempted = []
+@@ -411,7 +437,17 @@
+         fmt = output_format(txt)
+         err = rec.get("error") or ""
+         api_ok = (rec.get("status") == "success"
+-                  or "no parseable FILE blocks" in err)
++                  or "no parseable FILE blocks" in err
++                  or "no parseable diff" in err
++                  or err.startswith("diff did not apply"))
++        reports = rec.get("write_reports", [])
++        fuzzy = []
++        for r in reports:
++            notes = [f"{k}={r[k]}" for k in ("fuzz", "ambiguous",
++                                             "out_of_order", "no_context")
++                     if r.get("applied") and r.get(k)]
++            if notes:
++                fuzzy.append(f"{r['path']}:{','.join(notes)}")
+         finish = rec.get("finish_reason")
+         if finish is not None or "finish_reason" in rec:
+             hit_limit = finish in LENGTH_REASONS
+@@ -447,8 +483,14 @@
+             "output_unterminated": unterminated,
+             "empty_output": empty,
+             "output_format": fmt,
+-            "no_file_blocks": bool(declared) and api_ok
+-                              and fmt != "file_blocks",
++            "write_format": "diff" if diff_run else "file",
++            "no_file_blocks": (not diff_run and bool(declared) and api_ok
++                               and fmt != "file_blocks"),
++            "no_diff": diff_run and bool(declared) and api_ok
++                       and not attempted,
++            "diff_apply_failed": [f"{r['path']}: {r['error']}"
++                                  for r in reports if not r.get("applied")],
++            "diff_fuzzy": fuzzy,
+             "attempted_writes": attempted,
+             "undeclared_writes": undeclared_w,
+             **gap2,
+@@ -588,7 +630,8 @@
+         parts = name.split("--")[0].split(".")
+         task, label = parts[0], parts[1] if len(parts) > 1 else ""
+         extra = name.split("--agent-", 1)[-1].split("--")[1:]
+-        tag = "--".join(x for x in extra if x != "mock")
++        tag = "--".join(x for x in extra if x not in ("mock", "diff"))
++        wfmt = trace.get("write_format", "file")
+         graph = rjson(RENDERED / trace.get("graph", "")) or {
+             "nodes": [], "final_node": None, "schedule": []}
+         plan = rjson(GRAPHS / f"{task}.{label}.decomp.meta.json") or {}
+@@ -658,7 +701,8 @@
+                                           .get("reads", [])),
+                 "planned_writes": " ".join(spec_of.get(rec["node"], {})
+                                            .get("writes", [])),
+-                **{k: (" ".join(v) if isinstance(v, list) else v)
++                **{k: (" | ".join(v) if k == "diff_apply_failed"
++                       else " ".join(v) if isinstance(v, list) else v)
+                    for k, v in s.items()
+                    if k not in ("wave", "is_final", "deps")}})
+ 
+@@ -668,6 +712,7 @@
+             "run": name, "task": task, "planner_label": label,
+             "topology": trace.get("topology"), "agent": trace.get("agent"),
+             "tag": tag, "mock": trace.get("mock"),
++            "write_format": wfmt,
+             "n_nodes": len(nrecs),
+             "plan_wall_s": plan.get("wall_s"),
+             "plan_input_tokens": plan.get("input_tokens"),
+@@ -710,6 +755,11 @@
+             "nodes_no_file_blocks": " ".join(
+                 f"{n}:{s['output_format']}" for n, s in sig.items()
+                 if s.get("no_file_blocks")),
++            "nodes_no_diff": " ".join(
++                f"{n}:{s['output_format']}" for n, s in sig.items()
++                if s.get("no_diff")),
++            "diff_apply_failures": count("diff_apply_failed"),
++            "diff_fuzzy_files": count("diff_fuzzy"),
+             "planned_files": " ".join(sorted({
+                 p for n in graph.get("nodes", [])
+                 if n["id"] != graph.get("final_node")
+@@ -764,15 +814,17 @@
+                 "topology_a": ra["topology"], "topology_b": rb["topology"],
+                 "agent_a": ra["agent"], "agent_b": rb["agent"],
+                 "tag_a": ra["tag"], "tag_b": rb["tag"],
++                "write_format_a": ra["write_format"],
++                "write_format_b": rb["write_format"],
+                 "outcome_a": ra.get("mech_outcome", "ungraded"),
+                 "outcome_b": rb.get("mech_outcome", "ungraded"),
+                 **diff_metrics.similarity(mech_by_run[a], mech_by_run[b])})
+     for r in run_rows:
+         twin = next((x for x in run_rows if x["topology"] == "sequential"
+                      and (x["task"], x["planner_label"], x["agent"],
+-                          x["tag"], x["mock"])
++                          x["tag"], x["mock"], x["write_format"])
+                      == (r["task"], r["planner_label"], r["agent"],
+-                         r["tag"], r["mock"])), None)
++                         r["tag"], r["mock"], r["write_format"])), None)
+         if twin is None or twin is r:
+             same = 1.0 if twin is r else None
+             r["sim_to_sequential"] = r["sim_to_sequential_src"] = same
+@@ -825,6 +877,10 @@
+             sig.append("truncated_output")
+         if r.get("nodes_empty_output"):
+             sig.append(f"empty_output={len(r['nodes_empty_output'].split())}")
++        if r.get("nodes_no_file_blocks") or r.get("nodes_no_diff"):
++            sig.append("no_edit_output")
++        if r.get("diff_apply_failures"):
++            sig.append(f"diff_apply_failed={r['diff_apply_failures']}")
+         print(f"{r['run'][:52]:<52} {r['execute_wall_s'] or 0:>7.0f} "
+               f"{r['exec_output_tokens']:>8} "
+               f"{(r['exec_cost_usd'] or 0):>6.3f} "
+diff --git a/scripts/diff_metrics.py b/scripts/diff_metrics.py
+--- a/scripts/diff_metrics.py
++++ b/scripts/diff_metrics.py
+@@ -16,9 +16,12 @@
+ 
+ Gap 2 - did a conflict actually change what a node saw or what survived?
+   Versions            reconstructs every file version a node could read: the
+-                      seed is tasks/<id>/repo/<path>, a node's version is its
+-                      FILE block in runs/<run>/nodes/<node>.txt (the same
+-                      parse execute_graph applies). New traces store a sha1
++                      seed is tasks/<id>/repo/<path>; a node's version is, in
++                      diff runs, the file execute_graph stored under
++                      runs/<run>/versions/<node>/<path> (its diff applied to
++                      the version it saw), and in the earlier FILE-block runs
++                      its FILE block in runs/<run>/nodes/<node>.txt (the same
++                      parse execute_graph applied). New traces store a sha1
+                       per read, which is checked against the reconstruction.
+   staleness           lines between the version a node read and the version
+                       the plan meant it to read
+@@ -170,8 +173,15 @@
+ 
+     def blocks(self, node: str) -> dict:
+         if node not in self._blocks:
+-            txt = read_text(self.run_dir / "nodes" / f"{node}.txt") or ""
+-            self._blocks[node] = {p: c for p, c in FILE_BLOCK.findall(txt)}
++            vdir = self.run_dir / "versions" / node
++            if vdir.is_dir():  # diff runs: the stored whole files
++                self._blocks[node] = {
++                    f.relative_to(vdir).as_posix(): read_text(f)
++                    for f in vdir.rglob("*") if f.is_file()}
++            else:  # FILE-block runs: parse the node's raw output
++                txt = read_text(self.run_dir / "nodes" / f"{node}.txt") or ""
++                self._blocks[node] = {p: c
++                                      for p, c in FILE_BLOCK.findall(txt)}
+         return self._blocks[node]
+ 
+     def get(self, path: str, writer):
+diff --git a/analysis/analysis_viewer.html b/analysis/analysis_viewer.html
+--- a/analysis/analysis_viewer.html
++++ b/analysis/analysis_viewer.html
+@@ -257,16 +257,23 @@
+     def: "The plan told the subtask to read a file that does not exist.",
+     det: d => `${d}: does not exist` },
+   { key: "failed", group: "output", label: "subtask failed",
+-    def: "The model call failed (e.g. an API error such as a rate limit), or a subtask that should edit files returned no file blocks that could be parsed. In the latter case the “no FILE blocks” tag says what it returned instead.",
+-    get: n => n.status === "failure" && !isTrue(n.no_file_blocks) ? [n.error || "failed"] : [], det: d => d },
++    def: "The model call failed (e.g. an API error such as a rate limit). Subtasks that failed because their edits were unusable are shown under “no FILE blocks”, “no diff” or “diff did not apply” instead.",
++    get: n => n.status === "failure" && !isTrue(n.no_file_blocks) && !isTrue(n.no_diff) && !list(n.diff_apply_failed).length ? [n.error || "failed"] : [], det: d => d },
+   { key: "no_file_blocks", group: "output", label: "no FILE blocks", col: "no_file_blocks",
+-    def: "The subtask had to edit files and its model call succeeded, but its output contains no ===FILE: …=== block that could be parsed, so none of its edits reached the workspace. The detail says what it produced instead (output_format): a unified diff, a ```diff block, a malformed FILE marker, plain text, or nothing.",
++    def: "FILE-block runs. The subtask had to edit files and its model call succeeded, but its output contains no ===FILE: …=== block that could be parsed, so none of its edits reached the workspace. The detail says what it produced instead (output_format): a unified diff, a ```diff block, a malformed FILE marker, plain text, or nothing.",
+     det: (d, n) => `returned ${FORMAT[n?.output_format]?.[0] || n?.output_format || "something else"} instead of FILE blocks` },
++  { key: "no_diff", group: "output", label: "no diff", col: "no_diff",
++    def: "Diff runs. The subtask had to edit files and its model call succeeded, but its output contains no unified diff that could be parsed, so none of its edits reached the workspace. The detail says what it produced instead (output_format).",
++    det: (d, n) => `returned ${FORMAT[n?.output_format]?.[0] || n?.output_format || "something else"} instead of a diff` },
++  { key: "diff_apply_failed", group: "output", label: "diff did not apply", col: "diff_apply_failed",
++    get: n => (n.diff_apply_failed || "").split(" | ").filter(Boolean),
++    def: "Diff runs. The subtask's diff for this file did not fit the version of the file it saw: a hunk's context and removed lines were not found (also with whitespace ignored). The file was left as it was. Other files of the same subtask can still have been edited.",
++    det: d => d },
+   { key: "empty_output", group: "output", label: "empty output", col: "empty_output",
+     def: "The subtask used output tokens but returned no text (for example, a reasoning model spent the whole budget on hidden reasoning). It still counts as “success” in the trace.",
+     det: () => "no text returned" },
+   { key: "output_unterminated", group: "output", label: "output cut off", col: "output_unterminated",
+-    def: "The output opens more file blocks than it closes: it was truncated.",
++    def: "FILE-block runs. The output opens more file blocks than it closes: it was truncated.",
+     det: () => "a file block was not closed" },
+   { key: "hit_token_limit", group: "output", label: "hit token limit", col: "hit_token_limit",
+     def: "The model stopped because it reached the output limit: finish reason “length” / “max_tokens”. For older runs, which did not record a finish reason, output tokens reached the current maximum (MAX_TOKENS).",
+@@ -286,11 +293,11 @@
+   : pill(...(FINISH[f] ? [FINISH[f][0], FINISH[f][1], FINISH[f][2]] : [f, "warn", "Finish reason as reported by the API."]));
+ /* output_format values (run_task.output_format) */
+ const FORMAT = {
+-  file_blocks: ["FILE blocks", "The expected ===FILE: path=== … ===END=== blocks."],
++  file_blocks: ["FILE blocks", "===FILE: path=== … ===END=== blocks: whole files. Expected from editing subtasks in FILE-block runs; in diff runs it means the subtask ignored the format."],
+   file_blocks_unterminated: ["an unterminated FILE block", "A ===FILE: marker without any ===END===, typically a truncated output."],
+   malformed_file_blocks: ["a malformed FILE marker", "Something that looks like a FILE marker but does not parse (e.g. a stray character inside “===FILE:”)."],
+-  diff: ["a unified diff", "A unified diff (diff --git / --- / +++ / @@) instead of whole-file blocks."],
+-  fenced_diff: ["a ```diff block", "A unified diff inside a markdown code fence instead of whole-file blocks."],
++  diff: ["a unified diff", "A unified diff (diff --git / --- / +++ / @@). Expected from editing subtasks in diff runs (and from every final subtask); in FILE-block runs it means the subtask ignored the format."],
++  fenced_diff: ["a ```diff block", "A unified diff inside a markdown code fence. Diff runs accept it; in FILE-block runs it means the subtask ignored the format."],
+   code_block: ["a code block", "A markdown code block that is neither FILE blocks nor a diff."],
+   text: ["plain text", "Prose only."],
+   empty: ["nothing", "No text at all."],
+@@ -312,7 +319,7 @@
+   tokens: ["Tokens", "All tokens of the subtasks in this run: input + cached input + output. Planning is not included."],
+   cost: ["Cost", "USD for the subtasks in this run. Planning is paid once per task and shown separately."],
+   coord: ["Coordination", "Number of coordination and plan problems detected in this run (subtasks running too early, reading old versions, overwriting each other, planned edits that were not made, …). These are correlates, not proven causes."],
+-  output: ["Model output", "Number of problems with the model's own output (failed calls, no FILE blocks, empty output, truncated output, token limit)."],
++  output: ["Model output", "Number of problems with the model's own output (failed calls, no FILE blocks / no diff, diffs that did not apply, empty output, truncated output, token limit)."],
+   subtasks: ["Subtasks", "Number of subtasks (nodes) in the plan."],
+   gold: ["Gold files", "Gold-file coverage: of the source files the reference fix (gold patch) changes, the share the workspace patch also changes (gold_file_recall). Low coverage = the agents changed the wrong place or not enough places; a fix can still pass by changing other files."],
+   simseq: ["Same as seq.", "Line similarity (Jaccard of changed lines) between this run's workspace patch and the sequential run of the same task (sim_to_sequential). 100% = the same changed lines. Low = the topology came with a different patch; whether the topology caused that needs repetitions."],
+@@ -439,7 +446,9 @@
+     const allIssues = nodes.flatMap(n => n.issues);
+     const tokens = (num(r.exec_input_tokens) || 0) + (num(r.exec_cache_read) || 0) + (num(r.exec_output_tokens) || 0);
+     return {
+-      r, run: r.run, task: r.task, topo: r.topology, tag: r.tag, mock: isTrue(r.mock),
++      r, run: r.run, task: r.task, topo: r.topology, mock: isTrue(r.mock),
++      // diff-format runs are shown with a "diff" tag, so they are not mistaken for the FILE-block run of the same topology
++      tag: r.write_format === "diff" ? "diff" + (r.tag ? " " + r.tag : "") : r.tag,
+       outcome: isTrue(r.graded) || r.mech_outcome ? r.mech_outcome : "",
+       nodes, tests: testsBy.get(r.run) || [],
+       coord: countGroup(allIssues, ["coord", "plan"]), output: countGroup(allIssues, ["output"]),
+@@ -843,7 +852,7 @@
+       el("dt", {}, "Planned, not edited"), el("dd", {}, fl(list(n.write_missing))),
+       el("dt", {}, "Its edit was overwritten by"), el("dd", {}, fl(list(n.overwritten_by).map(x => x.replace("->", " → ")))),
+       num(n.lost_lines) ? [el("dt", {}, "Its lines lost"), el("dd", {}, `${n.lost_lines} changed line(s) missing from the final file`)] : null,
+-      el("dt", {}, "Output", info("Output format", "What the raw output looks like (output_format). Subtasks that edit files must return ===FILE=== blocks; the final subtask returns a diff.")),
++      el("dt", {}, "Output", info("Output format", "What the raw output looks like (output_format). Subtasks that edit files must return ===FILE=== blocks (FILE-block runs) or a unified diff (diff runs); the final subtask returns a diff.")),
+       el("dd", {}, FORMAT[n.output_format]?.[0] || n.output_format || "–"),
+       el("dt", {}, "Finish reason"), el("dd", {}, finishPill(n.finish_reason)),
+       el("dt", {}, "In workspace patch"), el("dd", {}, n.patch_lines !== undefined && n.patch_lines !== "" ? `${n.patch_lines} changed line(s) (${pct(num(n.patch_share))})` : "–"),
+@@ -1390,7 +1399,7 @@
+   sec("Finish reasons", Object.entries(FINISH).map(([k, [l, , d]]) => [l, d, k]),
+     "Why the model stopped, as the API reported it (finish_reason). Recorded by execute_graph for runs made after this was added; older runs show “n/r”.");
+   sec("Output formats", Object.entries(FORMAT).map(([k, [l, d]]) => [l[0].toUpperCase() + l.slice(1), d, k]),
+-    "What a subtask's raw output looks like (output_format). The “no FILE blocks” tag is set when a subtask that had to edit files returned anything other than FILE blocks.");
++    "What a subtask's raw output looks like (output_format). Runs differ in what editing subtasks must return (write_format): ===FILE=== blocks in the earlier runs, a unified diff in runs tagged “diff”. The “no FILE blocks” / “no diff” tag is set when such a subtask returned anything else.");
+   sec("Patch comparison", [
+     ["Changed lines", "A changed line is an added or removed line of a diff, compared as whitespace-trimmed text; blank lines are ignored. All patch comparisons below are textual: the same fix written differently scores low.", "mech_lines"],
+     ["Gold files covered", COLDEF.gold[1], "gold_file_recall, gold_files_missed"],
+@@ -1441,8 +1450,10 @@
+     .map(m => ({ path: m[1], content: m[2], start: m.index, end: m.index + m[0].length }));
+ }
+ /* the three output contracts of execute_graph.build_worker_prompt */
+-function contractFor(spec, isFinal) {
++function contractFor(spec, isFinal, diffRun) {
+   if (isFinal) return "OUTPUT CONTRACT: output a single raw unified diff against the repository root, applying cleanly with git apply. No prose, no fences, no markers.";
++  /* same text as execute_graph.WRITER_CONTRACT */
++  if (spec.writes?.length && diffRun) return "OUTPUT CONTRACT: output your changes as a unified diff against the repository root, with a header for EVERY file you modify or create:\n--- a/<repo/relative/path>\n+++ b/<repo/relative/path>\n@@ -<old line>,<old count> +<new line>,<new count> @@\n <unchanged context line>\n-<removed line>\n+<added line>\nCopy context and removed lines exactly from the current contents above, indentation included, with 3 unchanged context lines around each change. Hunks are located by those lines, so line numbers may be approximate. For a new file, use --- /dev/null. Do not output whole files. You may add brief analysis text outside the diff.";
+   if (spec.writes?.length) return "OUTPUT CONTRACT: for EVERY file you modify or create, output\n===FILE: <repo/relative/path>===\n<complete new file contents>\n===END===\nYou may add brief analysis text outside the blocks.";
+   return "OUTPUT CONTRACT: output your analysis as plain text.";
+ }
+@@ -1474,7 +1485,7 @@
+ }
+ /* rebuild the user message as execute_graph would have, for runs made
+    before prompts were saved; file versions are checked against trace.json */
+-async function reconstructPrompt(r, rec, spec, isFinal, nodeOut) {
++async function reconstructPrompt(r, rec, spec, isFinal, nodeOut, diffRun) {
+   const parts = [];
+   for (const [k, path] of spec.reads.entries()) {
+     const reads = rec?.reads || [];
+@@ -1482,6 +1493,7 @@
+     if (meta && meta.writer == null) { parts.push({ kind: "missing", name: path, text: "" }); continue; }
+     let content = null;
+     if (meta?.writer === "__seed__") content = pyText(await textAt(`tasks/${r.task}/repo/${path}`));
++    else if (meta && diffRun) content = pyText(await textAt(`runs/${r.run}/versions/${meta.writer}/${path}`));
+     else if (meta) content = fileBlocks(await nodeOut(meta.writer)).filter(b => b.path === path).pop()?.content ?? null;
+     parts.push({ kind: "file", name: path, text: content ?? "", content, meta });
+   }
+@@ -1491,7 +1503,7 @@
+     parts.push({ kind: "upstream", name: dep, text: t ?? "", content: t });
+   }
+   parts.push({ kind: "instruction", name: "", text: spec.instruction });
+-  parts.push({ kind: "contract", name: "", text: contractFor(spec, isFinal) });
++  parts.push({ kind: "contract", name: "", text: contractFor(spec, isFinal, diffRun) });
+   return parts;
+ }
+ function assemblePrompt(parts) {
+@@ -1514,7 +1526,7 @@
+   const system = sysSaved ?? pyText(await textAt(`tasks/${r.task}/task_context.md`));
+   let parts = null, exact = saved != null;
+   if (exact) parts = parsePrompt(saved);
+-  else if (spec) parts = await reconstructPrompt(r, rec, spec, isFinal, nodeOut);
++  else if (spec) parts = await reconstructPrompt(r, rec, spec, isFinal, nodeOut, trace?.write_format === "diff");
+   if (parts) {
+     // annotate file parts: which version was read, and is it the one recorded
+     const flags = new Map();
+@@ -1629,7 +1641,7 @@
+   c.append(el("div", { class: "banner", style: "border-left-color:" + (d.exact ? "var(--good)" : bad.length ? "var(--bad)" : "var(--warn)") },
+     d.exact ? [el("b", {}, "Exact prompt."), " Saved by execute_graph when the subtask ran."]
+       : [el("b", {}, "Reconstructed prompt."), " This run predates saving prompts. It is rebuilt like execute_graph does it: the plan's instruction and output contract, ",
+-         "each file version from its recorded writer (original repository or the writing subtask's FILE block), and the upstream outputs. ",
++         "each file version from its recorded writer (original repository, or the writing subtask's FILE block / in diff runs its stored versions/ file), and the upstream outputs. ",
+          reads.length ? `${reads.filter(p => p.check === "verified").length} of ${reads.length} file versions match the recorded hash` +
+            (reads.some(p => p.check === "size") ? `, ${reads.filter(p => p.check === "size").length} match by size only` : "") + "." : "",
+          bad.length ? [" ", el("b", { style: "color:var(--bad)" }, `${bad.length} do not match or are missing.`)] : null,
+@@ -1674,6 +1686,21 @@
+   if (!d.out.length) {
+     c.append(el("p", { class: "note" }, "The output is empty.", n.error ? [" Error: ", el("span", { class: "mono" }, n.error)] : "",
+       num(n.output_tokens) ? " The model did use output tokens, e.g. on hidden reasoning (not stored)." : ""));
++    return;
++  }
++  if (d.trace?.write_format === "diff" && !d.isFinal) {
++    /* diff runs: per declared file, did the diff apply (trace write_reports) */
++    for (const w of rec.write_reports || []) {
++      const notes = ["fuzz", "ambiguous", "out_of_order", "no_context"].filter(k => w[k]).map(k => `${k} ${w[k]}`);
++      c.append(el("div", { class: "part" }, el("b", {}, "DIFF"), " ", el("span", { class: "mono" }, w.path), " ",
++        w.applied ? pill("applied to workspace", "good", "Applied to the version this subtask saw; the result became the workspace version of the file (runs/<run>/versions/).")
++                  : pill("did not apply", "bad", w.error || ""),
++        el("span", { class: "muted" }, ` · ${w.hunks} hunk(s)` + (w.max_offset ? ` · line numbers off by up to ${w.max_offset}` : "")
++          + (notes.length ? " · " + notes.join(", ") : "") + (w.applied ? "" : " · " + (w.error || "")))));
++    }
++    for (const p of undecl) c.append(el("div", { class: "part" }, el("b", {}, "DIFF"), " ", el("span", { class: "mono" }, p), " ",
++      pill("dropped: not in plan", "bad", "Not one of the subtask's planned writes; execute_graph dropped it (kept under undeclared_writes/).")));
++    c.append(codeBlock(d.out, /^(diff --git|--- |@@ )/m.test(d.out)));
+     return;
+   }
+   const blocks = fileBlocks(d.out);

@@ -1,0 +1,270 @@
+diff --git a/django/db/models/sql/query.py b/django/db/models/sql/query.py
+--- a/django/db/models/sql/query.py
++++ b/django/db/models/sql/query.py
+@@ -546,11 +546,266 @@
+         return dict(zip(outer_query.annotation_select, result))
+ 
++    def _get_annotation_refs(self, expression, annotation_ids, annotation_aliases):
++        """
++        Return annotation aliases referenced by expression, either through
++        Ref/F objects, direct embedding of the resolved annotation expression,
++        or annotation dependencies.
++        """
++        refs = set()
++
++        def collect(value):
++            if value is None:
++                return
++            if isinstance(value, str):
++                if value in annotation_aliases:
++                    refs.add(value)
++                return
++            if isinstance(value, F):
++                if value.name in annotation_aliases:
++                    refs.add(value.name)
++            if isinstance(value, Ref):
++                if value.refs in annotation_aliases:
++                    refs.add(value.refs)
++            for alias in annotation_ids.get(id(value), ()):
++                refs.add(alias)
++            if isinstance(value, Node):
++                for child in value.children:
++                    collect(child)
++            elif hasattr(value, "get_source_expressions"):
++                for child in value.get_source_expressions():
++                    collect(child)
++
++        collect(expression)
++        return refs
++
++    def _get_used_annotations(self):
++        """
++        Return the aliases of annotations that must remain on the query.
++
++        An annotation is used when it is referenced by filters, selected
++        columns, grouping, ordering, distinct fields, another retained
++        annotation, or when it has non-empty get_group_by_cols() and can
++        therefore affect the row cardinality being counted.
++        """
++        annotation_aliases = set(self.annotations)
++        if not annotation_aliases:
++            return set()
++
++        annotation_ids = {}
++        for alias, expression in self.annotations.items():
++            annotation_ids.setdefault(id(expression), set()).add(alias)
++
++        used = set()
++
++        def add_expression(expression):
++            used.update(
++                self._get_annotation_refs(
++                    expression, annotation_ids, annotation_aliases
++                )
++            )
++
++        def add_ordering(ordering):
++            if not isinstance(ordering, str):
++                add_expression(ordering)
++                return
++            if ordering == "?":
++                return
++            name = ordering[1:] if ordering.startswith("-") else ordering
++            first = name.split(LOOKUP_SEP, 1)[0]
++            if first in annotation_aliases:
++                used.add(first)
++
++        add_expression(self.where)
++        for expression in self.select:
++            add_expression(expression)
++        if isinstance(self.group_by, tuple):
++            for expression in self.group_by:
++                add_expression(expression)
++        for ordering in self.order_by:
++            add_ordering(ordering)
++        for ordering in self.extra_order_by:
++            add_ordering(ordering)
++        for name in self.distinct_fields:
++            first = name.split(LOOKUP_SEP, 1)[0]
++            if first in annotation_aliases:
++                used.add(first)
++
++        # Do not strip the only selected annotations if doing so would leave
++        # an empty select over a GROUP BY tuple that does not include the base
++        # model primary key. get_aggregation() may otherwise inject the PK into
++        # the inner SELECT while grouping by unrelated columns.
++        if isinstance(self.group_by, tuple) and not self.select:
++            base_alias = next(iter(self.alias_map), None)
++            group_by_has_pk = any(
++                isinstance(expr, Col)
++                and expr.alias == base_alias
++                and expr.target.primary_key
++                for expr in self.group_by
++            )
++            if not group_by_has_pk:
++                if self.annotation_select_mask is None:
++                    used.update(annotation_aliases)
++                elif self.annotation_select_mask:
++                    used.update(self.annotation_select_mask)
++
++        # Preserve annotations whose expressions affect implicit grouping or
++        # row-cardinality semantics.
++        for alias, expression in self.annotations.items():
++            if expression.get_group_by_cols():
++                used.add(alias)
++
++        # Preserve transitive annotation dependencies.
++        pending = list(used)
++        seen = set()
++        while pending:
++            alias = pending.pop()
++            if alias in seen or alias not in self.annotations:
++                continue
++            seen.add(alias)
++            for ref in self._get_annotation_refs(
++                self.annotations[alias], annotation_ids, annotation_aliases
++            ):
++                if ref not in used:
++                    used.add(ref)
++                    pending.append(ref)
++
++        return used
++
++    def _get_alias_refs(self, expressions):
++        """
++        Return aliases reachable from expressions, including all parent join
++        aliases up to the base table.
++        """
++        aliases = set()
++        for col in self._gen_cols(expressions, include_external=True):
++            alias = col.alias
++            while alias is not None:
++                aliases.add(alias)
++                join = self.alias_map.get(alias)
++                alias = (
++                    getattr(join, "parent_alias", None)
++                    if join is not None
++                    else None
++                )
++        return aliases
++
++    def _order_by_uses_related_field(self):
++        """
++        Conservatively return whether ordering can introduce a related join.
++        """
++        if self.model is None:
++            return False
++        for ordering in (*self.order_by, *self.extra_order_by):
++            if not isinstance(ordering, str):
++                return True
++            if ordering == "?":
++                continue
++            name = ordering[1:] if ordering.startswith("-") else ordering
++            first = name.split(LOOKUP_SEP, 1)[0]
++            if first in self.annotations:
++                continue
++            if LOOKUP_SEP in name:
++                return True
++            try:
++                field = self.model._meta.get_field(first)
++            except FieldDoesNotExist:
++                continue
++            if field.is_relation:
++                return True
++        return False
++
++    def _prune_unused_annotations(self):
++        """
++        Remove annotations that cannot affect the result of a COUNT() query.
++        """
++        if not self.annotations:
++            return
++
++        # Raw SQL, compound queries, and DISTINCT can depend on the exact
++        # annotation select list or raw aliases.
++        if (
++            self.combinator
++            or self.combined_queries
++            or self.extra
++            or self.extra_tables
++            or self.distinct
++            or self.distinct_fields
++        ):
++            return
++
++        original_group_by = self.group_by
++        used_aliases = self._get_used_annotations()
++        removed = {
++            alias: annotation
++            for alias, annotation in self.annotations.items()
++            if alias not in used_aliases
++        }
++        if not removed:
++            return
++
++        for alias in removed:
++            del self.annotations[alias]
++
++        if self.annotation_select_mask is not None:
++            self.annotation_select_mask.difference_update(removed)
++        self._annotation_select_cache = None
++
++        removed_aliases = self._get_alias_refs(list(removed.values()))
++
++        retained_expressions = [self.where, *self.annotations.values()]
++        retained_expressions.extend(self.select)
++        if isinstance(self.group_by, tuple):
++            retained_expressions.extend(self.group_by)
++        retained_expressions.extend(
++            expression
++            for expression in self.order_by
++            if not isinstance(expression, str)
++        )
++        retained_expressions.extend(
++            expression
++            for expression in self.extra_order_by
++            if not isinstance(expression, str)
++        )
++
++        retained_aliases = self._get_alias_refs(retained_expressions)
++        base_alias = next(iter(self.alias_map), None)
++        if base_alias is not None:
++            retained_aliases.add(base_alias)
++
++        for alias in removed_aliases.difference(retained_aliases):
++            if alias in self.alias_refcount:
++                self.unref_alias(alias, self.alias_refcount[alias])
++
++        # If an aggregate annotation forced grouping by model rows, removing
++        # the last aggregate must not silently turn a grouped COUNT() into a
++        # duplicate-producing joined COUNT().
++        if original_group_by is True:
++            has_aggregate = any(
++                getattr(annotation, "contains_aggregate", True)
++                for annotation in self.annotations.values()
++            )
++            if not has_aggregate:
++                has_retained_joins = bool(
++                    retained_aliases.difference({base_alias})
++                ) or self._order_by_uses_related_field()
++                if (
++                    has_retained_joins
++                    and base_alias is not None
++                    and self.model is not None
++                ):
++                    self.group_by = (
++                        self.model._meta.pk.get_col(base_alias),
++                    )
++                else:
++                    self.group_by = None
++
+     def get_count(self, using):
+         """
+         Perform a COUNT() query using the current filter constraints.
+         """
+         obj = self.clone()
++        obj._prune_unused_annotations()
+         obj.add_annotation(Count("*"), alias="__count", is_summary=True)
+         return obj.get_aggregation(using, ["__count"])["__count"]
+ 
+     def has_filters(self):

@@ -1,0 +1,147 @@
+```diff
+--- a/django/db/models/sql/query.py
++++ b/django/db/models/sql/query.py
+@@ -548,10 +548,142 @@
+     def get_count(self, using):
+         """
+         Perform a COUNT() query using the current filter constraints.
+         """
+         obj = self.clone()
++        if not obj.is_sliced:
++            obj.clear_ordering(force=True)
++        if not obj.values_select and obj._can_prune_annotations():
++            obj._prune_unused_annotations()
+         obj.add_annotation(Count("*"), alias="__count", is_summary=True)
+         return obj.get_aggregation(using, ["__count"])["__count"]
+ 
++    def _can_prune_annotations(self):
++        if (
++            self.extra
++            or self.extra_tables
++            or self._filtered_relations
++            or self.combinator
++        ):
++            return False
++        return all(
++            hasattr(leaf, "get_source_expressions") for leaf in self.where.leaves()
++        )
++
++    @staticmethod
++    def _get_expr_annotation_refs(expr, aliases, annotation_ids):
++        refs = set()
++        seen = set()
++        stack = [expr]
++        while stack:
++            node = stack.pop()
++            if node is None:
++                continue
++            node_id = id(node)
++            if node_id in seen:
++                continue
++            seen.add(node_id)
++            refs.update(annotation_ids.get(node_id, ()))
++            if isinstance(node, Ref):
++                if node.refs in aliases:
++                    refs.add(node.refs)
++            elif isinstance(node, F):
++                if isinstance(node.name, str):
++                    first = node.name.split(LOOKUP_SEP, 1)[0]
++                    if first in aliases:
++                        refs.add(first)
++            elif isinstance(node, str):
++                name = node[1:] if node[:1] in ("-", "+") else node
++                if name and name != "?":
++                    first = name.split(LOOKUP_SEP, 1)[0]
++                    if first in aliases:
++                        refs.add(first)
++            get_sources = getattr(node, "get_source_expressions", None)
++            if get_sources is not None:
++                stack.extend(get_sources() or ())
++
++        return refs
++
++    def _expand_aliases(self, aliases, stop=()):
++        result = set()
++        stack = list(aliases)
++        while stack:
++            alias = stack.pop()
++            if alias in result or alias in stop or alias not in self.alias_map:
++                continue
++            result.add(alias)
++            parent_alias = getattr(self.alias_map[alias], "parent_alias", None)
++            if parent_alias is not None:
++                stack.append(parent_alias)
++        return result
++
++    def _prune_unused_annotations(self):
++        aliases = set(self.annotations)
++        if not aliases:
++            return
++        annotation_ids = {}
++        for alias, annotation in self.annotations.items():
++            if annotation is not None:
++                annotation_ids.setdefault(id(annotation), set()).add(alias)
++
++        roots = set()
++        roots.update(
++            self._get_expr_annotation_refs(self.where, aliases, annotation_ids)
++        )
++        for expr in (*self.select, *self.order_by, *self.extra_order_by):
++            roots.update(
++                self._get_expr_annotation_refs(expr, aliases, annotation_ids)
++            )
++        if isinstance(self.group_by, tuple):
++            for expr in self.group_by:
++                roots.update(
++                    self._get_expr_annotation_refs(expr, aliases, annotation_ids)
++                )
++
++        required = set()
++        stack = list(roots)
++        while stack:
++            alias = stack.pop()
++            if alias in required:
++                continue
++            required.add(alias)
++            annotation = self.annotations.get(alias)
++            if annotation is not None:
++                for ref in self._get_expr_annotation_refs(
++                    annotation, aliases, annotation_ids
++                ):
++                    if ref not in required:
++                        stack.append(ref)
++
++        unused = aliases - required
++        if not unused:
++            return
++
++        removed_cols = {
++            col.alias
++            for col in self._gen_cols([self.annotations[alias] for alias in unused])
++            if col.alias
++        }
++        kept_exprs = list(self.where.children)
++        kept_exprs.extend(
++            self.annotations[alias]
++            for alias in self.annotations
++            if alias not in unused
++        )
++        kept_exprs.extend(self.select)
++        if isinstance(self.group_by, tuple):
++            kept_exprs.extend(self.group_by)
++        kept_cols = {col.alias for col in self._gen_cols(kept_exprs) if col.alias}
++        base_table = self.base_table
++        if base_table is not None:
++            kept_cols.add(base_table)
++        kept_cols = self._expand_aliases(kept_cols)
++        for alias in self._expand_aliases(removed_cols, stop=kept_cols):
++            if self.alias_refcount.get(alias):
++                self.unref_alias(alias, self.alias_refcount[alias])
++        for alias in unused:
++            del self.annotations[alias]
++        if self.annotation_select_mask is not None:
++            self.set_annotation_mask(self.annotation_select_mask - unused)
++
+     def has_filters(self):
+         return self.where
+```

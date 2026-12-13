@@ -1,0 +1,177 @@
+Query.get_count current implementation
+---------------------------------------
+
+In django/db/models/sql/query.py the method is currently exactly:
+
+    def get_count(self, using):
+        """
+        Perform a COUNT() query using the current filter constraints.
+        """
+        obj = self.clone()
+        obj.add_annotation(Count("*"), alias="__count", is_summary=True)
+        return obj.get_aggregation(using, ["__count"])["__count"]
+
+It makes no attempt to remove existing annotations. It clones the query,
+adds a summary Count("*") under the reserved alias "__count", and asks
+get_aggregation() to reduce all annotations to the value of "__count".
+
+How annotations are stored and selected
+---------------------------------------
+
+Query.annotations is a plain dict mapping alias -> resolved expression.
+It is initialized in Query.__init__:
+
+    self.annotations = {}
+
+add_annotation() resolves the expression and, if select is True, appends
+the alias to the annotation-selection mask before storing the expression:
+
+    def add_annotation(self, annotation, alias, is_summary=False, select=True):
+        self.check_alias(alias)
+        annotation = annotation.resolve_expression(
+            self, allow_joins=True, reuse=None, summarize=is_summary
+        )
+        if select:
+            self.append_annotation_mask([alias])
+        else:
+            self.set_annotation_mask(set(self.annotation_select).difference({alias}))
+        self.annotations[alias] = annotation
+
+The selection mask is:
+- annotation_select_mask = None: all entries in Query.annotations are selected.
+- annotation_select_mask = set(...): only those aliases are projected.
+
+annotation_select is therefore only a SELECT-projection view, not the
+authoritative set of annotations present in the query:
+
+    @property
+    def annotation_select(self):
+        if self._annotation_select_cache is not None:
+            return self._annotation_select_cache
+        elif not self.annotations:
+            return {}
+        elif self.annotation_select_mask is not None:
+            self._annotation_select_cache = {
+                k: v
+                for k, v in self.annotations.items()
+                if k in self.annotation_select_mask
+            }
+            return self._annotation_select_cache
+        else:
+            return self.annotations
+
+set_annotation_mask() resets _annotation_select_cache; append_annotation_mask()
+only unions when a mask already exists. clone() copies annotations shallowly,
+copies annotation_select_mask when non-None, and clears _annotation_select_cache:
+
+    obj.annotations = self.annotations.copy()
+    if self.annotation_select_mask is not None:
+        obj.annotation_select_mask = self.annotation_select_mask.copy()
+    obj._annotation_select_cache = None
+
+How an existing annotation forces a count subquery
+--------------------------------------------------
+
+get_aggregation() first computes:
+
+    existing_annotations = [
+        annotation
+        for alias, annotation in self.annotations.items()
+        if alias not in added_aggregate_names
+    ]
+
+For get_count(), added_aggregate_names is ["__count"]. Therefore every
+other annotation, whether selected, masked out, or referenced by a filter,
+is put into existing_annotations.
+
+The subquery decision is:
+
+    if (
+        isinstance(self.group_by, tuple)
+        or self.is_sliced
+        or existing_annotations
+        or self.distinct
+        or self.combinator
+    ):
+
+So a user annotation such as Count("chapters") makes existing_annotations
+truthy and forces this branch. Django then clones the current query as an
+inner query, makes it a subquery, creates an outer AggregateQuery, and keeps
+the user annotation selected in the inner query:
+
+    inner_query = self.clone()
+    inner_query.subquery = True
+    outer_query = AggregateQuery(self.model, inner_query)
+    ...
+    inner_query.set_annotation_mask(self.annotation_select)
+
+The added "__count" annotation is marked is_summary=True, so it is later
+moved from the inner query to the outer AggregateQuery. The unused user
+annotation remains in the inner query and keeps its SELECT expression,
+GROUP BY requirements, and joins. Therefore
+Book.objects.annotate(Count("chapters")).count() can still compile a
+SELECT containing Count("chapters") and a subquery.
+
+Note that if annotate() has also produced a tuple for query.group_by, the
+first condition can independently force a subquery. Any pruning of unused
+annotations therefore may also need to adjust empty/annotation-derived
+group_by state, not just the annotations dict.
+
+Minimal insertion point for pruning
+-----------------------------------
+
+The minimal safe insertion point is inside Query.get_count, immediately
+after:
+
+    obj = self.clone()
+
+and before:
+
+    obj.add_annotation(Count("*"), alias="__count", is_summary=True)
+
+Reasons:
+- get_count() already clones, so pruning there leaves the original Query
+  unchanged.
+- get_aggregation() is shared by aggregate() and other operations where
+  annotations may be semantically required; pruning globally inside
+  get_aggregation() would be too broad.
+- "__count" has not yet been added, so the pruning code does not need to
+  special-case the synthetic count annotation.
+
+What must not be done is merely clearing annotation_select_mask. That only
+changes the SELECT projection. get_aggregation() checks
+self.annotations.items(), not annotation_select, for existing_annotations,
+so a masked-out annotation would still force a subquery.
+
+A safe pruning step at that insertion point needs to:
+- Collect annotation aliases actually reachable from obj.where (filters),
+  obj.order_by / extra_order_by, and, where applicable for the query shape,
+  group_by/select/combined queries and other retained expressions.
+- Walk expression source expressions recursively, because a filter on an
+  annotation stores the resolved annotation expression in the WhereNode via
+  solve_lookup_type()/build_filter(), rather than merely storing the alias
+  string. Refs such as Ref(alias, ...) also need to count.
+- Preserve transitive annotation dependencies: if a retained annotation
+  embeds another annotation expression, the embedded annotation must be kept.
+- Remove only aliases outside that closure from obj.annotations, and update
+  annotation_select_mask (and _annotation_select_cache) consistently.
+- Remove or rewrite any dangling annotation/Ref references in order_by and
+  group_by. If group_by is only an empty/annotation-derived tuple and no
+  grouping remains, it must be reset appropriately so get_aggregation() does
+  not still take the subquery branch.
+- Be careful with joins. Resolving an annotation incremented alias_refcount
+  for any joins it introduced. Deleting only the annotations dict entry does
+  not unref those joins; the compiler still includes aliases with positive
+  refcounts. If a join introduced solely by a removed annotation remains,
+  a direct COUNT(*) can be wrong because one-to-many rows multiply. Joins
+  belonging only to removed annotations must be unref'd/removable, while
+  joins shared with filters, ordering, or kept annotations must remain.
+
+For example, an annotation used like:
+
+    Book.objects.annotate(c=Count("chapters")).filter(c__gt=1).count()
+
+must not be pruned, because the filter contains the resolved Count expression
+and the count needs the grouped/subquery semantics. Conversely, an annotation
+that is only selected and is not reachable from filters, ordering, or a kept
+annotation can be dropped from the count clone.

@@ -1,0 +1,84 @@
+Flow from `QuerySet.count()` to SQL
+------------------------------------
+- `QuerySet.count()` in `django/db/models/query.py` first checks `_result_cache`; otherwise it calls `self.query.get_count(using=self.db)`.
+- `Query.get_count()` in `django/db/models/sql/query.py` clones the query, adds `Count("*")` under `__count`, and calls `get_aggregation(using, ["__count"])`.
+- `Query.get_aggregation()`:
+  - Returns `{}` if `annotation_select` is empty.
+  - Builds `existing_annotations` from `self.annotations`, excluding only the names in `added_aggregate_names`.
+  - Chooses a subquery wrapper when `group_by` is a tuple, the query is sliced, there are existing annotations, `distinct`, or a combinator.
+  - In the subquery path, calls `inner_query.set_annotation_mask(self.annotation_select)`, may force `group_by` to the model PK when `default_cols` and existing aggregate annotations are present, and moves `is_summary` annotations to the outer `AggregateQuery`.
+  - In the direct path, clears `select`, `default_cols`, and `extra` on the same query and aggregates directly.
+- `SQLAggregateCompiler.as_sql()` compiles the outer aggregate and the inner query.
+- `SQLCompiler.get_select()` uses `query.annotation_select`, but `SQLCompiler.get_from_clause()` includes every alias in `query.alias_map` with `alias_refcount > 0`. Therefore masking/removing an annotation from `annotation_select` alone does not remove its joins. `Query.join()` increments `alias_refcount`; only `Query.unref_alias()` / `Query.reset_refcounts()` reduce it. Annotation resolution has already incremented those counts in `Query.resolve_ref()` / `setup_joins()`, so unused annotation joins remain unless explicitly unrefed or refcounts are recomputed.
+
+Annotation storage
+------------------
+- `Query.annotations`: alias -> resolved expression.
+- `Query.annotation_select_mask`: if `None`, all annotations are selected; otherwise only aliases in the mask are exposed by `Query.annotation_select`.
+- `Query.add_annotation()` updates `annotations` and either appends to or removes from the mask via `append_annotation_mask()` / `set_annotation_mask()`.
+- `QuerySet.alias()` stores an annotation with `select=False`; it remains in `annotations` but is masked out of `annotation_select`.
+- `Query.clone()` copies `annotations`, `alias_map`, and `alias_refcount`; `_annotation_select_cache` is reset.
+- `Query.get_aggregation()` currently uses all of `self.annotations` for `existing_annotations`, not just `annotation_select`. Thus even an `alias()` or otherwise masked annotation forces the subquery path.
+
+Which annotation aliases must be preserved
+------------------------------------------
+Starting from the clone used for the count query, compute a transitive “used” set of annotation aliases. Preserve an annotation alias if it is reachable from any of these sources:
+
+1. Filter expressions
+   - Walk all `Query.where` children, including nested `WhereNode`/`Q`/`Lookup` trees and aggregate `filter=` source expressions.
+   - Collect `Ref.refs` values that name an annotation.
+   - Collect unresolved `F.name` values that name an annotation, if any can remain in ordering/filter expressions.
+   - Because `Query.solve_lookup_type()` returns the resolved annotation expression directly when filtering on an annotation alias, a filter may embed the annotation expression without a `Ref`. Preserve annotations whose expression object/identity occurs in `where` as well. Otherwise an aggregate filter such as `annotate(c=Count("chapters")).filter(c__gt=1)` can be stripped from `annotations`, losing the `existing_annotations` signal and therefore the PK grouping needed for the `HAVING` clause.
+
+2. Ordering
+   - `Query.order_by` and `Query.extra_order_by` may contain plain strings equal to an annotation alias.
+   - Expression orderings may contain `OrderBy`, `F`, `Ref`, or an annotation expression. Recurse through `get_source_expressions()` and, for tree nodes, through their children.
+   - Keep these aliases even though `get_aggregation()` often clears ordering. It only does so conditionally in `inner_query.clear_ordering(force=False)`; sliced queries, `distinct_fields`, and `select_for_update` can retain ordering in the inner subquery.
+
+3. Grouping / values interactions
+   - `Query.group_by` may be `True` or a tuple of expressions/refs. If it is a tuple, walk it and preserve aliases referenced by `Ref.refs`, unresolved `F`, string refs, or embedded annotation expressions.
+   - `distinct_fields` can refer to annotation names in compiler paths; if such names are present, preserve them.
+   - For `values()`/`values_list()`, consider whether the annotation is part of the row cardinality being counted. Pure aggregate annotations usually derive grouping from `group_by`; non-aggregate multi-valued annotations can change row cardinality. This is a semantic edge case, not just a join-cleanup issue.
+
+4. Other annotations
+   - After seeding the set, repeatedly walk each preserved annotation’s `get_source_expressions()`.
+   - Add any `Ref.refs`/`F.name` pointing at another annotation, and any directly embedded annotation expressions.
+   - In particular, `Ref.as_sql()` emits only the quoted alias, so a preserved annotation that contains `Ref("a", ...)` requires alias `a` to remain resolvable.
+   - If a dependency is required only as a `Ref` target in a SELECT, it may also need to remain in `annotation_select_mask` or the SQL will refer to an alias that is not in the select list.
+
+5. Added aggregates
+   - The alias `__count` itself must never be stripped.
+   - If pruning is generalized in `get_aggregation()`, also seed from the expressions in `added_aggregate_names`, because `aggregate(Sum("existing_alias"))` may contain `Ref`s to pre-existing annotations.
+
+After the fixed point, remove aliases in `annotations` that are not in the used set. Also intersect `annotation_select_mask` with the retained aliases and invalidate `_annotation_select_cache`. If `Query.group_by` is `True` only because a now-removed aggregate annotation set it, consider clearing/resetting it when no retained annotation or filter aggregate needs grouping.
+
+Join cleanup is required
+------------------------
+Removing an annotation from `annotations` is not sufficient. Its `Col` aliases, and the parent aliases of those joins, may still have positive `alias_refcount`; `SQLCompiler.get_from_clause()` will continue to emit those joins. That can both retain the intended performance cost and, worse, change `COUNT(*)` semantics by counting duplicated joined rows.
+
+Safe handling options:
+- For every removed annotation, collect its `Col` aliases with `Query._gen_cols()` / `_gen_col_aliases()`, walk each alias through `alias_map[alias].parent_alias` up to the base table, and decrement those aliases with `unref_alias()`. This must account for multiplicity and for aliases shared with filters or retained annotations.
+- Or recompute the relevant `alias_refcount`s from the final retained query parts: `where`, `select`, `group_by` tuple, `order_by`, retained annotation expressions, and the base alias. For every retained `Col.alias`, mark that alias and all parent aliases as needed; set refcounts to zero for aliases no longer reachable. Do not delete aliases from `alias_map`/`table_map`; letting refcount fall to zero is enough because the compiler skips zero-refcount aliases.
+- It is essential to unref intermediate through-table aliases for many-to-many/reverse joins. An annotation expression may expose only the final `Col` alias, while the join path has intermediate aliases that still have positive refcounts.
+
+Where pruning can safely happen
+-------------------------------
+- On the cloned `Query` inside `Query.get_count()` before `get_aggregation()` computes `existing_annotations`, or at the beginning of `get_aggregation()` before the subquery decision.
+- It must happen before `SQLCompiler.pre_sql_setup()` / `get_select()` / `get_from_clause()`, because those consume `annotations`, `annotation_select_mask`, `group_by`, and `alias_refcount`.
+- Do not mutate the original `QuerySet._query`; `get_count()` already clones, and `Query.clone()` gives independent `annotations`, `alias_map`, and `alias_refcount` containers.
+
+Important edge cases
+--------------------
+- Direct filter references to an annotation expression without a `Ref`: common for `filter(annotation__gt=...)`; must not lose the aggregate/grouping signal.
+- `Ref` dependency chains: dropping a referenced alias produces invalid SQL (`Ref.as_sql()` only emits the alias).
+- `alias()` and masked annotations: they live in `annotations` but not `annotation_select`; they currently force unnecessary subqueries and need stripping when unreferenced.
+- Shared/reused joins: never zero an alias unconditionally; it may also be used by `where`, ordering, or another retained annotation.
+- M2M/intermediate joins: must remove the full parent chain, not just the final expression `Col`.
+- Sliced `count()`: ordering and annotation joins that affect the sliced row set may be semantically relevant; `clear_ordering(force=False)` can leave them in place.
+- `distinct`, `distinct_fields`, `group_by` tuples, and `combinator`: `get_aggregation()` still takes the subquery path; pruning must preserve row cardinality/grouping and order requirements.
+- `values()` / non-aggregate multi-valued annotations: stripping can change the number of rows being counted.
+- `combined_queries`: each branch may need matching annotation selects/column counts; pruning only the outer query can break UNION column lists.
+- `extra()` raw SQL and `extra_tables`: aliases/tables cannot be reliably inferred from expression trees; be conservative if raw SQL may reference them.
+- Aggregate `filter=` and `default=`: `Aggregate.get_source_expressions()` includes the filter; dependency traversal must descend into it.
+- `annotation_select_mask=None` versus an explicit empty set: both must be handled; after mutation, clear `_annotation_select_cache`.
+- Cached querysets: if `_result_cache` is populated, `count()` returns `len(_result_cache)` and no pruning/compilation occurs.

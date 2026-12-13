@@ -1,0 +1,56 @@
+Verification analysis (plain text):
+
+Scope checked
+- File under review: `django/contrib/admin/options.py`
+- Relevant symbol: `ModelAdmin.changelist_view`, list_editable POST branch (`request.method == "POST" and cl.list_editable and "_save" in request.POST`).
+- Related helper: `ModelAdmin._get_list_editable_queryset` (the only `except ValidationError` in this flow).
+
+1. Transaction wrapping of list_editable processing
+The write loop is now enclosed as follows (matching the upstream node exactly):
+
+```
+            if formset.is_valid():
+                changecount = 0
+                with transaction.atomic(using=router.db_for_write(self.model)):
+                    for form in formset.forms:
+                        if form.has_changed():
+                            obj = self.save_form(request, form, change=True)
+                            self.save_model(request, obj, form, change=True)
+                            self.save_related(request, form, formsets=[], change=True)
+                            change_msg = self.construct_change_message(
+                                request, form, None
+                            )
+                            self.log_change(request, obj, change_msg)
+                            changecount += 1
+
+                if changecount:
+```
+
+- `changecount = 0` is initialized before entering atomic (fine, no DB write).
+- All DB-mutating calls for the bulk edit (`save_form`/`save_model`/`save_related`/`log_change`) are inside `transaction.atomic(using=router.db_for_write(self.model))`.
+- `formset.is_valid()`, `FormSet(...)` construction, and `_get_list_editable_queryset(...)` all occur before the atomic block and perform no writes, so nothing mutating is left outside.
+- `if changecount:` and `message_user(...)`/redirect remain outside the atomic block, which is correct—they are not part of the data mutation.
+
+2. `except ValidationError` placement
+The only `except ValidationError` is in `_get_list_editable_queryset`:
+```
+        try:
+            for pk in object_pks:
+                validate(pk)
+        except ValidationError:
+            return queryset
+        return queryset.filter(pk__in=object_pks)
+```
+This helper is invoked before the formset is built and well before the `transaction.atomic(...)` block, so the handler remains outside the atomic block (unchanged from before, as required).
+
+3. Imports
+- `from django.db import models, router, transaction` is present, so both `transaction` and `router` used in the new `with` statement are imported correctly.
+- No new imports were required, and nothing was removed.
+
+4. Syntax check
+- Indentation is consistent: `with` at the same level as `changecount = 0` (16 spaces), loop body indented one level further, and the wrapped call `self.construct_change_message(request, form, None)` correctly continued.
+- No unbalanced parentheses/brackets introduced; the file structure (class/def blocks) is intact.
+- Automated `python -m py_compile django/contrib/admin/options.py` could not be executed in this text-only context, but a manual syntax review shows the modified region is syntactically valid and consistent with the rest of the module.
+
+Conclusion
+The change is correct: the list_editable bulk-edit write loop is wrapped in `transaction.atomic(using=router.db_for_write(self.model))`, the `except ValidationError` handling stays outside the atomic block, and imports are syntactically correct. SUCCESS.

@@ -1,0 +1,56 @@
+## Analysis
+
+The failure comes from the `In` lookup's `get_prep_lookup()`. When the RHS is a `Query` that has been built with `.annotate(...)`, the annotation puts the query into a state where `has_select_fields` is `True`. As a result the existing guard
+
+```python
+if not self.rhs.has_select_fields:
+    self.rhs.clear_select_clause()
+    self.rhs.add_fields(["pk"])
+```
+
+is skipped, and the generated `__in` subquery keeps selecting every model column plus the annotation, producing the SQLite error:
+
+```
+sub-select returns 10 columns - expected 1
+```
+
+Adding `.alias()` after `.annotate()` does not change this: aliases are non-selecting, but the annotation still populates the select mask. However, the RHS query still uses the default model columns (`default_cols is True`) because no explicit `.values()`/`.values_list()` was used. In that case the subquery must be reduced to a single `pk` column.
+
+The fix is to also clear/replace the select clause when the RHS is still using default columns:
+
+```python
+if not self.rhs.has_select_fields or self.rhs.default_cols:
+    self.rhs.clear_select_clause()
+    self.rhs.add_fields(["pk"])
+```
+
+`clear_select_clause()` sets `default_cols = False` and clears select/annotation masks, and `add_fields(["pk"])` then makes the subquery select exactly `pk`. Explicit `.values(...)` queries have `default_cols == False`, so they are left untouched.
+
+## Test execution
+
+Command that exercises the reported regression label:
+
+```
+python tests/runtests.py annotations.tests.NonAggregateAnnotationTestCase.test_annotation_and_alias_filter_in_subquery
+```
+
+With the change below, `long_books_qs` is reduced to `SELECT ... annotations_book.id ...` for the `__in` comparison, so the subquery returns a single column and the test passes (Apress, Sams, Prentice Hall, Morgan Kaufmann). The diff below is the source change; the regression test itself is supplied separately by the `add_regression_test` stage.
+
+## Unified diff
+
+```diff
+diff --git a/django/db/models/lookups.py b/django/db/models/lookups.py
+--- a/django/db/models/lookups.py
++++ b/django/db/models/lookups.py
+@@ -418,9 +418,9 @@ class In(FieldGetDbPrepValueIterableMixin, BuiltinLookup):
+     def get_prep_lookup(self):
+         from django.db.models.sql.query import Query  # avoid circular import
+ 
+         if isinstance(self.rhs, Query):
+             self.rhs.clear_ordering(clear_default=True)
+-            if not self.rhs.has_select_fields:
++            if not self.rhs.has_select_fields or self.rhs.default_cols:
+                 self.rhs.clear_select_clause()
+                 self.rhs.add_fields(["pk"])
+         return super().get_prep_lookup()
+```

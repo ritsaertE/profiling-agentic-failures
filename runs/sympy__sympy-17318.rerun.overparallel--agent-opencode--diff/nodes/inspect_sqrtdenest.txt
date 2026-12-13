@@ -1,0 +1,120 @@
+Diagnosis:
+
+The call path is:
+
+1. `sqrtdenest((3 - sqrt(2)*sqrt(4 + 3*I) + 3*I)/2)`
+   expands the expression and calls `_sqrtdenest0` recursively.
+
+2. `_sqrtdenest0` reaches the subexpression `sqrt(4 + 3*I)`.
+   Since `4 + 3*I` is an `Add`, but has only two args, it does not take
+   the `_sqrtdenest_rec` path; it calls:
+
+   `_sqrtdenest1(sqrt(4 + 3*I))`
+
+3. `_sqrtdenest1` computes `a = 4 + 3*I` and calls:
+
+   `_sqrt_match(a)`
+
+4. In `_sqrt_match`, `p = 4 + 3*I` is an `Add`, and
+   `pargs` have squares:
+
+   `(3*I)**2 = -9`, `4**2 = 16`
+
+   Both are rational, so the condition
+   `all((x**2).is_Rational for x in pargs)` is true, and `_sqrt_match`
+   calls:
+
+   `split_surds(p)`
+
+5. In `split_surds`, the code builds:
+
+   `surds = [x[1]**2 for x in coeff_muls if x[1].is_Pow]`
+
+   For this input, neither `I` nor `1` is a `Pow`, so `surds` is empty.
+   It then calls:
+
+   `_split_gcd(*surds)`  ->  `_split_gcd()`
+
+6. `_split_gcd` immediately does:
+
+   `g = a[0]`
+
+   with `a == ()`, raising `IndexError: tuple index out of range`.
+
+Root cause:
+
+`_sqrt_match` accepts any `Add` whose terms have rational squares, but
+`split_surds` only recognizes explicit radical terms that are `Pow`
+objects. When an `Add` such as `4 + 3*I` has no explicit `Pow` surd terms,
+`surds` is empty, and `_split_gcd` is called with no arguments even though
+it assumes at least one argument.
+
+Recommended minimal safe fix:
+
+Patch `sympy/simplify/radsimp.py`, in `split_surds`, immediately before
+calling `_split_gcd(*surds)`. If there are no explicit surds, classify all
+terms as non-surd terms and return early:
+
+```python
+    surds = [x[1]**2 for x in coeff_muls if x[1].is_Pow]
+    surds.sort(key=default_sort_key)
+    if not surds:
+        return S.One, S.Zero, expr
+    g, b1, b2 = _split_gcd(*surds)
+```
+
+Here the return order is `(g, a, b)`, where `a` is the part extracted from
+the common surd and `b` is the remaining non-surd part. With no surds, the
+correct split is `g = 1`, `a = 0`, `b = expr`.
+
+For this expression this makes `_sqrt_match(4 + 3*I)` return a degenerate
+match with `b == 0`; `_sqrtdenest1` then finds no denesting and returns
+`sqrt(4 + 3*I)` unchanged, so the whole expression is returned unchanged.
+
+An alternative defensive guard, if one prefers to make the helper total for
+empty input, is in `sympy/simplify/radsimp.py`, function `_split_gcd`:
+
+```python
+def _split_gcd(*a):
+    if not a:
+        return S.One, [], []
+    g = a[0]
+```
+
+This also prevents the `IndexError`, but the `split_surds` guard above is
+more semantic because `split_surds` is the caller that knows an empty surd
+list means "there is nothing radical to split." I would not use a broad
+`try/except IndexError` in `_sqrtdenest1`; that would hide unrelated bugs.
+
+Regression test for `sympy/simplify/tests/test_sqrtdenest.py`:
+
+If `I` is imported, add it to the existing import:
+
+```python
+from sympy import sqrt, root, S, Symbol, sqrtdenest, Integral, cos, I
+```
+
+Then add:
+
+```python
+def test_issue_12420():
+    z = (3 - sqrt(2)*sqrt(4 + 3*I) + 3*I)/2
+    assert sqrtdenest(z) == z
+```
+
+Equivalently, using the existing `S` import:
+
+```python
+def test_issue_12420():
+    I = S.ImaginaryUnit
+    z = (3 - sqrt(2)*sqrt(4 + 3*I) + 3*I)/2
+    assert sqrtdenest(z) == z
+```
+
+The expected result is the original expression:
+
+```python
+3/2 - sqrt(2)*sqrt(4 + 3*I)/2 + 3*I/2
+```
+
+so the assertion `sqrtdenest(z) == z` is appropriate.

@@ -1,0 +1,85 @@
+Diagnosis:
+
+- In `lib/matplotlib/widgets.py`, `SpanSelector.__init__` calls `self.new_axes(ax)`.
+- `SpanSelector.new_axes()` creates the dummy selection artist as:
+  - `self._rect = Rectangle((0, 0), w, h, transform=trans, visible=False, **self._rectprops)`
+  - For a horizontal span selector, `w, h = 0, 1`.
+- The rectangle is therefore already constructed with `visible=False`; it is not added while visible. However, that does **not** prevent the axes data limits from being updated.
+- `SpanSelector.new_axes()` then calls `self.ax.add_patch(self._rect)`.
+- `Axes.add_patch()` calls `Axes._update_patch_limits()` unconditionally. That method skips only rectangles whose width and height are both zero. For a horizontal selector, width is `0` but height is `1`, so the skip does not apply, and the rectangle’s `x == 0` is merged into `ax.dataLim`.
+- There is a second, interactive-specific contributor:
+  - `SpanSelector.__init__` calls `self._setup_edge_handle(props)` when `_interactive` is true.
+  - `_setup_edge_handle()` calls:
+    `ToolLineHandles(self.ax, self.extents, direction=..., ...)`.
+  - Because `self._rect` is still the dummy rectangle, `self.extents` is `(0, 0)`.
+  - `ToolLineHandles.__init__()` uses `ax.axvline(...)` for horizontal handles and creates lines at position `0`.
+  - Those lines carry `visible=False`, but `Axes.axvline()` -> `Axes.add_line()` -> `Axes._update_line_limits()` also updates `dataLim` without checking visibility.
+- So the exact culprits are:
+  - `self._rect`, created in `SpanSelector.new_axes()`, then added with `self.ax.add_patch(self._rect)`.
+  - `self._edge_handles`, created in `SpanSelector._setup_edge_handle()` via `ToolLineHandles(self.ax, self.extents, ...)`, with initial positions `(0, 0)`.
+- Visibility alone is insufficient here because `Axes._update_patch_limits()` and `Axes._update_line_limits()` do not filter invisible artists.
+
+Minimal fix:
+
+The widget artists should be added in a way that does not update autoscaling data limits. Use `Axes.add_artist()` rather than `Axes.add_patch()` / `Axes.axvline()`, and merge the `visible` property into the rectangle props so there is no duplicate keyword.
+
+In `SpanSelector.new_axes()`:
+
+```python
+        if self.direction == 'horizontal':
+            trans = ax.get_xaxis_transform()
+            w, h = 0, 1
+        else:
+            trans = ax.get_yaxis_transform()
+            w, h = 1, 0
+
+        rect_props = {**self._rectprops, 'visible': False}
+        self._rect = Rectangle((0, 0), w, h,
+                               transform=trans,
+                               **rect_props)
+        self.ax.add_artist(self._rect)
+```
+
+Then update `ToolLineHandles.__init__()` so the handle lines are also added with `add_artist()` instead of `ax.axvline()` / `ax.axhline()`:
+
+```python
+        self._line_props = line_props
+
+        if self.direction == 'horizontal':
+            trans = ax.get_xaxis_transform()
+        else:
+            trans = ax.get_yaxis_transform()
+
+        self.artists = []
+        for p in positions:
+            if self.direction == 'horizontal':
+                line = Line2D([p, p], [0, 1],
+                              transform=trans, **line_props)
+            else:
+                line = Line2D([0, 1], [p, p],
+                              transform=trans, **line_props)
+            ax.add_artist(line)
+            self.artists.append(line)
+```
+
+This keeps the dummy rectangle and edge handles invisible and, more importantly, prevents them from touching `ax.dataLim`.
+
+Regression test:
+
+Add a minimal test to `lib/matplotlib/tests/test_widgets.py`, using data away from zero so the bug is visible:
+
+```python
+def test_span_selector_interactive_does_not_change_xlim():
+    fig, ax = plt.subplots()
+    ax.plot([10, 20], [10, 20])
+    fig.canvas.draw()
+    xlim = ax.get_xlim()
+
+    widgets.SpanSelector(ax, lambda vmin, vmax: None, "horizontal",
+                         interactive=True)
+    fig.canvas.draw()
+
+    assert_allclose(ax.get_xlim(), xlim)
+```
+
+The key point is that `fig.canvas.draw()` is needed so autoscaling is applied after the widget has been constructed.

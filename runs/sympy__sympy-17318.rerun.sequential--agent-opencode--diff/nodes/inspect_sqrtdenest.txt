@@ -1,0 +1,75 @@
+Diagnosis:
+
+The failing subexpression is not the whole input but `sqrt(4 + 3*I)` inside it.
+
+1. `sqrtdenest(...)` expands and calls `_sqrtdenest0`.
+2. `_sqrtdenest0` recurses through the outer `Add`/`Mul` and reaches `sqrt(4 + 3*I)`, for which `is_sqrt(expr)` is true.
+3. In `_sqrtdenest0`, its base `n.base = 4 + 3*I` is an `Add` with two args, so the `len(args) > 2` branch is not used; it calls `_sqrtdenest1(sqrt(4 + 3*I))`.
+4. `_sqrtdenest1` sets `a = 4 + 3*I` and calls `_sqrt_match(a)`.
+5. In `_sqrt_match(4 + 3*I)`, `p = 4 + 3*I` is an `Add`, and
+   - `4**2` is rational,
+   - `(3*I)**2 = -9` is rational,
+   so the `all((x**2).is_Rational for x in pargs)` branch is taken and `_sqrt_match` calls `split_surds(p)`.
+6. In `split_surds(4 + 3*I)`, the coefficient/Mul parts are `(4, 1)` and `(3, I)`. The code builds `surds` only from parts whose second component `is_Pow`. Here `I` is `ImaginaryUnit` (an atomic expression in this version), not a `Pow`, and `1` is not a `Pow`, so `surds == []`.
+7. `split_surds` then unconditionally executes `g, b1, b2 = _split_gcd(*surds)`, i.e. `_split_gcd()`. Inside `_split_gcd`, `a == ()` and `g = a[0]` raises `IndexError: tuple index out of range`.
+
+So the exact failing path is:
+
+```text
+sqrtdenest
+  -> _sqrtdenest0(sqrt(4 + 3*I))
+  -> _sqrtdenest1(sqrt(4 + 3*I))
+  -> _sqrt_match(4 + 3*I)
+  -> split_surds(4 + 3*I)
+  -> _split_gcd()   # called with no arguments
+  -> g = a[0]       # IndexError
+```
+
+Recommended minimal safe patch:
+
+In `sympy/simplify/radsimp.py`, at the very start of `_split_gcd`, add an empty-input guard:
+
+```python
+def _split_gcd(*a):
+    ...
+    if not a:
+        return S.One, [], []
+    g = a[0]
+    ...
+```
+
+This is the safest minimal fix because it addresses the actual crash site and also protects the secondary call `_split_gcd(*b1n)` in `split_surds`, which can also become empty.
+
+With this guard, `split_surds(4 + 3*I)` effectively treats the no-surd case as `(1, 0, 4 + 3*I)`. Then `_sqrt_match` gets a trivial zero-radical match, downstream denesting attempts fail, and `_sqrtdenest1` returns `sqrt(4 + 3*I)` unchanged. The outer expression is therefore reconstructed unchanged.
+
+An equivalent, slightly higher-level alternative is to guard inside `split_surds` just before calling `_split_gcd`:
+
+```python
+    if not surds:
+        return S.One, S.Zero, expr
+```
+
+Both fixes avoid the `IndexError`; the `_split_gcd` guard is preferable because it fixes the root cause for all empty calls.
+
+Suggested regression test for `sympy/simplify/tests/test_sqrtdenest.py`:
+
+Add `I` to the imports, or import it locally:
+
+```python
+def test_issue_12420():
+    from sympy import I
+    z = (3 - sqrt(2)*sqrt(4 + 3*I) + 3*I)/2
+    assert sqrtdenest(z) == z
+```
+
+Equivalently, using the expanded expected form from the problem statement:
+
+```python
+def test_issue_12420():
+    from sympy import I
+    z = (3 - sqrt(2)*sqrt(4 + 3*I) + 3*I)/2
+    assert sqrtdenest(z) == \
+        S(3)/2 - sqrt(2)*sqrt(4 + 3*I)/2 + 3*I/2
+```
+
+The key behavior is that `sqrtdenest` no longer raises and returns the expression unchanged.

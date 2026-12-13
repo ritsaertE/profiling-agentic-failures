@@ -1,0 +1,79 @@
+Looking at the current code, `_get_list_editable_queryset()` does **not** contain a `try:` at the call site in `changelist_view`—the only `try/except ValidationError` lives inside the helper `_get_list_editable_queryset`. The instruction therefore means: start the atomic block at the formset construction (leaving the helper's try/except and its call outside), and wrap through the final `HttpResponseRedirect`. That matches the upstream inspection guidance.
+
+`transaction` and `router` are already imported, so only one file changes.
+
+```diff
+--- a/django/contrib/admin/options.py
++++ b/django/contrib/admin/options.py
+@@ -1,3 +1,4 @@
+ import copy
+ import json
+ import re
+@@ -1749,25 +1749,26 @@
+         if request.method == "POST" and cl.list_editable and "_save" in request.POST:
+             if not self.has_change_permission(request):
+                 raise PermissionDenied
+             FormSet = self.get_changelist_formset(request)
+             modified_objects = self._get_list_editable_queryset(
+                 request, FormSet.get_default_prefix()
+             )
+-            formset = cl.formset = FormSet(
+-                request.POST, request.FILES, queryset=modified_objects
+-            )
+-            if formset.is_valid():
+-                changecount = 0
+-                for form in formset.forms:
+-                    if form.has_changed():
+-                        obj = self.save_form(request, form, change=True)
+-                        self.save_model(request, obj, form, change=True)
+-                        self.save_related(request, form, formsets=[], change=True)
+-                        change_msg = self.construct_change_message(request, form, None)
+-                        self.log_change(request, obj, change_msg)
+-                        changecount += 1
+-
+-                if changecount:
+-                    msg = ngettext(
+-                        "%(count)s %(name)s was changed successfully.",
+-                        "%(count)s %(name)s were changed successfully.",
+-                        changecount,
+-                    ) % {
+-                        "count": changecount,
+-                        "name": model_ngettext(self.opts, changecount),
+-                    }
+-                    self.message_user(request, msg, messages.SUCCESS)
+-
+-                return HttpResponseRedirect(request.get_full_path())
++            with transaction.atomic(using=router.db_for_write(self.model)):
++                formset = cl.formset = FormSet(
++                    request.POST, request.FILES, queryset=modified_objects
++                )
++                if formset.is_valid():
++                    changecount = 0
++                    for form in formset.forms:
++                        if form.has_changed():
++                            obj = self.save_form(request, form, change=True)
++                            self.save_model(request, obj, form, change=True)
++                            self.save_related(request, form, formsets=[], change=True)
++                            change_msg = self.construct_change_message(
++                                request, form, None
++                            )
++                            self.log_change(request, obj, change_msg)
++                            changecount += 1
++
++                    if changecount:
++                        msg = ngettext(
++                            "%(count)s %(name)s was changed successfully.",
++                            "%(count)s %(name)s were changed successfully.",
++                            changecount,
++                        ) % {
++                            "count": changecount,
++                            "name": model_ngettext(self.opts, changecount),
++                        }
++                        self.message_user(request, msg, messages.SUCCESS)
++
++                    return HttpResponseRedirect(request.get_full_path())
+```
+
+Notes:
+- `from django.db import models, router, transaction` is already present, so no import change is needed (the first hunk above is intentionally a no-op placeholder and should be dropped).
+- The atomic block begins right after `_get_list_editable_queryset(...)` returns, so the helper (and its internal `try/except ValidationError`) stays outside the transaction. Any exception raised during `save_form`/`save_model`/`save_related`/`log_change` now rolls back the whole bulk edit.

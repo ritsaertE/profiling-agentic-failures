@@ -1,0 +1,138 @@
+## 1. Imports (confirmed)
+
+At the top of `django/contrib/admin/options.py`:
+
+```python
+from django.db import models, router, transaction
+```
+
+`router` and `transaction` are therefore already available in the module. No import changes are required.
+
+## 2. Exact current block
+
+Inside `ModelAdmin.changelist_view`, the relevant POST branch is (verbatim, with original indentation):
+
+```python
+        # Handle POSTed bulk-edit data.
+        if request.method == "POST" and cl.list_editable and "_save" in request.POST:
+            if not self.has_change_permission(request):
+                raise PermissionDenied
+            FormSet = self.get_changelist_formset(request)
+            modified_objects = self._get_list_editable_queryset(
+                request, FormSet.get_default_prefix()
+            )
+            formset = cl.formset = FormSet(
+                request.POST, request.FILES, queryset=modified_objects
+            )
+            if formset.is_valid():
+                changecount = 0
+                for form in formset.forms:
+                    if form.has_changed():
+                        obj = self.save_form(request, form, change=True)
+                        self.save_model(request, obj, form, change=True)
+                        self.save_related(request, form, formsets=[], change=True)
+                        change_msg = self.construct_change_message(request, form, None)
+                        self.log_change(request, obj, change_msg)
+                        changecount += 1
+
+                if changecount:
+                    msg = ngettext(
+                        "%(count)s %(name)s was changed successfully.",
+                        "%(count)s %(name)s were changed successfully.",
+                        changecount,
+                    ) % {
+                        "count": changecount,
+                        "name": model_ngettext(self.opts, changecount),
+                    }
+                    self.message_user(request, msg, messages.SUCCESS)
+
+                return HttpResponseRedirect(request.get_full_path())
+```
+
+Indentation levels (in spaces):
+- `# Handle POSTed bulk-edit data.` / `if request.method == "POST" ...` : 8
+- branch body (`if not self.has_change_permission...` etc.) : 12
+- `if formset.is_valid():` : 12
+- `changecount = 0` and `for form in formset.forms:` : 16
+- `if form.has_changed():` : 20
+- save/log statements : 24
+
+## 3. Note on `except ValidationError`
+
+There is **no** `try/except ValidationError` in `changelist_view`. The only `except ValidationError` in this area lives in the separate helper `_get_list_editable_queryset`:
+
+```python
+        try:
+            for pk in object_pks:
+                validate(pk)
+        except ValidationError:
+            # Disable the optimization if the POST data was tampered with.
+            return queryset
+```
+
+That helper is invoked at line `modified_objects = self._get_list_editable_queryset(...)` *before* the formset is built and before any writes occur. Since the atomic block will only enclose the per-form save/log loop, `_get_list_editable_queryset` and its `except ValidationError` remain outside the transaction, exactly as required.
+
+## 4. Required replacement
+
+Wrap only the per-form save/log loop (`for form in formset.forms: ... changecount += 1`) in `with transaction.atomic(using=router.db_for_write(self.model)):`. Keep `changecount = 0`, the `if changecount:` message block, and the redirect at their existing indentation, so the redirect/response generation happens outside the write transaction. The loop body must be re-indented by one extra level (4 spaces).
+
+```python
+            if formset.is_valid():
+                changecount = 0
+                with transaction.atomic(using=router.db_for_write(self.model)):
+                    for form in formset.forms:
+                        if form.has_changed():
+                            obj = self.save_form(request, form, change=True)
+                            self.save_model(request, obj, form, change=True)
+                            self.save_related(request, form, formsets=[], change=True)
+                            change_msg = self.construct_change_message(
+                                request, form, None
+                            )
+                            self.log_change(request, obj, change_msg)
+                            changecount += 1
+
+                if changecount:
+                    msg = ngettext(
+                        "%(count)s %(name)s was changed successfully.",
+                        "%(count)s %(name)s were changed successfully.",
+                        changecount,
+                    ) % {
+                        "count": changecount,
+                        "name": model_ngettext(self.opts, changecount),
+                    }
+                    self.message_user(request, msg, messages.SUCCESS)
+
+                return HttpResponseRedirect(request.get_full_path())
+```
+
+### Indentation details
+
+- `with transaction.atomic(using=router.db_for_write(self.model)):` → **16 spaces** (same level as the old `changecount = 0`; the `with` is placed immediately after it).
+- `for form in formset.forms:` → **20 spaces** (was 16).
+- `if form.has_changed():` → **24 spaces** (was 20).
+- `obj = ...`, `self.save_model(...)`, `self.save_related(...)`, `change_msg = ...`, `self.log_change(...)`, `changecount += 1` → **28 spaces** (was 24).
+- `if changecount:` and its `msg = ngettext(...)` / `self.message_user(...)` remain at **16 spaces**; the message strings, `% {...}` mapping, and `self.message_user` remain at **20/24 spaces** as before.
+- `return HttpResponseRedirect(request.get_full_path())` remains at **16 spaces** (outside the `with`).
+
+### One line-length adjustment
+
+At the new 28-space indent, the single-line form
+
+```python
+                            change_msg = self.construct_change_message(request, form, None)
+```
+
+would be 92 characters, exceeding Black's 88-column limit. It is therefore wrapped as shown:
+
+```python
+                            change_msg = self.construct_change_message(
+                                request, form, None
+                            )
+```
+
+The other moved statements stay within 88 columns:
+- `obj = self.save_form(request, form, change=True)` → 76 chars
+- `self.save_related(request, form, formsets=[], change=True)` → 86 chars
+- `self.model` write alias expression totals 79 chars for the `with` line.
+
+No files were modified; this is analysis only.

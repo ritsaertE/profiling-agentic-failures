@@ -1,0 +1,142 @@
+--- a/django/db/models/sql/query.py
++++ b/django/db/models/sql/query.py
+@@ -72,7 +72,27 @@
+         else:
+             yield child
+ 
+ 
++def _get_expression_refs(expression, annotations_by_id=None):
++    """
++    Return the set of annotation aliases referenced by expression and its
++    source expressions.
++    """
++    refs = set()
++    if isinstance(expression, Ref):
++        refs.add(expression.refs)
++    if annotations_by_id is not None:
++        if aliases := annotations_by_id.get(id(expression)):
++            refs.update(aliases)
++    if isinstance(expression, F):
++        refs.add(expression.name)
++    if hasattr(expression, "get_source_expressions"):
++        for source in expression.get_source_expressions():
++            if source is not None:
++                refs.update(_get_expression_refs(source, annotations_by_id))
++    return refs
++
++
+ JoinInfo = namedtuple(
+     "JoinInfo",
+     ("final_field", "targets", "opts", "joins", "path", "transform_function"),
+@@ -434,6 +454,45 @@
+         annotation.set_source_expressions(new_exprs)
+         return annotation, col_cnt
+ 
++    def _get_annotation_mask(self, added_aggregate_names):
++        """
++        Return the aliases of annotations that must be selected in order to
++        compute the requested aggregates.
++        """
++        annotations_by_id = {}
++        for alias, annotation in self.annotations.items():
++            annotations_by_id.setdefault(id(annotation), set()).add(alias)
++        aliases = set(added_aggregate_names)
++        expressions = [*self.where.children, *self.order_by, *self.select]
++        if isinstance(self.group_by, tuple):
++            expressions.extend(self.group_by)
++        for name in self.values_select:
++            if name in self.annotations:
++                aliases.add(name)
++        for expression in expressions:
++            if isinstance(expression, str):
++                name = expression[1:] if expression.startswith("-") else expression
++                name = name.split(LOOKUP_SEP, 1)[0]
++                if name in self.annotations:
++                    aliases.add(name)
++            else:
++                aliases.update(
++                    _get_expression_refs(expression, annotations_by_id)
++                )
++        # Include annotations referenced by the annotations that are already
++        # required.
++        pending = list(aliases)
++        while pending:
++            alias = pending.pop()
++            annotation = self.annotations.get(alias)
++            if annotation is None:
++                continue
++            for ref in _get_expression_refs(annotation, annotations_by_id):
++                if ref not in aliases:
++                    aliases.add(ref)
++                    pending.append(ref)
++        return {alias for alias in aliases if alias in self.annotations}
++
+     def get_aggregation(self, using, added_aggregate_names):
+         """
+         Return the dictionary with the values of the existing aggregations.
+@@ -443,8 +502,12 @@
+         existing_annotations = [
+             annotation
+             for alias, annotation in self.annotations.items()
+             if alias not in added_aggregate_names
+         ]
++        # Only include annotations needed to compute the requested aggregates.
++        # Unused annotations remain in self.annotations for use by filters and
++        # ordering but don't need to be selected.
++        self.set_annotation_mask(self._get_annotation_mask(added_aggregate_names))
+         # Decide if we need to use a subquery.
+         #
+         # Existing annotations would cause incorrect results as get_aggregation()
+--- a/tests/aggregation/tests.py
++++ b/tests/aggregation/tests.py
+@@ -539,8 +539,50 @@
+         with self.assertNumQueries(1) as ctx:
+             Book.objects.aggregate(n=Count("*"))
+         sql = ctx.captured_queries[0]["sql"]
+         self.assertIn("SELECT COUNT(*) ", sql)
+ 
++    def test_count_strips_unused_annotation(self):
++        qs = Book.objects.annotate(Count("authors"))
++        with self.assertNumQueries(1) as ctx:
++            count = qs.count()
++        self.assertEqual(count, Book.objects.count())
++        self.assertNotIn("authors__count", ctx[0]["sql"])
++
++    def test_aggregate_strips_unused_annotation(self):
++        qs = Book.objects.annotate(Count("authors"))
++        with self.assertNumQueries(1) as ctx:
++            total = qs.aggregate(total=Sum("pages"))["total"]
++        self.assertEqual(total, 3703)
++        self.assertNotIn("authors__count", ctx[0]["sql"])
++
++    def test_count_annotation_referenced_by_filter(self):
++        qs = Book.objects.annotate(num_authors=Count("authors")).filter(
++            num_authors__gt=1
++        )
++        with self.assertNumQueries(1) as ctx:
++            count = qs.count()
++        self.assertEqual(count, 3)
++        self.assertIn("aggregation_book_authors", ctx[0]["sql"])
++
++    def test_count_annotation_referenced_by_ordering(self):
++        qs = (
++            Book.objects.annotate(num_authors=Count("authors"))
++            .order_by("num_authors")[:3]
++        )
++        with self.assertNumQueries(1) as ctx:
++            count = qs.count()
++        self.assertEqual(count, 3)
++        sql = ctx[0]["sql"]
++        self.assertIn("ORDER BY", sql)
++        self.assertIn("aggregation_book_authors", sql)
++
++    def test_aggregate_annotation_referenced_by_aggregate(self):
++        qs = Book.objects.annotate(num_authors=Count("authors"))
++        with self.assertNumQueries(1) as ctx:
++            result = qs.aggregate(avg_authors=Avg("num_authors"))
++        self.assertEqual(result["avg_authors"], Approximate(1.66, places=1))
++        self.assertIn("num_authors", ctx[0]["sql"])
++
+     def test_count_distinct_expression(self):
+         aggs = Book.objects.aggregate(
+             distinct_ratings=Count(

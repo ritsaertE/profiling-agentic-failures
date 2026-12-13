@@ -1,0 +1,186 @@
+## Analysis
+
+The count/aggregation path funnels through `Query.get_aggregation()`. `Query.get_count()` adds a summary `Count("*")` as `__count` and calls `get_aggregation(using, ["__count"])`. `QuerySet.aggregate()` similarly adds its aggregate expressions as summary annotations, then calls `get_aggregation(using, kwargs)`.
+
+The current `get_aggregation()` selects **all** annotations in `self.annotations` because `annotation_select_mask` is normally `None` for `.annotate(...)`. Therefore an unreferenced annotation such as `Count("chapters")` is carried into the subquery’s `SELECT`/`GROUP BY`, even though the outer count never uses it.
+
+The fix should narrow the annotation mask to only:
+
+* the summary aggregates being computed (`added_aggregate_names`), and
+* annotations referenced by those aggregate expressions.
+
+`existing_annotations` must still be computed from the full `self.annotations` dict, because it is used to decide whether a subquery/GROUP BY is required for correctness. Only the selected annotation set should be narrowed.
+
+---
+
+## Exact changes
+
+### 1. `django/db/models/expressions.py` — add `BaseExpression.get_refs()`
+
+Add a recursive method to `BaseExpression` (near the other expression-tree helpers):
+
+```python
+def get_refs(self):
+    """Return a set of all Ref aliases in this expression."""
+    refs = set()
+    if isinstance(self, Ref):
+        refs.add(self.refs)
+    for expr in self.get_source_expressions():
+        if expr is not None:
+            refs.update(expr.get_refs())
+    return refs
+```
+
+This must:
+
+* collect `Ref.refs` at any depth,
+* recurse through `get_source_expressions()`,
+* tolerate `None` source expressions.
+
+Do not use `self.annotations[...]` directly on the aggregate result; use `get_refs()` because the aggregate expression has already been resolved and may contain `Ref(alias, existing_annotation)`.
+
+---
+
+### 2. `django/db/models/sql/query.py` — narrow the mask in `Query.get_aggregation()`
+
+Immediately after computing:
+
+```python
+existing_annotations = [
+    annotation
+    for alias, annotation in self.annotations.items()
+    if alias not in added_aggregate_names
+]
+```
+
+insert logic to compute the closure of annotation aliases that must remain selected:
+
+```python
+# Keep the aggregates being computed and any annotations they reference.
+referenced_aliases = set(added_aggregate_names)
+pending = list(referenced_aliases)
+while pending:
+    alias = pending.pop()
+    annotation = self.annotations.get(alias)
+    if annotation is None:
+        continue
+    for ref in annotation.get_refs():
+        if ref not in referenced_aliases:
+            referenced_aliases.add(ref)
+            pending.append(ref)
+self.set_annotation_mask(referenced_aliases)
+```
+
+Points:
+
+* Call it **before** the `if isinstance(self.group_by, tuple) or ...` subquery decision.
+* Do **not** filter `existing_annotations` itself. It must continue to be computed from all `self.annotations`; otherwise an annotated queryset could switch to the non-subquery branch and lose the required `GROUP BY`, producing over-counting SQL for `Count("chapters")`-style annotations.
+* `set_annotation_mask()` clears `_annotation_select_cache`, so every later use of `self.annotation_select` in this method reflects the narrower mask.
+* The existing line
+
+  ```python
+  inner_query.set_annotation_mask(self.annotation_select)
+  ```
+
+  should remain; it now receives the narrowed mask.
+
+* The loop
+
+  ```python
+  for alias, expression in list(inner_query.annotation_select.items()):
+      ...
+      if expression.is_summary:
+          ...
+  ```
+
+  must still see `added_aggregate_names`, because those summary annotations are moved to the outer `AggregateQuery`. Hence the closure must start with `set(added_aggregate_names)`.
+
+* Referenced non-summary annotations remain in the inner query’s `SELECT`, so any `Ref` in the outer aggregate expression can be resolved against a real subquery column.
+
+---
+
+### 3. `django/db/models/sql/query.py` — `Query.get_count()`
+
+No functional change is strictly required after (2): `get_count()` passes `added_aggregate_names=["__count"]`, and `Count("*")` has no refs, so `referenced_aliases == {"__count"}`. All pre-existing annotations are masked out of the subquery’s `SELECT`.
+
+If the fix is kept local to `get_count()` instead, the equivalent is:
+
+```python
+obj = self.clone()
+obj.set_annotation_mask(())
+obj.add_annotation(Count("*"), alias="__count", is_summary=True)
+return obj.get_aggregation(using, ["__count"])["__count"]
+```
+
+The order matters: masking first, then adding `__count` via `add_annotation(select=True)` lets `append_annotation_mask()` add `__count` to the already-set mask. But the central `get_aggregation()` fix is preferable because it also fixes `QuerySet.aggregate()`.
+
+---
+
+### 4. `django/db/models/aggregates.py` — preserve the existing guard
+
+Do **not** remove or weaken the existing check in `Aggregate.resolve_expression()`:
+
+```python
+if not summarize:
+    ...
+    raise FieldError("Cannot compute %s('%s'): '%s' is an aggregate" ...)
+```
+
+The new code only inspects already-resolved expressions with `get_refs()`; it must not re-resolve annotations with `summarize=False`, or valid aggregate paths may start raising “Cannot compute … is an aggregate.”
+
+Similarly, leave the existing check in `QuerySet.aggregate()` that rejects `Ref` references to aggregate kwargs; the masking step must not bypass it.
+
+---
+
+## Invariants to preserve
+
+1. **`self.annotations` is not mutated.** Only `annotation_select_mask` changes. Keeping masked annotations in `annotations` is required so that:
+   * filters already embedded in `self.where` still compile,
+   * `SQLCompiler._order_by_pairs()` can fall back to `self.query.annotations[col]` when an annotation is masked out of `annotation_select`,
+   * `GROUP BY` expressions stored as `Ref(alias, annotation)` can still compile via `Ref.source`.
+
+2. **`existing_annotations` and `has_existing_aggregate_annotations` still use all annotations.** This preserves the subquery/GROUP BY path. Otherwise `Author.objects.annotate(Count("book")).count()` could degenerate into `SELECT COUNT(*) FROM author LEFT JOIN book`, which over-counts.
+
+3. **All `added_aggregate_names` remain selected.** They are the summary annotations that `get_aggregation()` must move to the outer `AggregateQuery`.
+
+4. **Any annotation reachable through a `Ref` from an added aggregate remains selected in the inner query.** Example:
+
+   ```python
+   Author.objects.annotate(book_count=Count("book")).aggregate(Avg("book_count"))
+   ```
+
+   The outer `Avg(Ref("book_count"))` needs the inner query to select `book_count`.
+
+5. **The closure must be transitive.** If an annotation kept for an aggregate itself contains a `Ref` to another annotation, that referenced alias must also stay in the inner `SELECT`.
+
+6. **The subquery `SELECT` must not be empty when a subquery is used.** The existing fallback:
+
+   ```python
+   if (
+       inner_query.select == ()
+       and not inner_query.default_cols
+       and not inner_query.annotation_select_mask
+   ):
+       inner_query.select = (pk.get_col(...),)
+   ```
+
+   must still run when all annotations have been masked out. After `__count`/aggregate summaries are moved out, the mask may become empty; the pk fallback must then apply.
+
+7. **Filter references do not require SELECT retention.** An annotation used only by a filter remains inside `self.where`; the compiler places aggregate filters in `HAVING` and non-aggregate filters in `WHERE`. It does not need to be in `annotation_select`. Removing it from `SELECT` is therefore safe and is the desired optimization.
+
+8. **Ordering references do not require SELECT retention** for the same reason: masked annotations are still resolvable through `self.annotations` during `ORDER BY` compilation. `get_aggregation()` also clears ordering unless slicing/distinct requires it.
+
+---
+
+## Suggested regression coverage
+
+Add tests in `tests/aggregation/tests.py` (and/or `tests/queries/`) for:
+
+* `Author.objects.annotate(book_count=Count("book")).count()`: SQL does not compute/select `book_count`; result equals `Author.objects.count()`.
+* Same with `.aggregate(total=Sum("age"))`: SQL does not compute `book_count`; result correct.
+* Referenced annotation still works:
+  `Book.objects.annotate(num_authors=Count("authors")).aggregate(Avg("num_authors"))`.
+* `values(...).annotate(...).aggregate(...)` where the added aggregate references the existing annotation.
+* Filter on an annotation:
+  `Author.objects.annotate(book_count=Count("book")).filter(book_count__gt=1).count()`.
+* Count on sliced/distinct annotated querysets to confirm subquery/GROUP BY behavior is unchanged.

@@ -1,0 +1,69 @@
+The dummy selection artist is not being added while visible. In `SpanSelector.new_axes` it is already constructed with `visible=False`:
+
+    self._rect = Rectangle((0, 0), w, h,
+                           transform=trans,
+                           visible=False,
+                           **self._rectprops)
+    self.ax.add_patch(self._rect)
+
+The important names are `self._rect`, `self._rectprops`, `w`, `h`, and the call `self.ax.add_patch(self._rect)`.
+
+However, visibility does not prevent autoscaling. In `lib/matplotlib/axes/_base.py`, `_AxesBase.add_patch` unconditionally calls:
+
+    self._update_patch_limits(p)
+
+and `_update_patch_limits` has no `patch.get_visible()` check. Its only early return for rectangles is when both width and height are zero:
+
+    if (isinstance(patch, mpatches.Rectangle) and
+            ((not patch.get_width()) and (not patch.get_height()))):
+        return
+
+For a horizontal `SpanSelector`, `w == 0` and `h == 1`, so this early return does not trigger. Since `trans = ax.get_xaxis_transform()` is blended with x in data coordinates, `patch_trf.contains_branch_seperately(self.transData)` gives `updatex=True`, and the dummy rectangle contributes `x=0` to `ax.dataLim`.
+
+There is an additional interactive-only trigger. `SpanSelector._setup_edge_handle` creates:
+
+    self._edge_handles = ToolLineHandles(self.ax, self.extents, ...)
+
+At construction time `self.extents` is `(0, 0)` for a horizontal selector because it is read from the dummy `self._rect`. In `ToolLineHandles.__init__`:
+
+    line_fun = ax.axvline if self.direction == 'horizontal' else ax.axhline
+    self.artists = [line_fun(p, **line_props) for p in positions]
+
+The `line_props` dictionary already contains `'visible': False`, so the handle lines are also invisible when added. But `Axes.axvline` calls `Axes.add_line`, which calls `_update_line_limits` without checking visibility, and `axvline` also calls `_request_autoscale_view(scalex=True, scaley=False)`. Thus the invisible handle lines at `x=0` pollute `ax.dataLim` and explicitly request x-autoscaling. That is why the interactive case is especially affected.
+
+So the diagnosis is: the artists are invisible, but `ax.add_patch`, `ax.add_line`, `_update_patch_limits`, and `_update_line_limits` ignore visibility when updating data limits. Making the rectangle invisible before adding is already done and is not sufficient.
+
+The minimal functional fix is to make the limit-update handlers honor visibility, e.g. add near the start of `_update_patch_limits`:
+
+    if not patch.get_visible():
+        return
+
+and near the start of `_update_line_limits`:
+
+    if not line.get_visible():
+        return
+
+With those guards the existing `visible=False` on `self._rect` and on the `ToolLineHandles` artists prevents the initial `0` from entering `ax.dataLim`, while `axvline` may still request autoscaling; autoscaling will then use only the real plotted data.
+
+If the change is to stay entirely in `SpanSelector`, then the rectangle should be added without data-limit processing, e.g. via `self.ax.add_artist(self._rect)` instead of `self.ax.add_patch(self._rect)`, and `ToolLineHandles` should likewise create `Line2D` artists with the appropriate axis transform and add them with `ax.add_artist` rather than using `ax.axvline`/`ax.axhline`. If visibility is merged through the widget props, use a merged dict to avoid a duplicate `visible` keyword, for example:
+
+    rectprops = {**self._rectprops, 'visible': False}
+    self._rect = Rectangle((0, 0), w, h, transform=trans, **rectprops)
+
+but note that this alone does not fix the autoscale behavior unless the limit-update functions also check visibility.
+
+A minimal regression test would be:
+
+    def test_span_selector_interactive_does_not_change_xlim():
+        fig, ax = plt.subplots()
+        ax.plot([10, 20], [10, 20])
+        fig.canvas.draw()
+        xlim = ax.get_xlim()
+
+        widgets.SpanSelector(ax, lambda vmin, vmax: None,
+                             "horizontal", interactive=True)
+
+        fig.canvas.draw()
+        assert_allclose(ax.get_xlim(), xlim)
+
+This test fails in the current code because constructing the interactive selector adds `x=0` to the data limits and triggers autoscaling.

@@ -1,0 +1,76 @@
+## Root cause
+
+`autodoc_typehints = "description"` takes a different code path than signature mode, and that path re-computes the function signature **without** `autodoc_type_aliases`.
+
+Flow in description mode:
+
+1. `Documenter.format_args()` builds the signature with aliases applied (`inspect.signature(..., type_aliases=self.config.autodoc_type_aliases)`), but with `show_annotation=False`.
+2. `Documenter.format_signature()` emits the `autodoc-process-signature` event.
+3. `sphinx.ext.autodoc.typehints.record_typehints()` is the listener and records the annotations into `app.env.temp_data['annotations']`.
+4. Later, `merge_typehints()` / `modify_field_list()` copy those recorded strings into the field list (`:type:` / `:rtype:`).
+
+The bug is in step 3: `record_typehints()` calls
+
+```python
+sig = inspect.signature(obj)
+```
+
+with no `type_aliases` argument. Therefore the annotations are resolved by Python's `get_type_hints()` using the module globals (`JSONObject == Dict[str, Any]`) instead of the configured aliases, and `typing.stringify()` records `Dict[str, Any]`.
+
+## Supporting evidence
+
+`sphinx.util.inspect.signature` already supports aliases:
+
+```python
+def signature(subject: Callable, bound_method: bool = False, follow_wrapped: bool = None,
+              type_aliases: Dict = {}) -> inspect.Signature:
+    ...
+    annotations = typing.get_type_hints(subject, None, type_aliases)
+```
+
+and all normal signature-formatting call sites in `sphinx/ext/autodoc/__init__.py` pass it, e.g.:
+
+```python
+sig = inspect.signature(self.object, type_aliases=self.config.autodoc_type_aliases)
+```
+
+Only `record_typehints()` fails to do so.
+
+## Exact location to change
+
+File: `sphinx/ext/autodoc/typehints.py`
+Function: `record_typehints()`
+Line: the signature call at line 30 (currently):
+
+```python
+            sig = inspect.signature(obj)
+```
+
+Missing argument: `type_aliases=app.config.autodoc_type_aliases`
+
+Suggested one-line change:
+
+```diff
+-            sig = inspect.signature(obj)
++            sig = inspect.signature(obj, type_aliases=app.config.autodoc_type_aliases)
+```
+
+With this change, the annotations recorded into `env.temp_data['annotations']` become `types.JSONObject` (the alias string) and `merge_typehints()` writes those into the parameter/return type field, giving the expected output in description mode.
+
+## Secondary latent issue (not required for this bug, but worth noting)
+
+In the same file, `modify_field_list()` builds the return field using the leftover loop variable `annotation` instead of `annotations['return']` (around line 125):
+
+```python
+    if 'return' in annotations and 'return' not in arguments:
+        field = nodes.field()
+        field += nodes.field_name('', 'rtype')
+        field += nodes.field_body('', nodes.paragraph('', annotation))
+        node += field
+```
+
+It currently happens to work because `record_typehints()` inserts `'return'` last in the `OrderedDict` and the preceding `for name, annotation in annotations.items()` loop `continue`s on `'return'` after assigning `annotation`, but the robust form is `annotations['return']`.
+
+## Verification
+
+Add a unit test using a module with `from __future__ import annotations`, `JSONObject = Dict[str, Any]`, a function annotated with `JSONObject`, and `autodoc_typehints = 'description'` plus `autodoc_type_aliases = {'JSONObject': 'types.JSONObject'}`. Without the change the generated `:type data:`/`:rtype:` fields contain `Dict[str, Any]`; with the change they contain `types.JSONObject`.
