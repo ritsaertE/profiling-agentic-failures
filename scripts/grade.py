@@ -43,10 +43,12 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-import task_env
+import task_env # Docker code
 
 ROOT = Path(__file__).resolve().parent.parent
 RUNS = ROOT / "runs"
+
+# EDIT to originial repo: there was code here which could be removed because we now grade using docker
 
 # (regex on the patch text, minimum count). content = mean of min(1, n/min).
 RUBRICS = {
@@ -181,9 +183,9 @@ def ladder(task: str, patch_path: Path, run_dir: Path,
                     row["test_patch_applies"] = True
                     row["stage"] = 3
                     if run_tests:
-                        # SWE-bench's own evaluation: the task's official
-                        # image, its eval.sh (applies the gold test patch,
-                        # runs the tests) and its log parser
+                        # EDIT to originial repo: run SWE-bench's own evaluation: the task's official
+                        # image, eval.sh (applies the gold test patch,
+                        # runs the tests) and its log parser for profiling
                         try:
                             out = task_env.evaluate(
                                 task, patch_path.read_text(encoding="utf-8"),
@@ -299,7 +301,7 @@ def main():
                   if k in {d.name for d in dirs}}
     if run_tests:
         # every task's evaluation setup is checked once against the gold
-        # patch before its runs are graded (cached in tasks/<id>/env.json)
+        # patch before its runs are graded.
         for task in sorted({d.name.split(".")[0] for d in dirs}):
             try:
                 task_env.setup(task)
@@ -329,7 +331,7 @@ def main():
     print("\nws = workspace diff exists; m.* = mechanical grade of "
           "files_after/ (primary); e.* = grade of the final node's "
           "emitted diff (secondary); gold_check = gold check of the task's test "
-          "environment and test list (see grade.py docstring). "
+          "environment and test list. "
           "wrote runs/grades.json")
 
 
