@@ -1,0 +1,73 @@
+Root cause
+
+The privacy decision in Documenter.filter_members() is made from `doc`, which is obtained only from `getdoc(member, ...)`, the injected `ObjectMember.docstring` (a partial class-attribute hack), or the member's own `__doc__`. It never considers the source-code attribute comment stored by ModuleAnalyzer in `attr_docs`.
+
+For a module-level variable such as:
+
+    _foo = None  #: :meta public:
+
+the parser records the comment under the key `('', '_foo')` in ModuleAnalyzer.attr_docs. In filter_members():
+
+- `namespace` is `'.'.join(self.objpath)`, which is `''` for a ModuleDocumenter.
+- `member` is the value `None`; getdoc(None, ...) does not contain `:meta public:`.
+- `metadata = extract_metadata(doc)` therefore returns `{}`.
+- `isprivate` falls back to `membername.startswith('_')`, so it becomes True.
+- Later the code notices `(namespace, membername) in attr_docs`, but that branch is reached only after privacy has already been computed. Because `want_all` is True and `isprivate` is True, the attribute is skipped unless `:private-members:` includes it.
+- Thus it is filtered out before DataDocumenter ever gets a chance to render the attribute comment.
+
+Routines behave differently because functions, methods, and classes expose their documentation as an actual `__doc__`; getdoc() returns that string and extract_metadata() sees `:meta public:` in it. Variable comments are not part of the value's `__doc__`; they live only in the analyzer's `attr_docs`.
+
+Attribute comment storage and existing retrieval
+
+ModuleAnalyzer.analyze() fills `attr_docs` with keys `(scope, name)`:
+
+- Module-level `_foo`: `('', '_foo')`.
+- Class attribute `_x` in `C`: `('C', '_x')`.
+- Nested class attribute in `Outer.Inner`: `('Outer.Inner', '_x')`.
+- Instance attribute assigned in `C.__init__`: `('C', '_x')`.
+- The value is a list of lines, normally with a trailing empty line, e.g. `[':meta public:', '']`; an empty `#:` comment becomes `['']`.
+
+Existing consumers already match those keys:
+
+- Documenter.add_content() uses `('.'.join(self.objpath[:-1]), self.objpath[-1])`.
+- AttributeDocumenter.get_attribute_comment() walks the MRO, obtains the module analyzer, and uses `(cls.__qualname__, attrname)`.
+- Both make the source attribute comment take precedence over the member value's own `__doc__` when producing output.
+
+Concrete minimal patch recipe
+
+Change only Documenter.filter_members() in sphinx/ext/autodoc/__init__.py. Do not change ModuleAnalyzer or the parser.
+
+1. Keep the existing per-filter-call caching of `attr_docs` from `self.analyzer.find_attr_docs()`. Do not call `find_attr_docs()` again once per member.
+2. Inside the member loop, after:
+   - getdoc(member, ...),
+   - the non-string normalization,
+   - the inherited-class-doc removal,
+   - and the `ObjectMember.docstring` injection,
+   and before `has_doc = bool(doc)` and `metadata = extract_metadata(doc)`, add an attribute-comment lookup using the existing `namespace` and `membername`:
+
+       attribute_doc = attr_docs.get((namespace, membername))
+       if attribute_doc is not None:
+           doc = '\n'.join(attribute_doc)
+
+   The `is not None` check matters: an empty source comment (`['']`) is still an attribute comment and should override the value's `__doc__`, mirroring Documenter.add_content() and AttributeDocumenter.get_doc().
+
+3. Leave `has_doc = bool(doc)`, `metadata = extract_metadata(doc)`, and all privacy/keep logic in place. Metadata extraction must happen after the attribute comment is installed and before the `isprivate` decision and before the `(namespace, membername) in attr_docs` keep branch.
+
+4. If you want to preserve the value's own docstring in this local variable rather than replace it, prepend the attribute comment before the normal doc and keep metadata at the start; do not do `doc = doc or attribute_doc`, because a non-empty value `__doc__` would mask the source metadata. Replacing the local doc with the attribute comment is simpler and matches the actual output behavior of the data/attribute documenters.
+
+Effect of the fix
+
+- `_foo = None  #: :meta public:` now yields doc `':meta public:\n'`, metadata contains `public`, `isprivate` becomes False, the existing attr_docs branch keeps it, and `isattr` is set to True.
+- `foo = None  #: :meta private:` yields `private` metadata, so a normally public name is treated as private and hidden unless `:private-members:` applies.
+- `_foo = None` with no metadata still falls back to `membername.startswith('_')` and remains hidden.
+- Metadata-only comments work because extract_metadata() sees the field-list line. The joined string can end in a newline; prepare_docstring() handles it. As with docstring metadata, a non-empty metadata-only comment makes `has_doc` true.
+- A variable whose value has its own `__doc__` (for example an instance of a documented class) no longer masks the inline `:meta public:` or `:meta private:` comment, because the attribute comment is applied after getdoc() and the inherited-doc cleanup.
+- Direct class attributes work because ClassDocumenter's `namespace` is the class qualname and matches the analyzer key.
+- Inherited class attributes may have keys under the parent class's qualname rather than the current class's `namespace`; handling those fully would require an MRO lookup similar to AttributeDocumenter.get_attribute_comment() or attaching analyzer docstrings in get_class_members(). That is not required for the minimal module-variable fix.
+
+Exception handling
+
+- If `self.analyzer` is present, `find_attr_docs()` normally has already parsed successfully during generate(). For robustness, catch PycodeError around it and fall back to `{}` rather than aborting member filtering.
+- If the lookup is generalized into an MRO/module analysis helper, catch AttributeError for missing `__module__`/`__qualname__` and PycodeError from ModuleAnalyzer.for_module()/analyze(), matching AttributeDocumenter.get_attribute_comment().
+- Continue to normalize non-string getdoc() results to None as the existing code does.
+- Guard against an empty attr_docs value by joining an empty list to `''`; the parser normally produces a list of strings, so no broad exception handling is needed there.

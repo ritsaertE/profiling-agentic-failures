@@ -1,0 +1,222 @@
+Root cause
+==========
+
+The filtering decision is made in Documenter.filter_members()
+(sphinx/ext/autodoc/__init__.py). That method currently obtains the text used
+for both "is this documented?" and metadata extraction only from:
+
+    doc = getdoc(member, ...)
+
+and, for class members, from ObjectMember.docstring.
+
+For functions, methods and classes, the docstring containing a field such as
+":meta public:" is normally available through __doc__, so getdoc() sees it.
+For a data variable, however, the documentation is usually an inline source
+comment such as:
+
+    _foo = None  #: :meta public:
+
+That comment is not part of the value's __doc__.  It is stored by the pycode
+parser in ModuleAnalyzer.attr_docs.  filter_members() already fetches
+attr_docs and uses its key membership to decide that an attribute is
+documented, but it never uses the *contents* of attr_docs as the doc string
+passed to extract_metadata().
+
+Consequently, for "_foo = None  #: :meta public:":
+
+  * getdoc() sees only the doc of None/NoneType, not the source comment;
+  * extract_metadata() therefore finds no "public" metadata;
+  * isprivate falls back to membername.startswith('_'), so it is True;
+  * the attr_docs branch is taken with want_all and isprivate True;
+  * with no :private-members: option, keep becomes False;
+  * the variable is omitted.
+
+Functions do not show the same bug because their docstring itself is present
+on the function object and is seen by getdoc().
+
+How attr_docs is stored
+=======================
+
+ModuleAnalyzer.find_attr_docs() returns a dict keyed by (namespace, attrname).
+The parser constructs the namespace as follows:
+
+  * module-level variable _foo: key ('', '_foo');
+  * class-level variable Foo._foo: key ('Foo', '_foo');
+  * nested class member: key ('Outer.Inner', 'name');
+  * instance variable assigned as self.name in Foo.__init__: key
+    ('Foo', 'name').
+
+The values are lists of comment lines, normally with a trailing empty string,
+for example:
+
+    ('', '_foo'): [':meta public:', '']
+
+Documenter.filter_members() already computes:
+
+    namespace = '.'.join(self.objpath)
+    attr_docs = self.analyzer.find_attr_docs() if self.analyzer else {}
+
+so the data needed is already available once per filter_members() call and
+should be reused, not re-queried for every member.
+
+Existing documenter retrieval
+=============================
+
+No parser or importer change is needed.
+
+  * DataDocumenter/module-level data uses Documenter.add_content().  It checks
+    self.analyzer.find_attr_docs() for
+    ('.'.join(self.objpath[:-1]), self.objpath[-1]); when present it sets
+    no_docstring = True and processes that comment list instead of the value's
+    __doc__.  Thus the comment is already what is rendered for module data.
+
+  * AttributeDocumenter.get_doc() calls get_attribute_comment(parent, name),
+    which traverses the class MRO, uses ModuleAnalyzer.for_module() for each
+    class's __module__, and returns the analyzer's attr_docs entry for
+    (cls.__qualname__, name).  If found, it returns [comment] and otherwise
+    falls back to the normal get_doc().
+
+  * ClassDocumenter.get_object_members()/get_class_members() also injects
+    analyzer comments into ClassAttribute.docstring for some discovered
+    members, exposing them as ObjectMember.docstring.
+
+The missing piece is only the visibility decision in
+Documenter.filter_members().
+
+Minimal patch recipe
+====================
+
+Change only Documenter.filter_members() in
+sphinx/ext/autodoc/__init__.py.
+
+Keep the existing per-call retrieval of attr_docs.  Inside the member loop,
+after the existing getdoc/ObjectMember.docstring logic and the suppression of
+a member docstring inherited from the value's class, but before
+"has_doc = bool(doc)" and before "metadata = extract_metadata(doc)", add:
+
+            if (namespace, membername) in attr_docs:
+                doc = '\n'.join(attr_docs[(namespace, membername)])
+
+Equivalently, using .get() but preserving an existing empty list:
+
+            attr_doc = attr_docs.get((namespace, membername))
+            if attr_doc is not None:
+                doc = '\n'.join(attr_doc)
+
+The entire ordering should be:
+
+  1. getdoc(member, ...), with the existing non-str and inherited-value-doc
+     adjustments;
+  2. ObjectMember.docstring override, if present;
+  3. source attr_docs override, if the key exists;
+  4. has_doc = bool(doc);
+  5. metadata = extract_metadata(doc);
+  6. derive isprivate from "private"/"public" metadata or the leading
+     underscore;
+  7. run the existing keep/skip decision chain.
+
+The source attr_docs entry should take precedence over the value's __doc__,
+rather than being appended to it.  That matches the rendering behavior of
+DataDocumenter/Documenter.add_content() and AttributeDocumenter.get_doc():
+when an attribute comment exists, it is the attribute's documentation and the
+value's own __doc__ is suppressed.  It also prevents accidental metadata in
+the value's own __doc__ (for example a class used as the variable value) from
+controlling the variable's visibility.
+
+Caching: attr_docs is already computed once before the member loop.  Use that
+dict for all members.  Do not call find_attr_docs() once per member.  If
+robustness against direct calls is desired, the existing retrieval can be
+wrapped:
+
+        if self.analyzer:
+            try:
+                attr_docs = self.analyzer.find_attr_docs()
+            except PycodeError:
+                attr_docs = {}
+        else:
+            attr_docs = {}
+
+In normal generate() execution, ModuleAnalyzer errors have already been
+caught and self.analyzer set to None, so this guard is optional but safe.
+
+Metadata timing
+===============
+
+extract_metadata() must be called after the source attr_docs string has been
+installed as doc.  Otherwise :meta public:/:meta private: from the source
+comment is still invisible.  has_doc = bool(doc) should also be computed after
+that point so undocumented-member logic reflects the source comment rather
+than only the value's __doc__.
+
+The existing keep chain can remain unchanged.  In particular, when
+(namespace, membername) is in attr_docs, it already sets isattr = True and:
+
+  * keeps the member when isprivate is False;
+  * when want_all and isprivate is True, keeps it only if private_members is
+    set and contains membername.
+
+Edge cases
+==========
+
+:meta public:
+    The source comment gives metadata {'public': ...}, so isprivate becomes
+    False even for a leading-underscore name.  The attr_docs branch then keeps
+    it, and isattr is set True so the data documenter can handle it.
+
+:meta private:
+    Even a name without a leading underscore gets isprivate True.  With
+    :members: (want_all) it is skipped unless :private-members: includes it
+    (or is the ALL form).  If the member is explicitly named in a limited
+    :members: list, want_all is False and the existing attr_docs branch keeps
+    explicitly requested members.
+
+Metadata-only comments:
+    A comment containing only ":meta public:" (or ":meta private:") is stored
+    as [':meta public:', ''] and joins to a non-empty string.  It is enough to
+    drive the metadata check and the attr_docs keep branch.  An empty "#:"
+    comment produces an empty joined string; the attr_docs key still marks the
+    attribute as documented for the existing attr_docs branch, but has_doc
+    will be False.
+
+Variables whose value has its own __doc__:
+    For a value such as an integer, None, a class or an instance with a class
+    docstring, getdoc() may return the value's or value-class's docstring.
+    The source attr_docs entry must override that result whenever the comment
+    exists.  If no source comment exists, retain the getdoc() result as before.
+    Placing the attr_docs override after the existing inherited-doc suppression
+    ensures that the source comment cannot be nulled by the value-class
+    comparison.
+
+Inherited class attributes:
+    The minimal local attr_docs lookup handles attrs defined in the class
+    currently being documented and instance attributes whose analyzer
+    namespace is that class.  For inherited attrs documented in a base class
+    in another module, the current class analyzer's namespace may not contain
+    the key.  If that case is to be covered too, reuse the same MRO traversal
+    as AttributeDocumenter.get_attribute_comment(), with a per-filter cache of
+    ModuleAnalyzer.attr_docs by class; this is an extension of the minimal fix,
+    not required for the reported module-variable case.
+
+Exceptions to handle
+====================
+
+  * ModuleAnalyzer.find_attr_docs()/analyze() can raise PycodeError.  Normal
+    generate() catches it and sets self.analyzer = None, but a direct
+    filter_members() call or defensive retrieval should catch PycodeError and
+    fall back to an empty attr_docs map.
+
+  * Any MRO-based retrieval using cls.__module__/__qualname__ must catch
+    AttributeError as AttributeDocumenter.get_attribute_comment() does, and
+    PycodeError from ModuleAnalyzer.for_module()/analyze(), continuing to the
+    next class or falling back to no comment.
+
+  * getdoc() may return a non-string __doc__; the existing code already
+    normalizes non-str values to None before extract_metadata().  Do not pass
+    a list of comment lines directly to extract_metadata(); join attr_docs
+    values with '\n' first.  extract_metadata() itself safely handles None or
+    an empty string.
+
+No changes are required in sphinx/pycode/parser.py, ModuleAnalyzer,
+DataDocumenter.add_content(), or AttributeDocumenter.get_doc() for the
+reported bug; their attribute-comment retrieval is already effective once
+filter_members() uses the same source comment for metadata and visibility.

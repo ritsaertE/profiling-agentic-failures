@@ -1,0 +1,148 @@
+Analysis:
+- Toctree entries are validated in `TocTree.parse_content`, collected in `TocTreeCollector`, and resolved/rendered in the `TocTree` adapter.
+- I added a shared mapping of virtual document names and translated default titles in `StandardDomain`.
+- Virtual entries are accepted without warnings but are deliberately not added to `includefiles`, so they do not become real documents or doctrees.
+- During toctree resolution, each virtual entry becomes a synthetic leaf item, mapped to the generated page via the standard domain’s label conventions (`modindex` -> `py-modindex`).
+- Figure-number collection skips virtual entries, and `NoUri` from non-HTML builders is handled gracefully.
+
+```diff
+--- a/sphinx/domains/std.py
++++ b/sphinx/domains/std.py
+@@ -519,6 +519,13 @@ class StandardDomain(Domain):
+         # links to documents
+         'doc':     XRefRole(warn_dangling=True, innernodeclass=nodes.inline),
+     }
+ 
++    # a mapping of virtual document names to their titles
++    _virtual_doc_names = {
++        'genindex': _('Index'),
++        'modindex': _('Module Index'),
++        'search': _('Search'),
++    }
++
+     initial_data = {
+         'progoptions': {},      # (program, name) -> docname, labelid
+         'objects': {},          # (type, name) -> docname, labelid
+--- a/sphinx/directives/other.py
++++ b/sphinx/directives/other.py
+@@ -10,6 +10,7 @@ from docutils.parsers.rst.directives.misc import Include as BaseInclude
+ 
+ from sphinx import addnodes
+ from sphinx.domains.changeset import VersionChange  # NOQA  # for compatibility
++from sphinx.domains.std import StandardDomain
+ from sphinx.locale import _, __
+ from sphinx.util import docname_join, logging, url_re
+ from sphinx.util.docutils import SphinxDirective
+@@ -122,26 +123,27 @@ class TocTree(SphinxDirective):
+                 # absolutize filenames
+                 docname = docname_join(self.env.docname, docname)
+                 if url_re.match(ref) or ref == 'self':
+                     toctree['entries'].append((title, ref))
+-                elif docname not in self.env.found_docs:
++                elif docname in self.env.found_docs:
++                    if docname in all_docnames:
++                        all_docnames.remove(docname)
++                    else:
++                        logger.warning(__('duplicated entry found in toctree: %s'), docname,
++                                       location=toctree)
++
++                    toctree['entries'].append((title, docname))
++                    toctree['includefiles'].append(docname)
++                elif docname in StandardDomain._virtual_doc_names:
++                    # a virtual document (e.g. genindex)
++                    toctree['entries'].append((title, docname))
++                else:
+                     if excluded(self.env.doc2path(docname, False)):
+                         message = __('toctree contains reference to excluded document %r')
+                         subtype = 'excluded'
+                     else:
+                         message = __('toctree contains reference to nonexisting document %r')
+                         subtype = 'not_readable'
+ 
+                     logger.warning(message, docname, type='toc', subtype=subtype,
+                                    location=toctree)
+                     self.env.note_reread()
+-                else:
+-                    if docname in all_docnames:
+-                        all_docnames.remove(docname)
+-                    else:
+-                        logger.warning(__('duplicated entry found in toctree: %s'), docname,
+-                                       location=toctree)
+-
+-                    toctree['entries'].append((title, docname))
+-                    toctree['includefiles'].append(docname)
+ 
+         # entries contains all entries (self references, external links etc.)
+         if 'reversed' in self.options:
+--- a/sphinx/environment/adapters/toctree.py
++++ b/sphinx/environment/adapters/toctree.py
+@@ -7,7 +7,9 @@ from docutils import nodes
+ from docutils.nodes import Element, Node
+ 
+ from sphinx import addnodes
++from sphinx.domains.std import StandardDomain
++from sphinx.errors import NoUri
+ from sphinx.locale import __
+ from sphinx.util import logging, url_re
+ from sphinx.util.matching import Matcher
+ from sphinx.util.nodes import clean_astext, process_only_nodes
+@@ -157,6 +159,20 @@ class TocTree:
+                         item = nodes.list_item('', para)
+                         # don't show subitems
+                         toc = nodes.bullet_list('', item)
++                    elif (ref in StandardDomain._virtual_doc_names and
++                          ref not in self.env.tocs):
++                        # a virtual document (e.g. genindex)
++                        if title is None:
++                            title = StandardDomain._virtual_doc_names[ref]
++                        std = cast(StandardDomain, self.env.get_domain('std'))
++                        target = std.labels.get(ref, (ref, '', ''))[0]
++                        reference = nodes.reference('', '', internal=True,
++                                                    refuri=target,
++                                                    anchorname='',
++                                                    *[nodes.Text(title)])
++                        para = addnodes.compact_paragraph('', '', reference)
++                        item = nodes.list_item('', para)
++                        toc = nodes.bullet_list('', item)
+                     else:
+                         if ref in parents:
+                             logger.warning(__('circular toctree references '
+                                               'detected, ignoring: %s <- %s'),
+@@ -250,8 +266,13 @@ class TocTree:
+         # generation time)
+         for refnode in newnode.findall(nodes.reference):
+             if not url_re.match(refnode['refuri']):
+-                refnode['refuri'] = builder.get_relative_uri(
+-                    docname, refnode['refuri']) + refnode['anchorname']
++                try:
++                    refnode['refuri'] = builder.get_relative_uri(
++                        docname, refnode['refuri']) + refnode['anchorname']
++                except NoUri:
++                    # the target document is not available on this builder
++                    # (e.g. a virtual document on a non-HTML builder)
++                    refnode.replace_self(refnode.children)
+         return newnode
+ 
+     def get_toctree_ancestors(self, docname: str) -> List[str]:
+--- a/sphinx/environment/collectors/toctree.py
++++ b/sphinx/environment/collectors/toctree.py
+@@ -8,6 +8,7 @@ from docutils.nodes import Element, Node
+ 
+ from sphinx import addnodes
+ from sphinx.application import Sphinx
++from sphinx.domains.std import StandardDomain
+ from sphinx.environment import BuildEnvironment
+ from sphinx.environment.adapters.toctree import TocTree
+ from sphinx.environment.collectors import EnvironmentCollector
+@@ -254,6 +255,10 @@ class TocTreeCollector(EnvironmentCollector):
+                         if url_re.match(subdocname) or subdocname == 'self':
+                             # don't mess with those
+                             continue
++                        elif (subdocname in StandardDomain._virtual_doc_names and
++                              subdocname not in env.all_docs):
++                            # skip virtual documents (e.g. genindex)
++                            continue
+ 
+                         _walk_doc(subdocname, secnum)
+                 elif isinstance(subnode, nodes.Element):
+```

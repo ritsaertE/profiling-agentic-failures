@@ -1,0 +1,97 @@
+Analysis and minimal patch recipe
+
+1. Why variables lose `:meta public:`
+
+`Documenter.filter_members()` in `sphinx/ext/autodoc/__init__.py` determines whether a member is private by examining only the member's own documentation:
+
+    doc = getdoc(member, ...)
+    ...
+    if isinstance(obj, ObjectMember) and obj.docstring:
+        doc = obj.docstring
+
+    has_doc = bool(doc)
+    metadata = extract_metadata(doc)
+    if 'private' in metadata:
+        isprivate = True
+    elif 'public' in metadata:
+        isprivate = False
+    else:
+        isprivate = membername.startswith('_')
+
+For a module-level variable such as:
+
+    _foo = None  #: :meta public:
+
+the `#:` comment is not stored on `member.__doc__`; it is stored only in the source analyzer's `attr_docs`. Therefore `getdoc(member)` gives no `:meta public:` metadata, `_foo` is classified private because of its leading underscore, and the later `attr_docs` branch rejects it while `want_all` is true and `:private-members:` is not enabled.
+
+Functions and other routines usually have real docstrings, so `getdoc()` sees their `:meta public:` field and filtering works. Class attributes often work because `get_class_members()` injects the analyzer comment as `ClassAttribute.docstring`, which `ClassDocumenter.get_object_members()` converts into `ObjectMember.docstring`; module attributes do not get such an injected docstring. `ModuleDocumenter.get_object_members()` uses plain `(name, value)` tuples from `get_module_members()` when there is no `__all__`, or `ObjectMember(name, value)` without a docstring when there is an `__all__`.
+
+2. How `attr_docs` is structured
+
+`ModuleAnalyzer.analyze()` builds `attr_docs` from `VariableCommentPicker.comments`:
+
+    self.attr_docs[(scope, name)] = comment.splitlines() + ['']
+    # or [''] for an empty comment
+
+The key is `(container_qualname, variable_name)`, where the container is:
+
+- `''` for module-level variables, e.g. `('', '_foo')`
+- `'ClassName'` for class-body attributes, e.g. `('MyClass', 'x')`
+- `'Outer.Inner'` for nested classes
+- the class name for `self.x = ...  #:` assignments inside `__init__`, e.g. `('MyClass', 'x')`
+
+`Documenter.filter_members()` already computes:
+
+    namespace = '.'.join(self.objpath)  # empty for modules
+    attr_docs = self.analyzer.find_attr_docs() if self.analyzer else {}
+
+so the relevant key is `(namespace, membername)`.
+
+Rendering paths already use these comments:
+
+- `Documenter.add_content()` looks up `('.'.join(self.objpath[:-1]), self.objpath[-1])` in `attr_docs` and, when present, suppresses normal `get_doc()` and uses the attribute comment instead. This is used by `DataDocumenter`.
+- `AttributeDocumenter.get_doc()` calls `get_attribute_comment()` and scans the parent class MRO's `ModuleAnalyzer.attr_docs` for `(qualname, attrname)` comments.
+- `get_class_members()` also reads `attr_docs` and supplies the comment as `ClassAttribute.docstring`.
+
+The bug is that the filtering decision in `filter_members()` does not use the same source comment.
+
+3. Minimal patch recipe
+
+Only `Documenter.filter_members()` needs to change; the parser, importer, and documenters already store and render attribute comments correctly.
+
+At the top of `filter_members()`, keep using the existing `attr_docs` retrieval. Optionally guard it against parser failure with `PycodeError`, falling back to an empty dict. In normal `generate()` flow a `PycodeError` already causes `self.analyzer` to be set to `None`, but guarding is harmless and consistent with `get_class_members()` and `AttributeDocumenter.get_attribute_comment()`.
+
+After obtaining the normal `getdoc()` result, after normalizing non-string docs and removing inherited class docs, and after preserving the existing `ObjectMember.docstring` injection, retrieve the source attribute comment as a fallback/override for normal `getdoc()`:
+
+    if isinstance(obj, ObjectMember) and obj.docstring:
+        doc = obj.docstring
+    elif (namespace, membername) in attr_docs:
+        doc = '\n'.join(attr_docs[namespace, membername])
+
+    has_doc = bool(doc)
+    metadata = extract_metadata(doc)
+
+This must happen before:
+
+- `has_doc = bool(doc)`
+- `metadata = extract_metadata(doc)`
+- the `'private'` / `'public'` metadata checks and `isprivate` assignment
+- the `(namespace, membername) in attr_docs` keep/skip branch
+
+so that metadata from the `#:` comment controls the private/public decision.
+
+Do not merely use the attribute comment when `doc` is false. A variable whose value has its own `__doc__` (for example a custom object instance with a distinct instance docstring) may produce a non-empty `getdoc()` result. That value docstring is not the attribute's source documentation and may contain no metadata. Prefer the source `attr_docs` comment for the member when the key exists, matching `Documenter.add_content()`, which already treats an attribute comment as replacing normal `get_doc()` for data attributes. Do not concatenate the two strings: metadata should come from the source attribute comment, and concatenation could combine unrelated metadata fields.
+
+4. Resulting behavior and edge cases
+
+- `_foo = None  #: :meta public:`: `doc` becomes `':meta public:\n'`; `extract_metadata()` finds `public`; `isprivate` becomes `False`; the `attr_docs` branch keeps it as a documented attribute.
+- `foo = None  #: :meta private:`: metadata makes `isprivate` true; with automatic member enumeration (`want_all`) and no matching `:private-members:`, it is filtered. If the member is explicitly listed in `:members: foo`, existing `want_all == False` semantics still document it; metadata private does not override explicit selection.
+- Metadata-only comments such as `#: :meta public:`: the comment value is a non-empty line list, so `doc` is non-empty and metadata is available. The key in `attr_docs` also marks the attribute as documented for the attribute branch; `:undoc-members:` is not needed merely to keep a public documented attribute.
+- Bare `#:` comments: `attr_docs` may contain `['']`; joining gives `''`, with no metadata. The existing `attr_docs` branch still treats the attribute as documented, while `has_doc` remains false.
+- Variables whose value has its own `__doc__`: the source comment must override the normal `getdoc()` result for filtering; otherwise a non-empty value doc hides `:meta public:`/`:meta private:`. If no source comment exists, retain the normal `getdoc()` result as before.
+- Both `:meta private:` and `:meta public:` present: existing precedence checks `private` first, so private wins.
+- Existing precedence remains: `exclude-members`, special-member handling, mocked members, and `ObjectMember.skipped` (for example members omitted by `__all__`) are still applied after or before the normal checks; `:meta public:` does not bypass explicit `__all__` exclusion.
+
+5. Exceptions
+
+The only new defensive handling is around `self.analyzer.find_attr_docs()`, which can raise `sphinx.errors.PycodeError` if analysis fails; catch it and use `{}`. `extract_metadata()` already accepts `None` or an empty string, and `attr_docs` values are lists of strings, so joining them does not introduce a new exception path. Preserve the existing normalization of non-string `__doc__` values to `None` and rely on `safe_getattr`/`getdoc` behavior for member attributes. `AttributeDocumenter.get_attribute_comment()` and `get_class_members()` already catch `(AttributeError, PycodeError)` around their own analyzer lookups and do not need changes.

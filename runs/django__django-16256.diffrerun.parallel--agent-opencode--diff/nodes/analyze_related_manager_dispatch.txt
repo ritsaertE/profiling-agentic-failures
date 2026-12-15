@@ -1,0 +1,64 @@
+Scope and mechanism
+
+`BaseManager._get_queryset_methods()` copies public QuerySet methods onto manager classes created with `BaseManager.from_queryset()`. `Manager` is defined as `BaseManager.from_queryset(QuerySet)`. The QuerySet async methods `acreate()`, `aget_or_create()`, and `aupdate_or_create()` are public and do not have `queryset_only=True`, so they are exposed as manager proxy methods. Each proxy calls the corresponding method on `self.get_queryset()`.
+
+That is wrong for related managers because the proxy reaches QuerySet's async method, which wraps QuerySet's synchronous method rather than the related manager's synchronous method. A filtered related QuerySet's `create()` does not apply the relation filter when creating an object. QuerySet's `get_or_create()` and `update_or_create()` likewise create through QuerySet's `create()`, so they omit related-manager behavior such as setting the foreign key, checking the FK value, routing the write with the instance, adding an m2m through row, or handling `through_defaults`.
+
+Related-manager classes that need explicit overrides
+
+There are exactly two related-manager classes/factories:
+
+1. `RelatedManager`, defined inside `create_reverse_many_to_one_manager()`. Used for the reverse side of a many-to-one relation.
+2. `ManyRelatedManager`, defined inside `create_forward_many_to_many_manager()`. Used for both the forward and reverse sides of a many-to-many relation through the same factory and class.
+
+No other related-manager class needs these overrides. Forward many-to-one and reverse one-to-one descriptors do not return related managers. `ManyToManyDescriptor` uses `ManyRelatedManager`; `ReverseManyToOneDescriptor` uses `RelatedManager`.
+
+`RelatedManager` overrides
+
+The synchronous methods that must be wrapped are the related manager's own methods, not the QuerySet or superclass methods:
+
+- `RelatedManager.create(self, **kwargs)`
+- `RelatedManager.get_or_create(self, **kwargs)`
+- `RelatedManager.update_or_create(self, **kwargs)`
+
+The async overrides should therefore wrap `self.create`, `self.get_or_create`, and `self.update_or_create`:
+
+`async def acreate(self, **kwargs)`
+- returns `await sync_to_async(self.create)(**kwargs)`
+
+`async def aget_or_create(self, **kwargs)`
+- returns `await sync_to_async(self.get_or_create)(**kwargs)`
+
+`async def aupdate_or_create(self, **kwargs)`
+- returns `await sync_to_async(self.update_or_create)(**kwargs)`
+
+There is no `through_defaults` parameter for this manager. Note that these synchronous related-manager methods accept only `**kwargs`; `defaults` is passed through `**kwargs` to the underlying manager/QuerySet call. Each async override should also have `alters_data = True`, matching the synchronous methods.
+
+Wrapping the synchronous related-manager methods ensures `_check_fk_val()`, assignment of `kwargs[self.field.name] = self.instance`, and write-database routing by `router.db_for_write(self.model, instance=self.instance)` are retained.
+
+`ManyRelatedManager` overrides
+
+The synchronous methods that must be wrapped are:
+
+- `ManyRelatedManager.create(self, *, through_defaults=None, **kwargs)`
+- `ManyRelatedManager.get_or_create(self, *, through_defaults=None, **kwargs)`
+- `ManyRelatedManager.update_or_create(self, *, through_defaults=None, **kwargs)`
+
+The async overrides must preserve the keyword-only `through_defaults=None` parameter and pass it to the related manager's synchronous method:
+
+`async def acreate(self, *, through_defaults=None, **kwargs)`
+- returns `await sync_to_async(self.create)(through_defaults=through_defaults, **kwargs)`
+
+`async def aget_or_create(self, *, through_defaults=None, **kwargs)`
+- returns `await sync_to_async(self.get_or_create)(through_defaults=through_defaults, **kwargs)`
+
+`async def aupdate_or_create(self, *, through_defaults=None, **kwargs)`
+- returns `await sync_to_async(self.update_or_create)(through_defaults=through_defaults, **kwargs)`
+
+These should also be marked `alters_data = True`.
+
+Wrapping these synchronous methods preserves the m2m behavior: `create()` adds the new object to the relation; `get_or_create()` and `update_or_create()` add it only when `created` is true; and `through_defaults` is passed to `self.add()` for the through model. The inherited QuerySet implementations would not create through rows and would not accept or honor `through_defaults`. This applies equally to forward and reverse m2m use because both share `ManyRelatedManager`, with direction controlled by the `reverse` attribute.
+
+Import status
+
+`sync_to_async` is not currently imported in `django/db/models/fields/related_descriptors.py`. It is imported in `django/db/models/query.py` as `from asgiref.sync import sync_to_async`, but `related_descriptors.py` has no asgiref import. Explicit related-manager async overrides would require importing `sync_to_async` there.

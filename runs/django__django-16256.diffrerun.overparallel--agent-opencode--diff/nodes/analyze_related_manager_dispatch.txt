@@ -1,0 +1,74 @@
+The async-related-manager bug arises because QuerySet's async methods become manager proxies through BaseManager.from_queryset(QuerySet).
+
+In django/db/models/query.py, QuerySet defines:
+  async def acreate(self, **kwargs)
+  async def aget_or_create(self, defaults=None, **kwargs)
+  async def aupdate_or_create(self, defaults=None, **kwargs)
+
+Each wraps the corresponding QuerySet sync method with sync_to_async(). In django/db/models/manager.py, BaseManager._get_queryset_methods() copies public QuerySet methods onto the generated Manager base class. The copied manager method does:
+
+  return getattr(self.get_queryset(), name)(*args, **kwargs)
+
+Thus, for a related manager that does not explicitly define acreate(), aget_or_create(), or aupdate_or_create(), the inherited method calls the async method on the filtered QuerySet returned by RelatedManager.get_queryset(). That ultimately invokes QuerySet.create(), QuerySet.get_or_create(), or QuerySet.update_or_create(), not the related manager's synchronous create(), get_or_create(), or update_or_create().
+
+Two dynamically generated related-manager classes need explicit overrides:
+
+1. RelatedManager in create_reverse_many_to_one_manager()
+   Used by ReverseManyToOneDescriptor for the reverse side of a many-to-one relation. This same factory is also used for GenericRelation-style reverse managers.
+
+   It currently defines these synchronous methods:
+     def create(self, **kwargs)
+     def get_or_create(self, **kwargs)
+     def update_or_create(self, **kwargs)
+
+   It must add:
+     async def acreate(self, **kwargs):
+         return await sync_to_async(self.create)(**kwargs)
+
+     async def aget_or_create(self, **kwargs):
+         return await sync_to_async(self.get_or_create)(**kwargs)
+
+     async def aupdate_or_create(self, **kwargs):
+         return await sync_to_async(self.update_or_create)(**kwargs)
+
+   These should wrap self.create, self.get_or_create, and self.update_or_create respectively, and should have alters_data = True, matching the synchronous methods and QuerySet's async mutating methods. The signatures should remain **kwargs only, mirroring the synchronous related-manager methods; defaults is accepted through **kwargs and forwarded to the QuerySet method below.
+
+   The inherited QuerySet-based implementations are wrong because they bypass the RelatedManager versions, which:
+   - call self._check_fk_val()
+   - inject kwargs[self.field.name] = self.instance
+   - route writes with router.db_for_write(self.model, instance=self.instance)
+   - call super(... self.db_manager(db)).create/get_or_create/update_or_create
+
+   Consequently, inherited QuerySet.acreate() would create an object without setting the foreign key to the bound instance and without checking the instance FK value or using the instance-specific write database. Inherited aget_or_create() and aupdate_or_create() have the same problem on creation: the initial get() is filtered through get_queryset(), but once creation is needed, QuerySet.create() ignores those filters and does not populate the relation. They also bypass the related manager's write-database routing.
+
+2. ManyRelatedManager in create_forward_many_to_many_manager()
+   Used by ManyToManyDescriptor for both forward and reverse many-to-many relations.
+
+   It currently defines these synchronous methods:
+     def create(self, *, through_defaults=None, **kwargs)
+     def get_or_create(self, *, through_defaults=None, **kwargs)
+     def update_or_create(self, *, through_defaults=None, **kwargs)
+
+   It must add:
+     async def acreate(self, *, through_defaults=None, **kwargs):
+         return await sync_to_async(self.create)(
+             through_defaults=through_defaults, **kwargs
+         )
+
+     async def aget_or_create(self, *, through_defaults=None, **kwargs):
+         return await sync_to_async(self.get_or_create)(
+             through_defaults=through_defaults, **kwargs
+         )
+
+     async def aupdate_or_create(self, *, through_defaults=None, **kwargs):
+         return await sync_to_async(self.update_or_create)(
+             through_defaults=through_defaults, **kwargs
+         )
+
+   Again, these should wrap self.create, self.get_or_create, and self.update_or_create, preserve the keyword-only through_defaults parameter, and have alters_data = True.
+
+   The inherited QuerySet implementations are wrong because they bypass ManyRelatedManager's required post-creation step: calling self.add(new_or_created_obj, through_defaults=through_defaults). Inherited QuerySet.acreate() would create the target object but not insert the many-to-many through row. Inherited aget_or_create() and aupdate_or_create() would create the object without adding the relationship when created, and would ignore through_defaults. They also bypass the ManyRelatedManager's instance-based write database routing.
+
+No other related-manager classes in related_descriptors.py require these overrides: the reverse one-to-one and forward many-to-one descriptors return model instances rather than managers, while both forward and reverse many-to-many descriptors share ManyRelatedManager.
+
+Finally, sync_to_async is not currently imported in django/db/models/fields/related_descriptors.py. It is imported in django/db/models/query.py, but the current related_descriptors.py imports do not include asgiref.sync.sync_to_async, so an implementation would need to add that import.

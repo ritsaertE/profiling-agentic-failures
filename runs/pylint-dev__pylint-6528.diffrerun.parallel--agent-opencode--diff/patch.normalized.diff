@@ -1,0 +1,210 @@
+--- a/pylint/lint/expand_modules.py
++++ b/pylint/lint/expand_modules.py
+@@ -44,8 +44,23 @@
+ def _is_in_ignore_list_re(element: str, ignore_list_re: list[Pattern[str]]) -> bool:
+     """Determines if the element is matched in a regex ignore-list."""
+     return any(file_pattern.match(element) for file_pattern in ignore_list_re)
+ 
+ 
++def is_ignored_path(
++    path: str,
++    ignore_list: list[str],
++    ignore_list_re: list[Pattern[str]],
++    ignore_list_paths_re: list[Pattern[str]],
++) -> bool:
++    """Checks if path should be ignored based on ignore lists."""
++    basename = os.path.basename(path)
++    return (
++        basename in ignore_list
++        or _is_in_ignore_list_re(basename, ignore_list_re)
++        or _is_in_ignore_list_re(path, ignore_list_paths_re)
++    )
++
++
+ def expand_modules(
+     files_or_modules: Sequence[str],
+     ignore_list: list[str],
+@@ -61,11 +76,9 @@
+ 
+     for something in files_or_modules:
+         basename = os.path.basename(something)
+-        if (
+-            basename in ignore_list
+-            or _is_in_ignore_list_re(os.path.basename(something), ignore_list_re)
+-            or _is_in_ignore_list_re(something, ignore_list_paths_re)
+-        ):
++        if is_ignored_path(
++            something, ignore_list, ignore_list_re, ignore_list_paths_re
++        ):
+             continue
+         module_path = get_python_path(something)
+         additional_search_path = [".", module_path] + path
+@@ -128,9 +141,9 @@
+             ):
+                 if filepath == subfilepath:
+                     continue
+-                if _is_in_ignore_list_re(
+-                    os.path.basename(subfilepath), ignore_list_re
+-                ) or _is_in_ignore_list_re(subfilepath, ignore_list_paths_re):
++                if is_ignored_path(
++                    subfilepath, ignore_list, ignore_list_re, ignore_list_paths_re
++                ):
+                     continue
+ 
+                 modpath = _modpath_from_file(
+--- a/pylint/lint/pylinter.py
++++ b/pylint/lint/pylinter.py
+@@ -32,6 +32,6 @@
+ from pylint.lint.base_options import _make_linter_options
+ from pylint.lint.caching import load_results, save_results
+-from pylint.lint.expand_modules import expand_modules
++from pylint.lint.expand_modules import expand_modules, is_ignored_path
+ from pylint.lint.message_state_handler import _MessageStateHandler
+ from pylint.lint.parallel import check_parallel
+ from pylint.lint.report_functions import (
+@@ -563,32 +563,51 @@
+         # initialize msgs_state now that all messages have been registered into
+         # the store
+         for msg in self.msgs_store.messages:
+             if not msg.may_be_emitted():
+                 self._msgs_state[msg.msgid] = False
+ 
+-    @staticmethod
+-    def _discover_files(files_or_modules: Sequence[str]) -> Iterator[str]:
++    def _discover_files(self, files_or_modules: Sequence[str]) -> Iterator[str]:
+         """Discover python modules and packages in sub-directory.
+ 
+         Returns iterator of paths to discovered modules and packages.
+         """
++        ignore_list = self.config.ignore
++        ignore_list_re = self.config.ignore_patterns
++        ignore_list_paths_re = self.config.ignore_paths
++
++        def _is_ignored(path: str) -> bool:
++            return is_ignored_path(
++                os.path.normpath(path),
++                ignore_list,
++                ignore_list_re,
++                ignore_list_paths_re,
++            )
++
+         for something in files_or_modules:
++            if os.path.normpath(something) != "." and _is_ignored(something):
++                continue
+             if os.path.isdir(something) and not os.path.isfile(
+                 os.path.join(something, "__init__.py")
+             ):
+                 skip_subtrees: list[str] = []
+-                for root, _, files in os.walk(something):
++                for root, dirs, files in os.walk(something):
++                    dirs[:] = [
++                        directory
++                        for directory in dirs
++                        if not _is_ignored(os.path.join(root, directory))
++                    ]
+                     if any(root.startswith(s) for s in skip_subtrees):
+                         # Skip subtree of already discovered package.
+                         continue
+                     if "__init__.py" in files:
+                         skip_subtrees.append(root)
+                         yield root
+                     else:
+                         yield from (
+                             os.path.join(root, file)
+                             for file in files
+                             if file.endswith(".py")
++                            and not _is_ignored(os.path.join(root, file))
+                         )
+             else:
+                 yield something
+--- a/tests/lint/unittest_lint.py
++++ b/tests/lint/unittest_lint.py
+@@ -1320,1 +1320,35 @@
+     assert not linter.stats.by_msg
++
++
++@pytest.mark.parametrize(
++    "config_attr,ignore_value",
++    [
++        ("ignore", ["ignored_dir"]),
++        ("ignore_patterns", [re.compile("^ignored_dir$")]),
++        ("ignore_paths", [re.compile(r".*ignored_dir$")]),
++    ],
++)
++def test_discover_files_ignores_directories(
++    linter: PyLinter, config_attr: str, ignore_value: object
++) -> None:
++    with tempdir() as chroot:
++        create_files(
++            [
++                "ignored_dir/ignored_file.py",
++                "kept_dir/kept_file.py",
++                "root_file.py",
++            ]
++        )
++        linter.config.ignore = []
++        linter.config.ignore_patterns = []
++        linter.config.ignore_paths = []
++        setattr(linter.config, config_attr, ignore_value)
++
++        discovered_files = sorted(linter._discover_files([chroot]))
++
++        assert discovered_files == sorted(
++            [
++                join(chroot, "kept_dir", "kept_file.py"),
++                join(chroot, "root_file.py"),
++            ]
++        )
+--- a/tests/test_self.py
++++ b/tests/test_self.py
+@@ -790,7 +790,36 @@
+     def test_recursive(self):
+         self._runtest(
+             [join(HERE, "regrtest_data", "directory", "subdirectory"), "--recursive=y"],
+             code=0,
+         )
+ 
++    @pytest.mark.parametrize(
++        "ignore_option",
++        ["--ignore=.a", "--ignore-paths=.a", "--ignore-patterns=^\\.a"],
++    )
++    def test_recursive_respects_ignore(
++        self, tmpdir: LocalPath, ignore_option: str
++    ) -> None:
++        bar = tmpdir / "bar.py"
++        bar.write("import re\n")
++        ignored_dir = tmpdir / ".a"
++        ignored_dir.mkdir()
++        foo = ignored_dir / "foo.py"
++        foo.write("import re\n")
++
++        out = StringIO()
++        self._run_pylint(
++            [
++                str(tmpdir),
++                "--recursive=y",
++                "--disable=all",
++                "--enable=unused-import",
++                ignore_option,
++            ],
++            out=out,
++        )
++        output = out.getvalue()
++        assert "bar.py" in output
++        assert "foo.py" not in output
++
+     def test_recursive_current_dir(self):
+         with _test_sys_path():
+             # pytest is including directory HERE/regrtest_data to sys.path which causes
+             # astroid to believe that directory is a package.
+             sys.path = [
+                 path
+                 for path in sys.path
+                 if not os.path.basename(path) == "regrtest_data"
+             ]
+             with _test_cwd():
+                 os.chdir(join(HERE, "regrtest_data", "directory"))
+                 self._runtest(
+                     [".", "--recursive=y"],
+                     code=0,
+                 )
