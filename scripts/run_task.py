@@ -393,6 +393,9 @@ def node_signals(graph: dict, trace: dict, max_tokens: int,
     return out
 
 
+# a Python exception raised while importing/collecting, as printed in a log
+CRASH = re.compile(r"^(?:E\s+)?\w*(?:Error|Exception|ImportFailure)\b:.*$",
+                   re.MULTILINE)
 TEST_ERR = re.compile(r"^\s*(?:E\s+)?([\w.]*(?:Error|Exception|Failure)\b.*"
                       r"|assert .*)$")
 
@@ -491,6 +494,15 @@ def deliverable(prefix: str, d: dict, run: str, task_f2p: list,
                     encoding="utf-8", errors="replace")
             except OSError:
                 pass
+        # edit: "no test output" with a valid test environment and a Python
+        # error in the log means the patch broke test collection (e.g. an
+        # IndentationError in a patched module), not the environment
+        if (row[f"{prefix}_outcome"] == "no_test_output"
+                and not summ.get("infra_failure")):
+            crash = CRASH.search(log)
+            if crash:
+                row[f"{prefix}_outcome"] = "tests_crashed"
+                row[f"{prefix}_crash"] = crash.group(0).strip()[:300]
         row[f"{prefix}_f2p_failed"] = " | ".join(summ["f2p_fail"])
         row[f"{prefix}_p2p_failed"] = " | ".join(summ["p2p_fail"])
         for kind, ok, bad in (("F2P", summ["f2p_pass"], summ["f2p_fail"]),
@@ -635,7 +647,11 @@ def collect():
             "stale_reads": count("stale_read"),
             "upstream_not_written": count("upstream_not_written"),
             "undeclared_reads": count("undeclared_read"),
-            "lost_updates": len(trace.get("overwrite_events", [])),
+            # edit: an overwrite is only a lost update if the overwritten
+            # writer's changed lines are missing from the final file; a
+            # writer that built on the previous version loses nothing
+            "overwrites": len(trace.get("overwrite_events", [])),
+            "lost_updates": sum(1 for x in lost if x["lost"]),
             "write_missing": count("write_missing"),
             "nodes_hit_token_limit": " ".join(
                 n for n, s in sig.items() if s.get("hit_token_limit")),

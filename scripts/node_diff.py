@@ -166,6 +166,45 @@ def _find(lines, old, hint, start_from):
     return None
 
 
+def _indent(s: str) -> str:
+    return s[:len(s) - len(s.lstrip())]
+
+
+def _realign(hunk_lines, matched):
+    """New side of a hunk that was found only with fuzz (whitespace
+    ignored). Edit (not in original repo): context lines keep the file's own
+    text, and added lines are shifted by the indentation difference between
+    the file and the model's diff at the nearest preceding context/removed
+    line. Without this, the model's mis-indented lines were written into the
+    file as they were (see pylint-6528 parallel: IndentationError)."""
+    olds = [(t, s) for t, s in hunk_lines if t in (" ", "-")]
+    pairs = list(zip(olds, matched))
+    delta, fill = 0, " "
+    for (t, s), f in pairs:  # initial offset: first non-blank old line
+        if s.strip():
+            delta = len(_indent(f)) - len(_indent(s))
+            fill = (_indent(f) or " ")[0]
+            break
+    out, i = [], 0
+    for t, s in hunk_lines:
+        if t in (" ", "-"):
+            f = matched[i]
+            i += 1
+            if s.strip():
+                delta = len(_indent(f)) - len(_indent(s))
+                fill = (_indent(f) or fill)[0]
+            if t == " ":
+                out.append(f)
+            continue
+        if not s.strip() or delta == 0:  # added line
+            out.append(s if s.strip() else "")
+        elif delta > 0:
+            out.append(fill * delta + s)
+        else:
+            out.append(s[min(-delta, len(_indent(s))):])
+    return out
+
+
 def apply_file(content, fp: dict):
     """Apply one file patch to content (None: the file does not exist).
     Returns (new_content or None, report)."""
@@ -219,6 +258,9 @@ def apply_file(content, fp: dict):
         rep["out_of_order"] += ooo
         if o:
             rep["max_offset"] = max(rep["max_offset"], abs(pos - expected))
+        if level:  # edit: fuzzy match, keep the file's whitespace
+            new = _realign(h["lines"], lines[pos:pos + len(old)])
+            rep["realigned"] = rep.get("realigned", 0) + 1
         lines[pos:pos + len(old)] = new
         start_from = pos + len(new)
         offset += len(new) - len(old)
