@@ -1,0 +1,193 @@
+diff --git a/django/contrib/contenttypes/fields.py b/django/contrib/contenttypes/fields.py
+index 5b327b6ae4..f755750afd 100644
+--- a/django/contrib/contenttypes/fields.py
++++ b/django/contrib/contenttypes/fields.py
+@@ -13,6 +13,7 @@ from django.db.models.fields.related import (
+     ReverseManyToOneDescriptor,
+     lazy_related_operation,
+ )
++from django.db.models.query import _filter_prefetch_queryset
+ from django.db.models.query_utils import PathInfo
+ from django.db.models.sql import AND
+ from django.db.models.sql.where import WhereNode
+@@ -605,7 +606,9 @@ def create_generic_related_manager(superclass, rel):
+             Filter the queryset for the instance this manager is bound to.
+             """
+             db = self._db or router.db_for_read(self.model, instance=self.instance)
+-            return queryset.using(db).filter(**self.core_filters)
++            queryset = queryset.using(db)
++            queryset._defer_next_filter = True
++            return queryset.filter(**self.core_filters)
+ 
+         def _remove_prefetched_objects(self):
+             try:
+@@ -644,8 +647,13 @@ def create_generic_related_manager(superclass, rel):
+             # instances' PK in order to match up instances:
+             object_id_converter = instances[0]._meta.pk.to_python
+             content_type_id_field_name = "%s_id" % self.content_type_field_name
++            queryset = _filter_prefetch_queryset(
++                queryset,
++                query,
++                (self.content_type_field_name, self.object_id_field_name),
++            )
+             return (
+-                queryset.filter(query),
++                queryset,
+                 lambda relobj: (
+                     object_id_converter(getattr(relobj, self.object_id_field_name)),
+                     getattr(relobj, content_type_id_field_name),
+diff --git a/django/db/models/fields/related_descriptors.py b/django/db/models/fields/related_descriptors.py
+index b192df4fbf..82385ea369 100644
+--- a/django/db/models/fields/related_descriptors.py
++++ b/django/db/models/fields/related_descriptors.py
+@@ -66,7 +66,7 @@ and two directions (forward and reverse) for a total of six combinations.
+ from django.core.exceptions import FieldError
+ from django.db import connections, router, transaction
+ from django.db.models import Q, signals
+-from django.db.models.query import QuerySet
++from django.db.models.query import QuerySet, _filter_prefetch_queryset
+ from django.db.models.query_utils import DeferredAttribute
+ from django.db.models.utils import resolve_callables
+ from django.utils.functional import cached_property
+@@ -139,13 +139,19 @@ class ForwardManyToOneDescriptor:
+         # The check for len(...) == 1 is a special case that allows the query
+         # to be join-less and smaller. Refs #21760.
+         if remote_field.is_hidden() or len(self.field.foreign_related_fields) == 1:
+-            query = {
+-                "%s__in"
+-                % related_field.name: {instance_attr(inst)[0] for inst in instances}
+-            }
++            query = Q(
++                **{
++                    "%s__in"
++                    % related_field.name: {
++                        instance_attr(inst)[0] for inst in instances
++                    }
++                }
++            )
++            partition_by = related_field.name
+         else:
+-            query = {"%s__in" % self.field.related_query_name(): instances}
+-        queryset = queryset.filter(**query)
++            query = Q(**{"%s__in" % self.field.related_query_name(): instances})
++            partition_by = self.field.related_query_name()
++        queryset = _filter_prefetch_queryset(queryset, query, partition_by)
+ 
+         # Since we're going to assign directly in the cache,
+         # we must manage the reverse relation cache manually.
+@@ -403,8 +409,10 @@ class ReverseOneToOneDescriptor:
+         rel_obj_attr = self.related.field.get_local_related_value
+         instance_attr = self.related.field.get_foreign_related_value
+         instances_dict = {instance_attr(inst): inst for inst in instances}
+-        query = {"%s__in" % self.related.field.name: instances}
+-        queryset = queryset.filter(**query)
++        query = Q(**{"%s__in" % self.related.field.name: instances})
++        queryset = _filter_prefetch_queryset(
++            queryset, query, self.related.field.name
++        )
+ 
+         # Since we're going to assign directly in the cache,
+         # we must manage the reverse relation cache manually.
+@@ -718,8 +726,8 @@ def create_reverse_many_to_one_manager(superclass, rel):
+             rel_obj_attr = self.field.get_local_related_value
+             instance_attr = self.field.get_foreign_related_value
+             instances_dict = {instance_attr(inst): inst for inst in instances}
+-            query = {"%s__in" % self.field.name: instances}
+-            queryset = queryset.filter(**query)
++            query = Q(**{"%s__in" % self.field.name: instances})
++            queryset = _filter_prefetch_queryset(queryset, query, self.field.name)
+ 
+             # Since we just bypassed this class' get_queryset(), we must manage
+             # the reverse relation manually.
+@@ -1051,8 +1059,10 @@ def create_forward_many_to_many_manager(superclass, rel, reverse):
+             queryset._add_hints(instance=instances[0])
+             queryset = queryset.using(queryset._db or self._db)
+ 
+-            query = {"%s__in" % self.query_field_name: instances}
+-            queryset = queryset._next_is_sticky().filter(**query)
++            query = Q(**{"%s__in" % self.query_field_name: instances})
++            queryset = _filter_prefetch_queryset(
++                queryset._next_is_sticky(), query, self.query_field_name
++            )
+ 
+             # M2M: need to annotate the query in order to get the primary model
+             # that the secondary model was actually related to. We know that
+diff --git a/django/db/models/query.py b/django/db/models/query.py
+index be0deb90b0..a9cb187642 100644
+--- a/django/db/models/query.py
++++ b/django/db/models/query.py
+@@ -23,8 +23,8 @@ from django.db import (
+ from django.db.models import AutoField, DateField, DateTimeField, sql
+ from django.db.models.constants import LOOKUP_SEP, OnConflict
+ from django.db.models.deletion import Collector
+-from django.db.models.expressions import Case, F, Ref, Value, When
+-from django.db.models.functions import Cast, Trunc
++from django.db.models.expressions import Case, F, Ref, Value, When, Window
++from django.db.models.functions import Cast, RowNumber, Trunc
+ from django.db.models.query_utils import FilteredRelation, Q
+ from django.db.models.sql.constants import CURSOR, GET_ITERATOR_CHUNK_SIZE
+ from django.db.models.utils import create_namedtuple_class, resolve_callables
+@@ -1438,7 +1438,11 @@ class QuerySet:
+         return self._filter_or_exclude(True, args, kwargs)
+ 
+     def _filter_or_exclude(self, negate, args, kwargs):
+-        if (args or kwargs) and self.query.is_sliced:
++        if (
++            (args or kwargs)
++            and self.query.is_sliced
++            and not self._defer_next_filter
++        ):
+             raise TypeError("Cannot filter a query once a slice has been taken.")
+         clone = self._chain()
+         if self._defer_next_filter:
+@@ -2200,6 +2204,50 @@ class Prefetch:
+         return hash((self.__class__, self.prefetch_to))
+ 
+ 
++def _filter_prefetch_queryset(queryset, predicate, partition_by):
++    if queryset.query.is_sliced:
++        low_mark, high_mark = queryset.query.low_mark, queryset.query.high_mark
++        if low_mark:
++            raise ValueError(
++                "Prefetching from a sliced queryset with an offset is not supported."
++            )
++        db = queryset.db
++        if not connections[db].features.supports_over_clause:
++            raise NotSupportedError(
++                "Prefetching from a limited queryset is only supported on "
++                "backends that support window functions."
++            )
++        order_by = [
++            expr
++            for expr, _ in queryset.query.get_compiler(using=db).get_order_by()
++        ]
++        if isinstance(partition_by, (list, tuple)):
++            partition_by = [
++                F(field_name) if isinstance(field_name, str) else field_name
++                for field_name in partition_by
++            ]
++        else:
++            partition_by = [
++                F(partition_by) if isinstance(partition_by, str) else partition_by
++            ]
++        filter_is_sticky = queryset.query.filter_is_sticky
++        queryset = queryset._clone()
++        queryset.query.filter_is_sticky = filter_is_sticky
++        # Clear the global limit; the window predicate applies the slice per
++        # parent instance.
++        queryset.query.clear_limits()
++        queryset = queryset.filter(predicate)
++        alias = "_prefetch_related_row_number"
++        while alias in queryset.query.annotations or alias in queryset.query.extra:
++            alias += "_"
++        window = Window(RowNumber(), partition_by=partition_by, order_by=order_by)
++        queryset.query.add_annotation(window, alias, select=False)
++        if high_mark is not None:
++            queryset.query.add_q(Q(**{f"{alias}__lte": high_mark}))
++        return queryset
++    return queryset.filter(predicate)
++
++
+ def normalize_prefetch_lookups(lookups, prefix=None):
+     """Normalize lookups into Prefetch objects."""
+     ret = []

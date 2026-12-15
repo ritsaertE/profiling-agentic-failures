@@ -1,0 +1,80 @@
+Implementation design for sliced prefetch querysets
+
+1. Compiler/window support already present
+This revision already has the machinery needed to filter against a window annotation:
+- `SQLCompiler.pre_sql_setup()` calls `WhereNode.split_having_qualify(...)` and stores `self.where`, `self.having`, and `self.qualify`.
+- `SQLCompiler.as_sql()` has the `elif self.qualify:` branch and calls `get_qualify_sql()`, which wraps the inner query and applies the window predicate outside it.
+- `Window`/`RowNumber` are available, and `supports_over_clause` can be checked on backend features.
+No compiler changes are required. A sliced prefetch queryset can be handled by annotating a `Window(RowNumber(), ...)` and adding a filter on that annotation. The only backend prerequisite is `connections[db].features.supports_over_clause`; otherwise raise `NotSupportedError`.
+
+2. Shared helper: location and behavior
+Place `_filter_prefetch_queryset()` in `django/db/models/query.py`, near the prefetch helpers. This is dependency-safe:
+- `query.py` already owns `Q`, `QuerySet`, `prefetch_related_objects`, `prefetch_one_level`, `connections`, and `NotSupportedError`.
+- `related_descriptors.py` already imports `QuerySet` from `query.py`, so importing the helper adds no new dependency direction.
+- `contenttypes/fields.py` can import it from `query.py` after models are loaded (or use a local import inside the manager method if avoiding even theoretical app-loading cycles). `query.py` does not import related descriptors or contenttypes, so there is no cycle.
+- Add imports for `Window` (from `django.db.models.expressions`) and `RowNumber` (from `django.db.models.functions` or `functions.window`).
+
+A suitable internal primitive is:
+  `_filter_prefetch_queryset(queryset, predicate, partition_by)`
+where `predicate` is a `Q` membership condition and `partition_by` is one relation path/expression or a list of them. This is more flexible than a `field_name, instances` signature because GenericRelation needs a composite predicate and composite partition key. Simple callers can build `Q(**{f"{field_name}__in": instances})`.
+
+Behavior:
+- If `queryset.query.is_sliced` is false: return `queryset.filter(predicate)` exactly as before.
+- If sliced:
+  - Capture `low_mark, high_mark = queryset.query.low_mark, queryset.query.high_mark`.
+  - Determine the actual database without discarding explicit `_db` or hints (`queryset.db`, after the caller's `_add_hints(instance=instances[0])` and optional `.using(...)`).
+  - Check `connections[db].features.supports_over_clause`; raise `NotSupportedError("Prefetching from a limited queryset is only supported on backends that support window functions.")` if false.
+  - Capture the query's resolved ordering before clearing limits or applying new filters:
+    `order_by = [expr for expr, _ in queryset.query.get_compiler(using=db).get_order_by()]`
+    This preserves model default ordering, descending/reversed ordering, expression ordering, related-field ordering, and `?` as the original slice saw it.
+  - Clone with `_chain()` and clear only the limits on the clone (`query.clear_limits()`). Do not clear `where`, ordering, grouping, distinct flags, annotations, extra select, masks, `_db`, or hints. Do not mutate the original `Prefetch.queryset`, which may be reused.
+  - Annotate a `Window(RowNumber(), partition_by=partition_by, order_by=order_by)` under an internal alias that cannot overwrite user/query annotations or the M2M `_prefetch_related_val_<attname>` extra columns. A dedicated name such as `_prefetch_related_row_number` is safest; if using `_prefetch_related_val`, ensure it is distinct from the suffixed M2M names and check for collisions.
+  - Add window constraints: `row_number > low_mark` when `low_mark` is non-zero, and `row_number <= high_mark` when `high_mark is not None`. A zero-length slice must produce no rows.
+  - Apply `predicate & window_predicate` after limits are cleared. Using `.annotate()` plus `.filter()` is known to engage the existing qualify/window compiler path; do not use `values()` or rebuild the `Query`.
+
+3. Parent-key / partition expressions
+The partition key must identify the parent row group, matching the relation value used by `prefetch_one_level`:
+- Reverse FK (`RelatedManager.get_prefetch_queryset`): partition by the child's FK local column/attname, equivalent to the filter path `self.field.name`. One group per parent.
+- Reverse O2O (`ReverseOneToOneDescriptor`): partition by the child FK local column/attname (`self.related.field.name`).
+- Forward FK/O2O (`ForwardManyToOneDescriptor`, inherited by `ForwardOneToOneDescriptor`):
+  - Single related-field/hidden branch: the predicate is built from the scalar values `{instance_attr(inst)[0] ...}` against `related_field.name`; partition by that same target field/key, not merely the target model's arbitrary PK if a `to_field` is involved.
+  - Composite/relation-name branch: partition by the same `self.field.related_query_name()` path used in the membership predicate.
+- M2M (`ManyRelatedManager`): partition by the through-table source FK key, i.e. the parent side of the through join. For forward managers this is the source field behind `self.query_field_name`; for reverse managers `self.source_field_name = rel.field.m2m_reverse_field_name()`. Equivalently, resolve the same `self.query_field_name` relation path used by the membership filter, ensuring it resolves to the through source FK/target `to_field` value, not just the target model's PK. This keeps rows for the same target under different parents in separate row-number partitions. The existing `_prefetch_related_val_<attname>` extra select reads this same through source column; do not replace or overwrite it.
+- GenericRelation (`GenericRelatedObjectManager`): partition by both the content-type FK stored key and the object-id field stored value. This matches the matching callback pair `(object_id_converter(relobj.object_id), relobj.content_type_id)` and prevents equal PKs from different content types from sharing a partition.
+- GenericForeignKey (`GenericForeignKey.get_prefetch_queryset`): no change. It rejects any user-supplied queryset with `ValueError`, so there is no sliced custom-prefetch path to protect.
+
+4. Call-site checklist
+A. `django/db/models/query.py`
+- Add `_filter_prefetch_queryset()`.
+- Update `_filter_or_exclude()` slice guard to permit internal deferred filters:
+  `if (args or kwargs) and self.query.is_sliced and not self._defer_next_filter: raise TypeError(...)`.
+  This is needed for `manager._apply_rel_filters(lookup.queryset)` in `prefetch_one_level()` when no `to_attr` is used and the original Prefetch queryset remains sliced. Only the internal deferred-filter path bypasses the top-level guard; public `.filter()` on a sliced queryset remains rejected.
+
+B. `django/db/models/fields/related_descriptors.py`
+- `ForwardManyToOneDescriptor.get_prefetch_queryset()` (also covers `ForwardOneToOneDescriptor`): replace `queryset.filter(**query)` with the helper; preserve the two existing predicate branches and hints. Keep the reverse-cache assignment loop after filtering.
+- `ReverseOneToOneDescriptor.get_prefetch_queryset()`: replace the `self.related.field.name__in` filter with the helper, partitioning by that FK key.
+- `create_reverse_many_to_one_manager().RelatedManager.get_prefetch_queryset()`: replace `self.field.name__in` filter with helper, preserving `_add_hints` and `.using(queryset._db or self._db)`. Keep the post-filter loop that sets raw FK caches.
+- `create_forward_many_to_many_manager().ManyRelatedManager.get_prefetch_queryset()`: keep `_add_hints`, `.using(...)`, and apply `_next_is_sticky()` before helper filtering. Partition by the through source parent key. Call the helper before the `.extra(select={"_prefetch_related_val_...": ...})` call, because `.extra()` also rejects a sliced queryset; helper's returned clone has limits cleared. Preserve every `_prefetch_related_val_<attname>` column and callback.
+- All existing `_apply_rel_filters` implementations for reverse FK and M2M already set `_defer_next_filter = True` before filtering; the `_filter_or_exclude()` guard change makes them safe for sliced lookup querysets.
+
+C. `django/contrib/contenttypes/fields.py`
+- `GenericRelatedObjectManager.get_prefetch_queryset()`: keep the existing OR-of-Q grouping by content type and object-id sets, but pass that `Q` plus the composite partition key to `_filter_prefetch_queryset()` instead of calling `queryset.filter(query)`. Preserve `.using(queryset._db or self._db)`, hints, object-id conversion, and the returned matching callbacks.
+- In `GenericRelatedObjectManager._apply_rel_filters()`, after `.using(db)`, set `_defer_next_filter = True` before `.filter(**self.core_filters)`. This matches the reverse-FK/M2M managers and prevents the no-`to_attr` prefetch path from filtering an already-sliced original queryset.
+- Do not touch `GenericForeignKey.get_prefetch_queryset()`.
+
+5. Preservation requirements
+- Ordering: resolved `order_by` captured from the original sliced query and supplied to `Window`; original query ordering remains on the returned queryset for final output ordering.
+- Distinctness: never clear `distinct`/`distinct_fields`; annotate/filter on a clone. Do not call `values()`.
+- Existing annotations and extra selects: preserve `query.annotations`, annotation/extra masks, and M2M `_prefetch_related_val_*` extra columns. Only add the internal row-number annotation; avoid alias collisions. M2M extra selection must be added after helper filtering.
+- Hints/database: keep `_add_hints(instance=instances[0])` and caller `.using(queryset._db or self._db)` before helper; helper must not switch databases or drop hints. Use the same database for the window-feature check and order-by compiler.
+- Limits only: clear only the window-clone's limits. Preserve the original Prefetch queryset's slice and any empty-result `NothingNode` (zero-length slices remain empty).
+
+6. Regression tests
+Safe existing models/cases in `tests/prefetch_related`:
+- Reverse FK: `Book.objects.prefetch_related(Prefetch("first_time_authors", Author.objects.order_by("name")[:2]))`; Book1 has three first-time authors, so verify per-book truncation. Test both `to_attr=` and no `to_attr` (the latter exercises `manager._apply_rel_filters()` and deferred-filter guard).
+- M2M forward/reverse: `Book -> authors` and `Author -> books` with ordered `[:n]`; verify Book1/Authors truncate independently and the through-source grouping is per parent. Also test an explicit-through/to-field relation such as `Author.favorite_authors`/`favors_me` using `FavoriteAuthors`, ensuring `_prefetch_related_val_name` behavior remains intact.
+- Reverse FK/O2O with non-PK target: `AuthorAddress.author` (FK to `Author.name`) or `Bio`/`BookWithYear`; also test `House -> rooms` in `CustomPrefetchTests` with `[:2]` and offset `[1:2]`.
+- Forward FK: `Room -> house` or `Room -> main_room_of` prefetch with a one-row slice to exercise `ForwardManyToOneDescriptor` and `ReverseOneToOneDescriptor`.
+- GenericRelation: create several `TaggedItem`s for one `Bookmark` and at least one for another; prefetch `tags` and `favorite_tags` with ordered slices, with and without `to_attr`, to cover composite `(content_type, object_id)` partitioning and generic manager cache behavior.
+- Slice boundaries: upper-only `[:n]`, lower-only `[offset:]` (at least one), bounded `[offset:high]`, zero-length `[:0]`, and `assertNumQueries(2)` to ensure prefetching stays batched.
+- Explicit ordering in tests so row selection is deterministic. Avoid testing sliced prefetch through `GenericForeignKey` (still rejected), `raw()/values()/values_list()` (Prefetch rejects), step slices (evaluated as lists), and negative slices.
