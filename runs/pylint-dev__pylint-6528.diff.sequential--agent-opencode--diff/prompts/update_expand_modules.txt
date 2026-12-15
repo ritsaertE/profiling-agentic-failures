@@ -1,0 +1,331 @@
+=== CURRENT CONTENTS OF pylint/lint/expand_modules.py ===
+# Licensed under the GPL: https://www.gnu.org/licenses/old-licenses/gpl-2.0.html
+# For details: https://github.com/PyCQA/pylint/blob/main/LICENSE
+# Copyright (c) https://github.com/PyCQA/pylint/blob/main/CONTRIBUTORS.txt
+
+from __future__ import annotations
+
+import os
+import sys
+from collections.abc import Sequence
+from re import Pattern
+
+from astroid import modutils
+
+from pylint.typing import ErrorDescriptionDict, ModuleDescriptionDict
+
+
+def _modpath_from_file(filename: str, is_namespace: bool, path: list[str]) -> list[str]:
+    def _is_package_cb(inner_path: str, parts: list[str]) -> bool:
+        return modutils.check_modpath_has_init(inner_path, parts) or is_namespace
+
+    return modutils.modpath_from_file_with_callback(
+        filename, path=path, is_package_cb=_is_package_cb
+    )
+
+
+def get_python_path(filepath: str) -> str:
+    """TODO This get the python path with the (bad) assumption that there is always
+    an __init__.py.
+
+    This is not true since python 3.3 and is causing problem.
+    """
+    dirname = os.path.realpath(os.path.expanduser(filepath))
+    if not os.path.isdir(dirname):
+        dirname = os.path.dirname(dirname)
+    while True:
+        if not os.path.exists(os.path.join(dirname, "__init__.py")):
+            return dirname
+        old_dirname = dirname
+        dirname = os.path.dirname(dirname)
+        if old_dirname == dirname:
+            return os.getcwd()
+
+
+def _is_in_ignore_list_re(element: str, ignore_list_re: list[Pattern[str]]) -> bool:
+    """Determines if the element is matched in a regex ignore-list."""
+    return any(file_pattern.match(element) for file_pattern in ignore_list_re)
+
+
+def expand_modules(
+    files_or_modules: Sequence[str],
+    ignore_list: list[str],
+    ignore_list_re: list[Pattern[str]],
+    ignore_list_paths_re: list[Pattern[str]],
+) -> tuple[list[ModuleDescriptionDict], list[ErrorDescriptionDict]]:
+    """Take a list of files/modules/packages and return the list of tuple
+    (file, module name) which have to be actually checked.
+    """
+    result: list[ModuleDescriptionDict] = []
+    errors: list[ErrorDescriptionDict] = []
+    path = sys.path.copy()
+
+    for something in files_or_modules:
+        basename = os.path.basename(something)
+        if (
+            basename in ignore_list
+            or _is_in_ignore_list_re(os.path.basename(something), ignore_list_re)
+            or _is_in_ignore_list_re(something, ignore_list_paths_re)
+        ):
+            continue
+        module_path = get_python_path(something)
+        additional_search_path = [".", module_path] + path
+        if os.path.exists(something):
+            # this is a file or a directory
+            try:
+                modname = ".".join(
+                    modutils.modpath_from_file(something, path=additional_search_path)
+                )
+            except ImportError:
+                modname = os.path.splitext(basename)[0]
+            if os.path.isdir(something):
+                filepath = os.path.join(something, "__init__.py")
+            else:
+                filepath = something
+        else:
+            # suppose it's a module or package
+            modname = something
+            try:
+                filepath = modutils.file_from_modpath(
+                    modname.split("."), path=additional_search_path
+                )
+                if filepath is None:
+                    continue
+            except (ImportError, SyntaxError) as ex:
+                # The SyntaxError is a Python bug and should be
+                # removed once we move away from imp.find_module: https://bugs.python.org/issue10588
+                errors.append({"key": "fatal", "mod": modname, "ex": ex})
+                continue
+        filepath = os.path.normpath(filepath)
+        modparts = (modname or something).split(".")
+        try:
+            spec = modutils.file_info_from_modpath(
+                modparts, path=additional_search_path
+            )
+        except ImportError:
+            # Might not be acceptable, don't crash.
+            is_namespace = False
+            is_directory = os.path.isdir(something)
+        else:
+            is_namespace = modutils.is_namespace(spec)
+            is_directory = modutils.is_directory(spec)
+        if not is_namespace:
+            result.append(
+                {
+                    "path": filepath,
+                    "name": modname,
+                    "isarg": True,
+                    "basepath": filepath,
+                    "basename": modname,
+                }
+            )
+        has_init = (
+            not (modname.endswith(".__init__") or modname == "__init__")
+            and os.path.basename(filepath) == "__init__.py"
+        )
+        if has_init or is_namespace or is_directory:
+            for subfilepath in modutils.get_module_files(
+                os.path.dirname(filepath), ignore_list, list_all=is_namespace
+            ):
+                if filepath == subfilepath:
+                    continue
+                if _is_in_ignore_list_re(
+                    os.path.basename(subfilepath), ignore_list_re
+                ) or _is_in_ignore_list_re(subfilepath, ignore_list_paths_re):
+                    continue
+
+                modpath = _modpath_from_file(
+                    subfilepath, is_namespace, path=additional_search_path
+                )
+                submodname = ".".join(modpath)
+                result.append(
+                    {
+                        "path": subfilepath,
+                        "name": submodname,
+                        "isarg": False,
+                        "basepath": filepath,
+                        "basename": modname,
+                    }
+                )
+    return result, errors
+
+=== END OF pylint/lint/expand_modules.py ===
+
+=== OUTPUT OF UPSTREAM NODE analyze_recursive_ignores ===
+The minimal fix is in two files: `pylint/lint/expand_modules.py` and `pylint/lint/pylinter.py`. No option/default changes are needed.
+
+1) Add a reusable ignore helper in `pylint/lint/expand_modules.py`
+
+Place it after `_is_in_ignore_list_re` and before `expand_modules`:
+
+```python
+def _is_ignored_file(
+    element: str,
+    ignore_list: list[str],
+    ignore_list_re: list[Pattern[str]],
+    ignore_list_paths_re: list[Pattern[str]],
+) -> bool:
+    """Decide if a file is ignored by looking at the ignore list, ignore patterns
+    and ignore paths.
+    """
+    element = os.path.normpath(element)
+    if os.path.basename(element) in ignore_list:
+        return True
+    if _is_in_ignore_list_re(os.path.basename(element), ignore_list_re):
+        return True
+    if _is_in_ignore_list_re(element, ignore_list_paths_re):
+        return True
+    return False
+```
+
+Behavior:
+- normalize the candidate with `os.path.normpath` first;
+- match `--ignore` against the basename;
+- match `--ignore-patterns` against the basename;
+- match `--ignore-paths` against the normalized path;
+- preserve existing `_is_in_ignore_list_re` semantics, i.e. `pattern.match(...)`, not `search`.
+
+2) Use the helper in `expand_modules`
+
+Replace the initial top-level check:
+
+```python
+        basename = os.path.basename(something)
+        if (
+            basename in ignore_list
+            or _is_in_ignore_list_re(os.path.basename(something), ignore_list_re)
+            or _is_in_ignore_list_re(something, ignore_list_paths_re)
+        ):
+            continue
+```
+
+with:
+
+```python
+        basename = os.path.basename(something)
+        if _is_ignored_file(
+            something, ignore_list, ignore_list_re, ignore_list_paths_re
+        ):
+            continue
+```
+
+The later `basename` is still needed for module-name fallback.
+
+Replace the subfile filter:
+
+```python
+                if _is_in_ignore_list_re(
+                    os.path.basename(subfilepath), ignore_list_re
+                ) or _is_in_ignore_list_re(subfilepath, ignore_list_paths_re):
+                    continue
+```
+
+with:
+
+```python
+                if _is_ignored_file(
+                    subfilepath, ignore_list, ignore_list_re, ignore_list_paths_re
+                ):
+                    continue
+```
+
+This also makes the subfile path respect `ignore_list` via the helper.
+
+3) Import the helper in `pylint/lint/pylinter.py`
+
+Change:
+
+```python
+from pylint.lint.expand_modules import expand_modules
+```
+
+to:
+
+```python
+from pylint.lint.expand_modules import _is_ignored_file, expand_modules
+```
+
+4) Make `_discover_files` an instance method
+
+Remove `@staticmethod` and add `self`:
+
+```python
+    def _discover_files(self, files_or_modules: Sequence[str]) -> Iterator[str]:
+```
+
+The call site already uses `self._discover_files(files_or_modules)`, so no call-site change is required.
+
+5) Apply ignore filtering during recursive discovery
+
+Inside `_discover_files`, change the walk loop to keep `dirs`:
+
+```python
+                for root, dirs, files in os.walk(something):
+```
+
+Immediately after the existing `skip_subtrees` check, skip an ignored current root:
+
+```python
+                    if _is_ignored_file(
+                        root,
+                        self.config.ignore,
+                        self.config.ignore_patterns,
+                        self.config.ignore_paths,
+                    ):
+                        continue
+```
+
+This is important for an explicitly named ignored initial directory and for nested ignored directories.
+
+Then prune ignored child directories before continuing the walk:
+
+```python
+                    dirs[:] = [
+                        directory
+                        for directory in dirs
+                        if not _is_ignored_file(
+                            os.path.join(root, directory),
+                            self.config.ignore,
+                            self.config.ignore_patterns,
+                            self.config.ignore_paths,
+                        )
+                    ]
+```
+
+Finally filter yielded `.py` files in the non-package branch:
+
+```python
+                        yield from (
+                            os.path.join(root, file)
+                            for file in files
+                            if file.endswith(".py")
+                            and not _is_ignored_file(
+                                os.path.join(root, file),
+                                self.config.ignore,
+                                self.config.ignore_patterns,
+                                self.config.ignore_paths,
+                            )
+                        )
+```
+
+The package branch can continue to yield `root`; its contents are filtered later by `expand_modules`.
+
+6) Explicitly ignored initial paths
+
+- For an explicitly named ignored directory, the new `_is_ignored_file(root, ...)` check inside `os.walk` must skip it before yielding its contents.
+- For an explicitly named ignored file/module, the existing top-level `_is_ignored_file(something, ...)` check in `expand_modules` continues to skip it. The `else: yield something` branch in `_discover_files` can remain unchanged; adding another check there would be redundant for correctness.
+
+Use `self.config.ignore_paths` in `_discover_files`, not `self._ignore_paths`, because recursive discovery happens before `PyLinter.open()` initializes `_ignore_paths`.
+=== END OF analyze_recursive_ignores ===
+
+YOUR INSTRUCTION:
+Using the analysis output and the current file contents, modify pylint/lint/expand_modules.py. Add or correct a module-level _is_ignored_file(element, ignore_list, ignore_list_re, ignore_list_paths_re) helper that returns True when the normalized basename is in ignore_list, the basename matches any ignore_list_re pattern, or the normalized path matches any ignore_list_paths_re pattern. Ensure _is_ignored_path checks the path and the path plus os.path.sep. Refactor the existing ignore checks in expand_modules to use this helper while preserving existing behavior. Keep the file's typing and style conventions.
+
+OUTPUT CONTRACT: output your changes as a unified diff against the repository root, with a header for EVERY file you modify or create:
+--- a/<repo/relative/path>
++++ b/<repo/relative/path>
+@@ -<old line>,<old count> +<new line>,<new count> @@
+ <unchanged context line>
+-<removed line>
++<added line>
+Copy context and removed lines exactly from the current contents above, indentation included, with 3 unchanged context lines around each change. Hunks are located by those lines, so line numbers may be approximate. For a new file, use --- /dev/null. Do not output whole files. You may add brief analysis text outside the diff.

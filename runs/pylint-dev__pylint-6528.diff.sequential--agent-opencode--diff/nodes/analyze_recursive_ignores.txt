@@ -1,0 +1,164 @@
+The minimal fix is in two files: `pylint/lint/expand_modules.py` and `pylint/lint/pylinter.py`. No option/default changes are needed.
+
+1) Add a reusable ignore helper in `pylint/lint/expand_modules.py`
+
+Place it after `_is_in_ignore_list_re` and before `expand_modules`:
+
+```python
+def _is_ignored_file(
+    element: str,
+    ignore_list: list[str],
+    ignore_list_re: list[Pattern[str]],
+    ignore_list_paths_re: list[Pattern[str]],
+) -> bool:
+    """Decide if a file is ignored by looking at the ignore list, ignore patterns
+    and ignore paths.
+    """
+    element = os.path.normpath(element)
+    if os.path.basename(element) in ignore_list:
+        return True
+    if _is_in_ignore_list_re(os.path.basename(element), ignore_list_re):
+        return True
+    if _is_in_ignore_list_re(element, ignore_list_paths_re):
+        return True
+    return False
+```
+
+Behavior:
+- normalize the candidate with `os.path.normpath` first;
+- match `--ignore` against the basename;
+- match `--ignore-patterns` against the basename;
+- match `--ignore-paths` against the normalized path;
+- preserve existing `_is_in_ignore_list_re` semantics, i.e. `pattern.match(...)`, not `search`.
+
+2) Use the helper in `expand_modules`
+
+Replace the initial top-level check:
+
+```python
+        basename = os.path.basename(something)
+        if (
+            basename in ignore_list
+            or _is_in_ignore_list_re(os.path.basename(something), ignore_list_re)
+            or _is_in_ignore_list_re(something, ignore_list_paths_re)
+        ):
+            continue
+```
+
+with:
+
+```python
+        basename = os.path.basename(something)
+        if _is_ignored_file(
+            something, ignore_list, ignore_list_re, ignore_list_paths_re
+        ):
+            continue
+```
+
+The later `basename` is still needed for module-name fallback.
+
+Replace the subfile filter:
+
+```python
+                if _is_in_ignore_list_re(
+                    os.path.basename(subfilepath), ignore_list_re
+                ) or _is_in_ignore_list_re(subfilepath, ignore_list_paths_re):
+                    continue
+```
+
+with:
+
+```python
+                if _is_ignored_file(
+                    subfilepath, ignore_list, ignore_list_re, ignore_list_paths_re
+                ):
+                    continue
+```
+
+This also makes the subfile path respect `ignore_list` via the helper.
+
+3) Import the helper in `pylint/lint/pylinter.py`
+
+Change:
+
+```python
+from pylint.lint.expand_modules import expand_modules
+```
+
+to:
+
+```python
+from pylint.lint.expand_modules import _is_ignored_file, expand_modules
+```
+
+4) Make `_discover_files` an instance method
+
+Remove `@staticmethod` and add `self`:
+
+```python
+    def _discover_files(self, files_or_modules: Sequence[str]) -> Iterator[str]:
+```
+
+The call site already uses `self._discover_files(files_or_modules)`, so no call-site change is required.
+
+5) Apply ignore filtering during recursive discovery
+
+Inside `_discover_files`, change the walk loop to keep `dirs`:
+
+```python
+                for root, dirs, files in os.walk(something):
+```
+
+Immediately after the existing `skip_subtrees` check, skip an ignored current root:
+
+```python
+                    if _is_ignored_file(
+                        root,
+                        self.config.ignore,
+                        self.config.ignore_patterns,
+                        self.config.ignore_paths,
+                    ):
+                        continue
+```
+
+This is important for an explicitly named ignored initial directory and for nested ignored directories.
+
+Then prune ignored child directories before continuing the walk:
+
+```python
+                    dirs[:] = [
+                        directory
+                        for directory in dirs
+                        if not _is_ignored_file(
+                            os.path.join(root, directory),
+                            self.config.ignore,
+                            self.config.ignore_patterns,
+                            self.config.ignore_paths,
+                        )
+                    ]
+```
+
+Finally filter yielded `.py` files in the non-package branch:
+
+```python
+                        yield from (
+                            os.path.join(root, file)
+                            for file in files
+                            if file.endswith(".py")
+                            and not _is_ignored_file(
+                                os.path.join(root, file),
+                                self.config.ignore,
+                                self.config.ignore_patterns,
+                                self.config.ignore_paths,
+                            )
+                        )
+```
+
+The package branch can continue to yield `root`; its contents are filtered later by `expand_modules`.
+
+6) Explicitly ignored initial paths
+
+- For an explicitly named ignored directory, the new `_is_ignored_file(root, ...)` check inside `os.walk` must skip it before yielding its contents.
+- For an explicitly named ignored file/module, the existing top-level `_is_ignored_file(something, ...)` check in `expand_modules` continues to skip it. The `else: yield something` branch in `_discover_files` can remain unchanged; adding another check there would be redundant for correctness.
+
+Use `self.config.ignore_paths` in `_discover_files`, not `self._ignore_paths`, because recursive discovery happens before `PyLinter.open()` initializes `_ignore_paths`.

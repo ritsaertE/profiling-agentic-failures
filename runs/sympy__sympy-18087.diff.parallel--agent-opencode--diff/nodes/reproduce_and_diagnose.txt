@@ -1,0 +1,89 @@
+Diagnosis: the unsafe rewrite is in `sympy/core/exprtools.py`, in `Factors.__init__`, and it is reached from `sympy/simplify/trigsimp.py` via the final `factor_terms(...)` step of `_futrig`.
+
+Reproduction / path:
+
+```python
+x = Symbol('x')
+trigsimp(cos(x) + sqrt(sin(x)**2))
+# cos(x) + sin(x)
+
+trigsimp(cos(x) + sqrt(sin(x)**2), method='fu')
+# cos(x) + sqrt(sin(x)**2)   # this path does not hit the final factor_terms(Add)
+
+xr = Symbol('xr', real=True)
+trigsimp(cos(xr) + sqrt(sin(xr)**2))
+# cos(xr) + Abs(sin(xr))     # sqrt square already auto-evaluated safely
+```
+
+The default `trigsimp` is `method='matching'`, i.e. `futrig`. The last transformation in `_futrig` is:
+
+```python
+lambda x: _eapply(factor_terms, TR12(x), trigs)
+```
+
+For an `Add`, `factor_terms` normalizes addends through `Factors`. In `Factors.__init__`, nested powers are flattened unconditionally:
+
+```python
+b, e = factor.as_base_exp()
+if b.is_Pow:
+    b, e0 = b.as_base_exp()
+    e = e * e0
+```
+
+Thus for
+
+```python
+sqrt(sin(x)**2) == (sin(x)**2)**(1/2)
+```
+
+`Factors` does `b = sin(x)`, `e = 2`, then `e = 2*(1/2) = 1`, so it represents the factor as `sin(x)`. The final `factor_terms` reconstructs that term as `sin(x)`, producing `cos(x) + sin(x)`.
+
+This is not done by `sqrtdenest` here: `_sqrt_match(sin(x)**2)` returns no match, so `sqrtdenest` leaves it. `powdenest` without `force=True` also leaves it; only an unsafe `force=True` would combine the nested powers. `cancel`/`radsimp` are not the primary path for this additive expression.
+
+Minimal branch-safe fix: in `Factors.__init__`, only combine `(base**inner_exp)**outer_exp` when the outer exponent is an integer or the inner base is positive, matching the standard power-denesting safety condition.
+
+```diff
+--- a/sympy/core/exprtools.py
++++ b/sympy/core/exprtools.py
+@@ class Factors:
+             for factor in factors.args:
+                 b, e = factor.as_base_exp()
+                 if b.is_Pow:
+-                    b, e0 = b.as_base_exp()
+-                    e = e*e0
++                    b0, e0 = b.as_base_exp()
++                    if b0.is_positive or e.is_integer:
++                        b, e = b0, e*e0
+                 factors[b] = factors.get(b, S.Zero) + e
+         else:
+             b, e = factors.as_base_exp()
+             if b.is_Pow:
+-                b, e0 = b.as_base_exp()
+-                e = e*e0
++                b0, e0 = b.as_base_exp()
++                if b0.is_positive or e.is_integer:
++                    b, e = b0, e*e0
+             factors = {b: e}
+```
+
+Regression assertions:
+
+```python
+def test_issue_18087():
+    x = Symbol('x')
+    e = sqrt(sin(x)**2)
+
+    assert Factors(e).as_expr() == e
+    assert factor_terms(cos(x) + e) == cos(x) + e
+
+    assert trigsimp(cos(x) + sqrt(sin(x)**2)) == \
+        cos(x) + sqrt(sin(x)**2)
+    assert trigsimp(cos(x) + sqrt(sin(x)**2), method='fu') == \
+        cos(x) + sqrt(sin(x)**2)
+
+    xr = Symbol('xr', real=True)
+    assert trigsimp(cos(xr) + sqrt(sin(xr)**2)) == \
+        cos(xr) + Abs(sin(xr))
+```
+
+The real-symbol case is already “right” because `sqrt(sin(xr)**2)` auto-evaluates to `Abs(sin(xr))`, leaving no unsafe nested half-power for `Factors` to collapse.

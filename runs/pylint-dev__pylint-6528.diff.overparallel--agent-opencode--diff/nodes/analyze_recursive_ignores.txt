@@ -1,0 +1,123 @@
+Required changes, in plain text:
+
+1. Add a shared ignore helper in pylint/lint/expand_modules.py
+
+   Place it immediately after _is_in_ignore_list_re and before expand_modules:
+
+       def _is_ignored_file(
+           element: str,
+           ignore_list: list[str],
+           ignore_list_re: list[Pattern[str]],
+           ignore_list_paths_re: list[Pattern[str]],
+       ) -> bool:
+           """Return whether the file or directory should be ignored."""
+           element = os.path.normpath(element)
+           basename = os.path.basename(element)
+           return (
+               basename in ignore_list
+               or _is_in_ignore_list_re(basename, ignore_list_re)
+               or _is_in_ignore_list_re(element, ignore_list_paths_re)
+           )
+
+   Behavior:
+   - Normalize the path first with os.path.normpath.
+   - Match plain --ignore entries against the normalized basename.
+   - Match --ignore-patterns against the normalized basename only.
+   - Match --ignore-paths against the whole normalized path.
+   - Preserve _is_in_ignore_list_re's existing regex .match semantics.
+
+2. Use the helper inside expand_modules
+
+   For the initial argument path, replace the current explicit three-part ignore condition with:
+
+       if _is_ignored_file(
+           something, ignore_list, ignore_list_re, ignore_list_paths_re
+       ):
+           continue
+
+   Keep the existing basename calculation because basename is still used later for the fallback module name.
+
+   For each subfile discovered through modutils.get_module_files, replace the current basename/ignore-path test with:
+
+       if _is_ignored_file(
+           subfilepath, ignore_list, ignore_list_re, ignore_list_paths_re
+       ):
+           continue
+
+   This makes the subfile handling consistent with the initial argument handling.
+
+3. Update the import in pylint/lint/pylinter.py
+
+   Change:
+
+       from pylint.lint.expand_modules import expand_modules
+
+   to:
+
+       from pylint.lint.expand_modules import _is_ignored_file, expand_modules
+
+4. Make _discover_files an instance method
+
+   In PyLinter, remove the @staticmethod decorator and change the signature to:
+
+       def _discover_files(
+           self, files_or_modules: Sequence[str]
+       ) -> Iterator[str]:
+
+   This is required so discovery can access the linter configuration and the already initialized ignore-path list.
+
+5. Prune ignored directories during os.walk
+
+   Change the walk loop from:
+
+       for root, _, files in os.walk(something):
+
+   to:
+
+       for root, dirs, files in os.walk(something):
+
+   After the existing skip_subtrees check, add:
+
+       if _is_ignored_file(
+           root,
+           self.config.ignore,
+           self.config.ignore_patterns,
+           self._ignore_paths,
+       ):
+           dirs[:] = []
+           continue
+
+   The dirs[:] = [] assignment is important: it prevents os.walk from descending into the ignored directory subtree. Merely continuing would skip yielding the current directory but would still walk its children.
+
+6. Filter directly yielded .py files
+
+   In the non-package branch, filter each file before yielding it. The helper should receive the full path so --ignore-paths works during discovery:
+
+       yield from (
+           os.path.join(root, file)
+           for file in files
+           if file.endswith(".py")
+           and not _is_ignored_file(
+               os.path.join(root, file),
+               self.config.ignore,
+               self.config.ignore_patterns,
+               self._ignore_paths,
+           )
+       )
+
+   The yielded full path is also what expand_modules will see, so this keeps discovery and later expansion consistent.
+
+7. Explicitly ignored initial paths
+
+   They should be skipped in recursive mode, consistent with non-recursive mode. No additional special-case check is needed in the else branch of _discover_files:
+   - If the explicit argument is a non-package directory, the first os.walk root is checked by _is_ignored_file and the subtree is pruned.
+   - If the explicit argument is a package directory or a file, it is yielded unchanged and then filtered by expand_modules through the same helper.
+   - Therefore an explicitly supplied ignored file or directory is ultimately skipped.
+
+8. No change to PyLinter.check is required
+
+   The existing call:
+
+       files_or_modules = tuple(self._discover_files(files_or_modules))
+
+   continues to work because _discover_files is still called on the PyLinter instance, now as a bound method.

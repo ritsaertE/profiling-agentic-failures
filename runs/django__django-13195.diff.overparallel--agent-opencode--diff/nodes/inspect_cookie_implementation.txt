@@ -1,0 +1,150 @@
+ANALYSIS OF django/http/response.py AND tests/responses/test_cookie.py
+
+1. Current implementation of `HttpResponseBase.set_cookie`
+
+Location: `django/http/response.py`, inside `class HttpResponseBase`.
+
+```python
+    def set_cookie(self, key, value='', max_age=None, expires=None, path='/',
+                   domain=None, secure=False, httponly=False, samesite=None):
+        """
+        Set a cookie.
+
+        ``expires`` can be:
+        - a string in the correct format,
+        - a naive ``datetime.datetime`` object in UTC,
+        - an aware ``datetime.datetime`` object in any time zone.
+        If it is a ``datetime.datetime`` object then calculate ``max_age``.
+        """
+        self.cookies[key] = value
+        if expires is not None:
+            if isinstance(expires, datetime.datetime):
+                if timezone.is_aware(expires):
+                    expires = timezone.make_naive(expires, timezone.utc)
+                delta = expires - expires.utcnow()
+                # Add one second so the date matches exactly (a fraction of
+                # time gets lost between converting to a timedelta and
+                # then the date string).
+                delta = delta + datetime.timedelta(seconds=1)
+                # Just set max_age - the max_age logic will set expires.
+                expires = None
+                max_age = max(0, delta.days * 86400 + delta.seconds)
+            else:
+                self.cookies[key]['expires'] = expires
+        else:
+            self.cookies[key]['expires'] = ''
+        if max_age is not None:
+            self.cookies[key]['max-age'] = max_age
+            # IE requires expires, so set it if hasn't been already.
+            if not expires:
+                self.cookies[key]['expires'] = http_date(time.time() + max_age)
+        if path is not None:
+            self.cookies[key]['path'] = path
+        if domain is not None:
+            self.cookies[key]['domain'] = domain
+        if secure:
+            self.cookies[key]['secure'] = True
+        if httponly:
+            self.cookies[key]['httponly'] = True
+        if samesite:
+            if samesite.lower() not in ('lax', 'none', 'strict'):
+                raise ValueError('samesite must be "lax", "none", or "strict".')
+            self.cookies[key]['samesite'] = samesite
+```
+
+2. Whether `set_cookie` already supports samesite
+
+Yes. `set_cookie` already has a keyword-only-by-position trailing parameter `samesite=None`. When truthy, it validates that `samesite.lower()` is one of `'lax'`, `'none'`, or `'strict'`, raising `ValueError('samesite must be "lax", "none", or "strict".')` otherwise, and assigns `self.cookies[key]['samesite'] = samesite`. Note the value's original case is preserved in the Morsel (e.g., `'None'`, `'Lax'`, `'strict'`).
+
+3. Current implementation of `HttpResponseBase.delete_cookie`
+
+Location: immediately after `set_signed_cookie` in `HttpResponseBase`.
+
+```python
+    def delete_cookie(self, key, path='/', domain=None):
+        # Most browsers ignore the Set-Cookie header if the cookie name starts
+        # with __Host- or __Secure- and the cookie doesn't use the secure flag.
+        secure = key.startswith(('__Secure-', '__Host-'))
+        self.set_cookie(
+            key, max_age=0, path=path, domain=domain, secure=secure,
+            expires='Thu, 01 Jan 1970 00:00:00 GMT',
+        )
+```
+
+Key observations:
+- Signature is `delete_cookie(self, key, path='/', domain=None)`; it has no `samesite` parameter.
+- It computes `secure` solely from the cookie name prefix `('__Secure-', '__Host-')`.
+- It calls `set_cookie()` with `max_age=0`, given `path`, `domain`, `secure`, and the explicit expiry string `'Thu, 01 Jan 1970 00:00:00 GMT'`.
+- It passes no `samesite`, so the resulting expiration cookie loses any SameSite attribute present when the original cookie was set (e.g., messages cookie set with `SameSite=Lax` is deleted by a header without SameSite, triggering Firefox's warning).
+- It also does not pass `httponly`, so that is likewise not preserved (though the problem statement focuses on samesite).
+
+4. Existing delete_cookie tests and test style
+
+File: `tests/responses/test_cookie.py`.
+
+`DeleteCookieTests(SimpleTestCase)` contains two tests:
+
+```python
+class DeleteCookieTests(SimpleTestCase):
+
+    def test_default(self):
+        response = HttpResponse()
+        response.delete_cookie('c')
+        cookie = response.cookies['c']
+        self.assertEqual(cookie['expires'], 'Thu, 01 Jan 1970 00:00:00 GMT')
+        self.assertEqual(cookie['max-age'], 0)
+        self.assertEqual(cookie['path'], '/')
+        self.assertEqual(cookie['secure'], '')
+        self.assertEqual(cookie['domain'], '')
+
+    def test_delete_cookie_secure_prefix(self):
+        """
+        delete_cookie() sets the secure flag if the cookie name starts with
+        __Host- or __Secure- (without that, browsers ignore cookies with those
+        prefixes).
+        """
+        response = HttpResponse()
+        for prefix in ('Secure', 'Host'):
+            with self.subTest(prefix=prefix):
+                cookie_name = '__%s-c' % prefix
+                response.delete_cookie(cookie_name)
+                self.assertIs(response.cookies[cookie_name]['secure'], True)
+```
+
+Test style notes:
+- Tests instantiate a plain `HttpResponse()` and call the method directly; no client/network involved.
+- Assertions inspect `response.cookies[...]` — a `SimpleCookie`/`Morsel` — accessing keys like `['expires']`, `['max-age']`, `['path']`, `['secure']`, `['domain']`, `['samesite']`.
+- For a flag not set, `cookie['secure']` returns the empty string `''` (Morsel default) — tests use `assertEqual(..., '')`; when set, `assertIs(..., True)`.
+- Subtests via `self.subTest(...)` are used for parameterized prefix checks.
+- `SetCookieTests` already demonstrates the samesite test style: set samesite, assert `response.cookies['example']['samesite'] == 'None' / 'Lax' / 'strict'`; invalid values raise `ValueError` with the message `'samesite must be "lax", "none", or "strict".'`.
+
+5. Minimal change needed to `delete_cookie`
+
+Add an optional `samesite` parameter to the signature and forward it to `set_cookie`, leaving the existing secure-prefix logic untouched:
+
+```python
+    def delete_cookie(self, key, path='/', domain=None, samesite=None):
+        # Most browsers ignore the Set-Cookie header if the cookie name starts
+        # with __Host- or __Secure- and the cookie doesn't use the secure flag.
+        secure = key.startswith(('__Secure-', '__Host-'))
+        self.set_cookie(
+            key, max_age=0, path=path, domain=domain, secure=secure,
+            expires='Thu, 01 Jan 1970 00:00:00 GMT', samesite=samesite,
+        )
+```
+
+Rationale:
+- `samesite=None` keeps full backward compatibility: `set_cookie`'s `if samesite:` is false, so no SameSite attribute is emitted unless the caller requests it.
+- When a caller passes a value (e.g., `'Lax'`), `set_cookie` performs the existing validation and writes the attribute, so the expiration cookie carries the same SameSite policy as the original — resolving the described Firefox warning.
+- The `secure = key.startswith(('__Secure-', '__Host-'))` line and its forwarding remain unchanged, preserving the required secure-prefix behavior; `delete_cookie`'s existing tests for `expires`, `max-age`, `path`, `secure`, and `domain` continue to pass because the default `samesite=None` adds nothing.
+
+Optional companion test (not required for the analysis, but matching style) would go in `DeleteCookieTests`, e.g.:
+
+```python
+    def test_delete_cookie_samesite(self):
+        response = HttpResponse()
+        response.delete_cookie('c', samesite='Lax')
+        self.assertEqual(response.cookies['c']['samesite'], 'Lax')
+```
+
+No files were modified.

@@ -1,0 +1,63 @@
+Analysis and edit plan (plain text)
+
+Source file: django/db/models/functions/datetime.py
+
+Correct/keep:
+- `DateField.register_lookup(ExtractIsoYear)` — required so that `__iso_year` resolves to ExtractIsoYear.
+- `ExtractIsoYear` class itself (`lookup_name = 'iso_year'`).
+- All `ExtractYear.register_lookup(YearExact/YearGt/YearGte/YearLt/YearLte)` lines — correct for `__year` only.
+- The imports of `YearExact, YearGt, YearGte, YearLt, YearLte` remain needed for ExtractYear.
+
+Remove exactly these five registrations at the bottom of the Extract* section:
+
+    ExtractIsoYear.register_lookup(YearExact)
+    ExtractIsoYear.register_lookup(YearGt)
+    ExtractIsoYear.register_lookup(YearGte)
+    ExtractIsoYear.register_lookup(YearLt)
+    ExtractIsoYear.register_lookup(YearLte)
+
+Reason: `YearExact`/`YearGt`/`YearGte`/`YearLt`/`YearLte` all go through `YearLookup`, which rewrites the predicate to a calendar-year `BETWEEN` on the raw date/datetime column. That is only valid for calendar `year`, not for ISO-8601 `iso_year`. After these five lines are gone, `start_datetime__iso_year=...` (and `__gt/__gte/__lt/__lte`, plus `start_date__iso_year=...`) fall back to the normal `Exact`/comparison lookups built on `ExtractIsoYear`, producing `EXTRACT('isoyear' FROM ...)` and correct ISO-year matches. No other source change is required.
+
+Test file: tests/db_functions/datetime/test_extract_trunc.py
+
+Tests that currently encode the broken optimization (must be changed):
+1. `test_extract_year_exact_lookup`
+   - `for lookup in ('year', 'iso_year'):` asserts ` between ` count 1 and `extract` count 0 for both `start_datetime__iso_year__exact`/`start_datetime__iso_year` and `start_date__iso_year`. That is only valid for `year`.
+   - Change the tuple to year-only: `for lookup in ('year',):` (or remove the loop and hard-code `year`), and keep the existing BETWEEN/extract assertions for year. Do not assert BETWEEN for iso_year.
+2. `test_extract_year_greaterthan_lookup`
+   - Same `for lookup in ('year', 'iso_year'):` loop asserts `extract` count 0 for iso_year. Change to `for lookup in ('year',):`.
+3. `test_extract_year_lessthan_lookup`
+   - Same loop / same extract-count assertions. Change to `for lookup in ('year',):`.
+   - Note: the `ExtractYear('start_datetime')` expression-RHS assertions inside these loops are fine for either spelling of the loop, but restricting the outer tuple keeps the BETWEEN assertions meaningful.
+
+Tests that annotate ExtractIsoYear only and are not broken (no change strictly required):
+- `test_extract_iso_year_func` — annotations and `filter(start_datetime__iso_year=ExtractIsoYear('start_datetime'))`; passes with EXTRACT semantics. This test should be extended to cover the implicit lookup and SQL shape, because it currently lacks a literal `start_datetime__iso_year=...` case.
+- `test_extract_iso_year_func_boundaries` — annotations only. This is the best place to extend because 2014-12-31 has ISO year 2015 but calendar year 2014 (the broken BETWEEN returns the wrong row). Extend with e.g.:
+      qs = DTModel.objects.filter(
+          start_datetime__in=days,
+          start_datetime__iso_year=2015,
+      ).order_by('start_datetime')
+      self.assertQuerysetEqual(qs, [
+          week_1_day_2014_2015,
+          week_53_day_2015,
+      ], lambda m: m.start_datetime)
+  (or a `count() == 2` plus assert that `str(qs.query).lower()` contains `extract` and no ` between `).
+- In `test_extract_iso_year_func`, add a direct-lookup assertion such as:
+      qs = DTModel.objects.filter(start_datetime__iso_year=2015)
+      self.assertEqual(qs.count(), 1)
+      query = str(qs.query).lower()
+      self.assertIn("extract('isoyear'", query)
+      self.assertEqual(query.count(' between '), 0)
+  and similarly for `start_date__iso_year`.
+
+Tests that legitimately reference `iso_year` and must be kept:
+- `test_extract_duration_unsupported_lookups` includes `'iso_year'` as an unsupported DurationField component — keep unchanged.
+- `test_extract_func_with_timezone` uses `ExtractIsoYear('start_datetime', tzinfo=melb)` as an annotation — keep unchanged.
+- Imports of `ExtractIsoYear` — keep.
+
+Summary of exact edits:
+- datetime.py: delete the 5 `ExtractIsoYear.register_lookup(...)` lines.
+- test_extract_trunc.py: in the three `test_extract_year_*_lookup` methods, replace `('year', 'iso_year')` with `('year',)` (and leave their BETWEEN/no-extract assertions for year).
+- test_extract_trunc.py: extend one ISO test (recommended `test_extract_iso_year_func_boundaries`, optionally also `test_extract_iso_year_func`) with a literal `start_datetime__iso_year=2015` filter, asserting the correct ISO-year rows and, via the SQL string, that `EXTRACT('isoyear' ...)` is used and ` BETWEEN ` is not used.
+
+After these changes, `__iso_year` filtering compiles to `EXTRACT('isoyear' FROM ...)` and returns ISO-year-correct matches, while `__year` retains the BETWEEN index optimization.

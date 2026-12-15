@@ -1,0 +1,83 @@
+Diagnosis:
+
+The problematic input is:
+
+```python
+x = Symbol('x')
+trigsimp(cos(x) + sqrt(sin(x)**2))
+```
+
+For an unconstrained symbol the current code effectively treats
+
+```python
+sqrt(sin(x)**2)  ->  sin(x)
+```
+
+and then may even contract the resulting `cos(x) + sin(x)` further, e.g. to `sqrt(2)*sin(x + pi/4)`.  Setting `x = Symbol('x', real=True)` avoids the bad radical rewrite because `sqrt(sin(x)**2)` is first auto-simplified by SymPy to `Abs(sin(x))`; the result is then `cos(x) + Abs(sin(x))`.
+
+Helper isolation:
+
+- `sqrtdenest(sqrt(sin(x)**2))` leaves the expression unchanged.
+- `powdenest(sqrt(sin(x)**2))` leaves it unchanged with default `force=False`; only the branch-unsafe `powdenest(..., force=True)` gives `sin(x)`.
+- `cancel(...)`, `radsimp(...)`, `normal()`, and `factor(...)` do not denest this pure radical in the generic case.
+- `Pow._eval_power` also does not turn `(sin(x)**2)**(1/2)` into `sin(x)` for a generic symbol; for a real symbol it correctly produces `Abs(sin(x))`.
+
+The actual bad path is in:
+
+```text
+sympy/simplify/trigsimp.py :: _futrig()
+```
+
+`futrig()` calls `bottom_up(e, lambda x: _futrig(x, ...))`, so `_futrig` is applied to every subexpression, including the non-integer power
+
+```python
+(sin(x)**2)**(1/2)
+```
+
+`_futrig` has no guard for `Pow` objects whose exponent is not an integer.  It therefore runs the full Fu transformation tree under the square root.  The inner `sin(x)**2` is rewritten by `TR5`/`TR6`/`TR8`/`TR11`-type transformations, and the surrounding non-integer power is later normalized in a way that effectively assumes `sqrt(sin(x)**2) == sin(x)`.  This is not branch-safe for complex `x`.
+
+The missing condition is essentially:
+
+```python
+if e.is_Pow and e.exp.is_integer is not True:
+    return e
+```
+
+inside `_futrig`, before applying the greedy Fu tree.  A `Pow` with a non-integer exponent must not have its base rewritten as if the square root could be cancelled under complex assumptions.
+
+Minimal branch-safe fix:
+
+```python
+def _futrig(e, **kwargs):
+    ...
+    if not e.has(TrigonometricFunction):
+        return e
+
+    if e.is_Pow and e.exp.is_integer is not True:
+        return e
+
+    if e.is_Mul:
+        ...
+```
+
+Regression assertions:
+
+```python
+def test_issue_18087():
+    from sympy import Abs
+
+    x = Symbol('x')
+    expr = cos(x) + sqrt(sin(x)**2)
+    assert trigsimp(expr) == expr
+    assert trigsimp(expr, method='fu') == expr
+    assert trigsimp(sqrt(sin(x)**2)) == sqrt(sin(x)**2)
+
+    xr = Symbol('x', real=True)
+    assert trigsimp(cos(xr) + sqrt(sin(xr)**2)) == \
+        cos(xr) + Abs(sin(xr))
+
+    # make sure ordinary integer-power trig simplification is not broken
+    assert trigsimp(sin(x)**2 + cos(x)**2) == 1
+```
+
+The key point is that the unsafe rewrite must be prevented for non-integer powers of trigonometric expressions; otherwise `sin(x)**2` under a square root is treated as safely cancellable to `sin(x)`.

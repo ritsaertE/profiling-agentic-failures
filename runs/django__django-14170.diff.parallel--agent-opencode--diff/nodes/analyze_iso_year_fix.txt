@@ -1,0 +1,103 @@
+Analysis and edit plan
+
+Source file: django/db/models/functions/datetime.py
+
+Keep the ordinary ExtractIsoYear transform registration:
+
+    DateField.register_lookup(ExtractIsoYear)
+
+Remove only the five optimized YearLookup registrations at the bottom of the file, immediately after the existing ExtractYear registrations:
+
+    ExtractIsoYear.register_lookup(YearExact)
+    ExtractIsoYear.register_lookup(YearGt)
+    ExtractIsoYear.register_lookup(YearGte)
+    ExtractIsoYear.register_lookup(YearLt)
+    ExtractIsoYear.register_lookup(YearLte)
+
+Do not remove:
+
+    ExtractYear.register_lookup(YearExact)
+    ExtractYear.register_lookup(YearGt)
+    ExtractYear.register_lookup(YearGte)
+    ExtractYear.register_lookup(YearLt)
+    ExtractYear.register_lookup(YearLte)
+
+Those remain valid for calendar-year filtering. With the ExtractIsoYear optimized lookups removed, __iso_year filtering falls back to ExtractIsoYear and compiles as EXTRACT('isoyear' FROM ...), which is the desired behavior.
+
+Tests: tests/db_functions/datetime/test_extract_trunc.py
+
+1. test_extract_year_exact_lookup
+
+This test currently loops over ('year', 'iso_year') and incorrectly asserts that iso_year uses BETWEEN with no EXTRACT. Revert it to calendar-year-only assertions.
+
+Remove the for/subTest wrapper and de-indent the body, replacing the dynamic lookup usages with year directly:
+
+    qs = DTModel.objects.filter(start_datetime__year__exact=2015)
+    ...
+    qs = DTModel.objects.filter(start_datetime__year=2015)
+    ...
+    qs = DTModel.objects.filter(start_date__year=2015)
+
+Keep the existing checks for that test:
+
+    query_string.count(' between ') == 1
+    query_string.count('extract') == 0
+
+Keep the final expression-rhs assertion using ExtractYear/F() unchanged. Do not include iso_year in this test.
+
+2. test_extract_year_greaterthan_lookup
+
+Currently loops over ('year', 'iso_year') and asserts zero EXTRACTs for both. Revert to calendar-year-only direct assertions:
+
+    qs = DTModel.objects.filter(start_datetime__year__gt=2015)
+    ...
+    qs = DTModel.objects.filter(start_datetime__year__gte=2015)
+    ...
+    qs = DTModel.objects.annotate(
+        start_year=ExtractYear('start_datetime'),
+    ).filter(end_datetime__year__gte=F('start_year'))
+
+Remove the iso_year loop/subTest. Keep the existing optimized BETWEEN expectations for year only.
+
+3. test_extract_year_lessthan_lookup
+
+Likewise, remove the for/subTest over ('year', 'iso_year') and test only year directly:
+
+    qs = DTModel.objects.filter(start_datetime__year__lt=2016)
+    ...
+    qs = DTModel.objects.filter(start_datetime__year__lte=2016)
+    ...
+    qs = DTModel.objects.annotate(
+        end_year=ExtractYear('end_datetime'),
+    ).filter(start_datetime__year__lte=F('end_year'))
+
+Keep the existing no-EXTRACT expectations only for calendar year.
+
+4. Extend test_extract_iso_year_func_boundaries to catch the broken BETWEEN optimization
+
+At the end of the existing boundary test, after the annotation-based assertQuerysetEqual, add an explicit __iso_year filter check against the ISO-year boundary values. For example:
+
+    qs = DTModel.objects.filter(start_datetime__iso_year=2015).order_by('start_datetime')
+    self.assertQuerysetEqual(qs, days[1:], lambda m: m.start_datetime)
+
+With the existing days list:
+
+    days = [week_52_day_2014, week_1_day_2014_2015, week_53_day_2015]
+
+this asserts that:
+
+    2014-12-31 (ISO year 2015) is returned
+    2015-12-31 (ISO year 2015) is returned
+    2014-12-27 (ISO year 2014) is not returned
+
+This case catches the bug: a calendar-year BETWEEN 2015-01-01 AND 2015-12-31 would omit 2014-12-31 even though its ISO year is 2015. After removing the ExtractIsoYear optimized lookups, the query uses EXTRACT('isoyear' ...) and returns the correct rows.
+
+5. Existing iso_year tests that should remain unchanged
+
+Keep test_extract_iso_year_func and the annotation portion of test_extract_iso_year_func_boundaries. They use ExtractIsoYear() directly in annotations and already produce EXTRACT('isoyear' ...). No changes are needed there except the added explicit __iso_year filter above.
+
+Expected resulting semantics:
+
+    DTModel.objects.filter(start_datetime__iso_year=2015)
+
+must compile using EXTRACT('isoyear' FROM "..." ...), not a calendar-year BETWEEN, and comparison lookups such as __iso_year__gt, __iso_year__gte, __iso_year__lt, and __iso_year__lte must also use EXTRACT rather than the optimized YearLookup BETWEEN rewrites.

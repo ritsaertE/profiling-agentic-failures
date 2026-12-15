@@ -1,0 +1,147 @@
+diff --git a/django/contrib/admin/filters.py b/django/contrib/admin/filters.py
+--- a/django/contrib/admin/filters.py
++++ b/django/contrib/admin/filters.py
+@@ -194,9 +194,13 @@
+     def field_choices(self, field, request, model_admin):
+-        ordering = ()
+-        related_admin = model_admin.admin_site._registry.get(field.remote_field.model)
+-        if related_admin is not None:
+-            ordering = related_admin.get_ordering(request)
+-        return field.get_choices(include_blank=False, ordering=ordering)
++        ordering = self.field_choices_ordering(field, request, model_admin)
++        return field.get_choices(include_blank=False, ordering=ordering)
++
++    def field_choices_ordering(self, field, request, model_admin):
++        ordering = field.remote_field.model._meta.ordering
++        related_admin = model_admin.admin_site._registry.get(field.remote_field.model)
++        if related_admin is not None:
++            ordering = related_admin.get_ordering(request) or ordering
++        return ordering
+ 
+     def choices(self, changelist):
+         yield {
+@@ -420,4 +424,8 @@
+ class RelatedOnlyFieldListFilter(RelatedFieldListFilter):
+     def field_choices(self, field, request, model_admin):
+         pk_qs = model_admin.get_queryset(request).distinct().values_list('%s__pk' % self.field_path, flat=True)
+-        return field.get_choices(include_blank=False, limit_choices_to={'pk__in': pk_qs})
++        return field.get_choices(
++            include_blank=False,
++            limit_choices_to={'pk__in': pk_qs},
++            ordering=self.field_choices_ordering(field, request, model_admin),
++        )
+diff --git a/tests/admin_filters/models.py b/tests/admin_filters/models.py
+--- a/tests/admin_filters/models.py
++++ b/tests/admin_filters/models.py
+@@ -76,4 +76,18 @@
+     none_or_null = models.CharField(max_length=20, choices=CHOICES, blank=True, null=True)
+ 
+     def __str__(self):
+         return self.url
++
++
++class AdminFilterOrderingParent(models.Model):
++    name = models.CharField(max_length=50)
++
++    class Meta:
++        ordering = ('name',)
++
++    def __str__(self):
++        return self.name
++
++
++class AdminFilterOrderingChild(models.Model):
++    parent = models.ForeignKey(AdminFilterOrderingParent, models.CASCADE)
+diff --git a/tests/admin_filters/tests.py b/tests/admin_filters/tests.py
+--- a/tests/admin_filters/tests.py
++++ b/tests/admin_filters/tests.py
+@@ -5,11 +5,14 @@
+ from django.contrib.admin import (
+-    AllValuesFieldListFilter, BooleanFieldListFilter, ModelAdmin,
++    AdminSite, AllValuesFieldListFilter, BooleanFieldListFilter, ModelAdmin,
+     RelatedOnlyFieldListFilter, SimpleListFilter, site,
+ )
+ from django.contrib.admin.options import IncorrectLookupParameters
+ from django.contrib.auth.admin import UserAdmin
+ from django.contrib.auth.models import User
+ from django.core.exceptions import ImproperlyConfigured
+ from django.test import RequestFactory, TestCase, override_settings
+ 
+-from .models import Book, Bookmark, Department, Employee, TaggedItem
++from .models import (
++    AdminFilterOrderingChild, AdminFilterOrderingParent, Book, Bookmark,
++    Department, Employee, TaggedItem,
++)
+@@ -589,5 +592,72 @@
+         filterspec = changelist.get_filters(request)[0][0]
+         expected = [(self.john.pk, 'John Blue'), (self.jack.pk, 'Jack Red')]
+         self.assertEqual(filterspec.lookup_choices, expected)
+ 
++    def test_relatedfieldlistfilter_foreignkey_ordering_from_model_meta(self):
++        """
++        RelatedFieldListFilter ordering falls back to the related model's
++        Meta.ordering if no ModelAdmin is registered for the related model.
++        """
++        parent_1 = AdminFilterOrderingParent.objects.create(name='b')
++        parent_2 = AdminFilterOrderingParent.objects.create(name='a')
++
++        class ChildAdmin(ModelAdmin):
++            list_filter = ('parent',)
++
++        modeladmin = ChildAdmin(AdminFilterOrderingChild, AdminSite())
++        request = self.request_factory.get('/')
++        request.user = self.alfred
++        changelist = modeladmin.get_changelist_instance(request)
++        filterspec = changelist.get_filters(request)[0][0]
++        expected = [(parent_2.pk, 'a'), (parent_1.pk, 'b')]
++        self.assertEqual(filterspec.lookup_choices, expected)
++
++    def test_relatedonlyfieldlistfilter_foreignkey_ordering(self):
++        """RelatedOnlyFieldListFilter ordering respects ModelAdmin.ordering."""
++        class ParentAdmin(ModelAdmin):
++            ordering = ('-name',)
++
++        class ChildAdmin(ModelAdmin):
++            list_filter = (
++                ('parent', RelatedOnlyFieldListFilter),
++            )
++
++        admin_site = AdminSite()
++        admin_site.register(AdminFilterOrderingParent, ParentAdmin)
++        parent_1 = AdminFilterOrderingParent.objects.create(name='a')
++        parent_2 = AdminFilterOrderingParent.objects.create(name='b')
++        AdminFilterOrderingChild.objects.create(parent=parent_1)
++        AdminFilterOrderingChild.objects.create(parent=parent_2)
++
++        modeladmin = ChildAdmin(AdminFilterOrderingChild, admin_site)
++        request = self.request_factory.get('/')
++        request.user = self.alfred
++        changelist = modeladmin.get_changelist_instance(request)
++        filterspec = changelist.get_filters(request)[0][0]
++        expected = [(parent_2.pk, 'b'), (parent_1.pk, 'a')]
++        self.assertEqual(filterspec.lookup_choices, expected)
++
++    def test_relatedonlyfieldlistfilter_foreignkey_ordering_from_model_meta(self):
++        """
++        RelatedOnlyFieldListFilter ordering falls back to the related model's
++        Meta.ordering if no ModelAdmin is registered for the related model.
++        """
++        parent_1 = AdminFilterOrderingParent.objects.create(name='b')
++        parent_2 = AdminFilterOrderingParent.objects.create(name='a')
++        AdminFilterOrderingChild.objects.create(parent=parent_1)
++        AdminFilterOrderingChild.objects.create(parent=parent_2)
++
++        class ChildAdmin(ModelAdmin):
++            list_filter = (
++                ('parent', RelatedOnlyFieldListFilter),
++            )
++
++        modeladmin = ChildAdmin(AdminFilterOrderingChild, AdminSite())
++        request = self.request_factory.get('/')
++        request.user = self.alfred
++        changelist = modeladmin.get_changelist_instance(request)
++        filterspec = changelist.get_filters(request)[0][0]
++        expected = [(parent_2.pk, 'a'), (parent_1.pk, 'b')]
++        self.assertEqual(filterspec.lookup_choices, expected)
++
+     def test_relatedfieldlistfilter_manytomany(self):
