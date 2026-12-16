@@ -1,0 +1,146 @@
+diff --git a/django/db/models/fields/json.py b/django/db/models/fields/json.py
+index placeholder..placeholder 100644
+--- a/django/db/models/fields/json.py
++++ b/django/db/models/fields/json.py
+@@ -172,4 +172,8 @@ class HasKeyLookup(PostgresOperatorLookup):
+ class HasKeyLookup(PostgresOperatorLookup):
+     logical_operator = None
+ 
++    def compile_json_path_final_key(self, key_transform):
++        # Compile the final key without interpreting ints as array elements.
++        return ".%s" % json.dumps(str(key_transform))
++
+     def as_sql(self, compiler, connection, template=None):
+@@ -191,16 +195,18 @@ class HasKeyLookup(PostgresOperatorLookup):
+         for key in rhs:
+             if isinstance(key, KeyTransform):
+                 *_, rhs_key_transforms = key.preprocess_lhs(compiler, connection)
+             else:
+                 rhs_key_transforms = [key]
+-            rhs_params.append(
+-                "%s%s"
+-                % (
+-                    lhs_json_path,
+-                    compile_json_path(rhs_key_transforms, include_root=False),
+-                )
+-            )
++            *rhs_key_transforms, final_key = rhs_key_transforms
++            rhs_json_path = compile_json_path(rhs_key_transforms, include_root=False)
++            rhs_json_path += self.compile_json_path_final_key(final_key)
++            rhs_params.append(lhs_json_path + rhs_json_path)
+         # Add condition for each key.
+         if self.logical_operator:
+             sql = "(%s)" % self.logical_operator.join([sql] * len(rhs_params))
++            params = []
++            for rhs_param in rhs_params:
++                params.extend(lhs_params)
++                params.append(rhs_param)
++            return sql, tuple(params)
+         return sql, tuple(lhs_params) + tuple(rhs_params)
+@@ -235,7 +241,12 @@ class HasKey(HasKeyLookup):
+ class HasKey(HasKeyLookup):
+     lookup_name = "has_key"
+     postgres_operator = "?"
+     prepare_rhs = False
+ 
+ 
++class KeyTransformHasKey(HasKey):
++    def compile_json_path_final_key(self, key_transform):
++        return compile_json_path([key_transform], include_root=False)
++
++
+ class HasKeys(HasKeyLookup):
+@@ -387,22 +398,22 @@ class KeyTransformIsNull(lookups.IsNull):
+ class KeyTransformIsNull(lookups.IsNull):
+     # key__isnull=False is the same as has_key='key'
+     def as_oracle(self, compiler, connection):
+-        sql, params = HasKey(
++        sql, params = KeyTransformHasKey(
+             self.lhs.lhs,
+             self.lhs.key_name,
+         ).as_oracle(compiler, connection)
+         if not self.rhs:
+             return sql, params
+         # Column doesn't have a key or IS NULL.
+         lhs, lhs_params, _ = self.lhs.preprocess_lhs(compiler, connection)
+         return "(NOT %s OR %s IS NULL)" % (sql, lhs), tuple(params) + tuple(lhs_params)
+ 
+     def as_sqlite(self, compiler, connection):
+         template = "JSON_TYPE(%s, %%s) IS NULL"
+         if not self.rhs:
+             template = "JSON_TYPE(%s, %%s) IS NOT NULL"
+-        return HasKey(self.lhs.lhs, self.lhs.key_name).as_sql(
++        return KeyTransformHasKey(self.lhs.lhs, self.lhs.key_name).as_sql(
+             compiler,
+             connection,
+             template=template,
+         )
+@@ -465,6 +476,6 @@ class KeyTransformExact(JSONExact):
+     def as_oracle(self, compiler, connection):
+         rhs, rhs_params = super().process_rhs(compiler, connection)
+         if rhs_params == ["null"]:
+             # Field has key and it's NULL.
+-            has_key_expr = HasKey(self.lhs.lhs, self.lhs.key_name)
++            has_key_expr = KeyTransformHasKey(self.lhs.lhs, self.lhs.key_name)
+             has_key_sql, has_key_params = has_key_expr.as_oracle(compiler, connection)
+diff --git a/tests/model_fields/test_jsonfield.py b/tests/model_fields/test_jsonfield.py
+index placeholder..placeholder 100644
+--- a/tests/model_fields/test_jsonfield.py
++++ b/tests/model_fields/test_jsonfield.py
+@@ -513,12 +513,56 @@ class TestQuerying(TestCase):
+         for condition in tests:
+             with self.subTest(condition=condition):
+                 self.assertSequenceEqual(
+                     NullableJSONModel.objects.filter(condition),
+                     [obj],
+                 )
+ 
++    def test_has_key_numeric_key(self):
++        numeric = NullableJSONModel.objects.create(value={"1111": "bar"})
++        zero = NullableJSONModel.objects.create(value={"0": "baz"})
++        NullableJSONModel.objects.create(value={"foo": "bar"})
++        self.assertSequenceEqual(
++            NullableJSONModel.objects.filter(value__has_key="1111"),
++            [numeric],
++        )
++        self.assertSequenceEqual(
++            NullableJSONModel.objects.filter(value__has_key="0"),
++            [zero],
++        )
++
++    def test_has_keys_numeric_key(self):
++        obj = NullableJSONModel.objects.create(
++            value={"1111": "bar", "0": "baz", "key": "value"}
++        )
++        NullableJSONModel.objects.create(value={"1111": "bar"})
++        NullableJSONModel.objects.create(value={"key": "value"})
++        self.assertSequenceEqual(
++            NullableJSONModel.objects.filter(value__has_keys=["1111", "0"]),
++            [obj],
++        )
++        self.assertSequenceEqual(
++            NullableJSONModel.objects.filter(value__has_keys=["1111", "key"]),
++            [obj],
++        )
++
++    def test_has_any_keys_numeric_key(self):
++        numeric = NullableJSONModel.objects.create(value={"1111": "bar"})
++        zero = NullableJSONModel.objects.create(value={"0": "baz"})
++        mixed = NullableJSONModel.objects.create(
++            value={"1111": "bar", "key": "value"}
++        )
++        nonnumeric = NullableJSONModel.objects.create(value={"key": "value"})
++        self.assertCountEqual(
++            NullableJSONModel.objects.filter(value__has_any_keys=["1111", "0"]),
++            [numeric, zero, mixed],
++        )
++        self.assertCountEqual(
++            NullableJSONModel.objects.filter(value__has_any_keys=["0", "key"]),
++            [zero, mixed, nonnumeric],
++        )
++
+     def test_has_keys(self):
+         self.assertSequenceEqual(
+             NullableJSONModel.objects.filter(value__has_keys=["a", "c", "h"]),
+             [self.objs[4]],
+         )

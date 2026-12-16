@@ -1,0 +1,164 @@
+```diff
+--- a/django/utils/asyncio.py
++++ b/django/utils/asyncio.py
+@@ -5,4 +5,18 @@ import os
+ from django.core.exceptions import SynchronousOnlyOperation
+ 
+ 
++def iscoroutinefunction(func):
++    """
++    Return True if func is a coroutine function, including callable objects
++    whose __call__() method is a coroutine function and functools.partial()
++    wrappers.
++    """
++    while isinstance(func, functools.partial):
++        func = func.func
++    if asyncio.iscoroutinefunction(func):
++        return True
++    call = getattr(func, '__call__', None)
++    return call is not None and asyncio.iscoroutinefunction(call)
++
++
+ def async_unsafe(message):
+--- a/django/core/handlers/base.py
++++ b/django/core/handlers/base.py
+@@ -14,6 +14,7 @@ from django.core.signals import request_finished
+ from django.db import connections, transaction
+ from django.urls import get_resolver, set_urlconf
++from django.utils.asyncio import iscoroutinefunction
+ from django.utils.log import log_response
+ from django.utils.module_loading import import_string
+ 
+@@ -89,7 +90,7 @@ class BaseHandler:
+         - Asynchronous methods are left alone
+         """
+         if method_is_async is None:
+-            method_is_async = asyncio.iscoroutinefunction(method)
++            method_is_async = iscoroutinefunction(method)
+         if debug and not name:
+             name = name or 'method %s()' % method.__qualname__
+         if is_async:
+@@ -172,7 +173,7 @@ class BaseHandler:
+         if response is None:
+             wrapped_callback = self.make_view_atomic(callback)
+             # If it is an asynchronous view, run it in a subthread.
+-            if asyncio.iscoroutinefunction(wrapped_callback):
++            if iscoroutinefunction(wrapped_callback):
+                 wrapped_callback = async_to_sync(wrapped_callback)
+             try:
+                 response = wrapped_callback(request, *callback_args, **callback_kwargs)
+@@ -235,7 +236,7 @@ class BaseHandler:
+         if response is None:
+             wrapped_callback = self.make_view_atomic(callback)
+             # If it is a synchronous view, run it in a subthread
+-            if not asyncio.iscoroutinefunction(wrapped_callback):
++            if not iscoroutinefunction(wrapped_callback):
+                 wrapped_callback = sync_to_async(wrapped_callback, thread_sensitive=True)
+             try:
+                 response = await wrapped_callback(request, *callback_args, **callback_kwargs)
+@@ -274,7 +275,7 @@ class BaseHandler:
+                 )
+             try:
+-                if asyncio.iscoroutinefunction(response.render):
++                if iscoroutinefunction(response.render):
+                     response = await response.render()
+                 else:
+                     response = await sync_to_async(response.render, thread_sensitive=True)()
+@@ -349,7 +350,7 @@ class BaseHandler:
+         non_atomic_requests = getattr(view, '_non_atomic_requests', set())
+         for db in connections.all():
+             if db.settings_dict['ATOMIC_REQUESTS'] and db.alias not in non_atomic_requests:
+-                if asyncio.iscoroutinefunction(view):
++                if iscoroutinefunction(view):
+                     raise RuntimeError(
+                         'You cannot use ATOMIC_REQUESTS with async views.'
+                     )
+--- a/django/core/handlers/exception.py
++++ b/django/core/handlers/exception.py
+@@ -1,4 +1,3 @@
+-import asyncio
+ import logging
+ import sys
+ from functools import wraps
+@@ -15,6 +14,7 @@ from django.http import Http404
+ from django.http.multipartparser import MultiPartParserError
+ from django.urls import get_resolver, get_urlconf
++from django.utils.asyncio import iscoroutinefunction
+ from django.utils.log import log_response
+ from django.views import debug
+ 
+@@ -34,7 +34,7 @@ def convert_exception_to_response(get_response):
+     can rely on getting a response instead of an exception.
+     """
+-    if asyncio.iscoroutinefunction(get_response):
++    if iscoroutinefunction(get_response):
+         @wraps(get_response)
+         async def inner(request):
+             try:
+--- a/django/utils/deprecation.py
++++ b/django/utils/deprecation.py
+@@ -5,6 +5,9 @@ import warnings
+ 
+ from asgiref.sync import sync_to_async
+ 
++from django.utils.asyncio import iscoroutinefunction
++
++
+ class RemovedInDjango40Warning(DeprecationWarning):
+     pass
+ 
+@@ -99,7 +102,7 @@ class MiddlewareMixin:
+         If get_response is a coroutine function, turns us into async mode so
+         a thread is not consumed during a whole request.
+         """
+-        if asyncio.iscoroutinefunction(self.get_response):
++        if iscoroutinefunction(self.get_response):
+             # Mark the class as async-capable, but do the actual switch
+             # inside __call__ to avoid swapping out dunder methods
+             self._is_coroutine = asyncio.coroutines._is_coroutine
+ 
+     def __call__(self, request):
+         # Exit out to async mode, if needed
+-        if asyncio.iscoroutinefunction(self.get_response):
++        if iscoroutinefunction(self) or iscoroutinefunction(self.get_response):
+             return self.__acall__(request)
+         response = None
+         if hasattr(self, 'process_request'):
+             response = self.process_request(request)
+         response = response or self.get_response(request)
+         if hasattr(self, 'process_response'):
++            if inspect.isawaitable(response):
++                async def async_process_response():
++                    resolved_response = await response
++                    result = await sync_to_async(
++                        self.process_response,
++                        thread_sensitive=True,
++                    )(request, resolved_response)
++                    if inspect.isawaitable(result):
++                        result = await result
++                    return result
++                return async_process_response()
+             response = self.process_response(request, response)
+         return response
+ 
+@@ -119,10 +135,14 @@ class MiddlewareMixin:
+         if hasattr(self, 'process_request'):
+             response = await sync_to_async(
+                 self.process_request,
+                 thread_sensitive=True,
+             )(request)
+-        response = response or await self.get_response(request)
++            if inspect.isawaitable(response):
++                response = await response
++        response = response or self.get_response(request)
++        if inspect.isawaitable(response):
++            response = await response
+         if hasattr(self, 'process_response'):
+             response = await sync_to_async(
+                 self.process_response,
+                 thread_sensitive=True,
+             )(request, response)
++            if inspect.isawaitable(response):
++                response = await response
+         return response
+```

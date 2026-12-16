@@ -1,0 +1,35 @@
+Diagnosis
+
+The analyzer cache is not populated by autodoc itself; it originates in sphinx/pycode/parser.py. VariableCommentPicker.add_variable_comment() records comments under comments[(basename, name)], where basename comes from get_qualname_for(). For class/instance attributes that basename is the class qualname (for example "Base"), without a module prefix; for __init__ assignments it also uses the owning class context. ModuleAnalyzer.analyze() converts those entries into attr_docs, and ModuleAnalyzer.find_attr_docs() returns the cached OrderedDict keyed by (scope, attrname).
+
+Autodoc then performs three exact-namespace lookups:
+
+- Documenter.filter_members() in sphinx/ext/autodoc/__init__.py computes namespace = '.'.join(self.objpath) and tests (namespace, membername) in attr_docs. For Derived inheriting a documented attribute from Base, namespace is "Derived", while the cached key is ("Base", membername). The check fails, so the inherited member is treated as undocumented unless :undoc-members: is supplied (or some other doc source makes it look documented), and it is not marked as an attribute on that basis.
+- Documenter.add_content() uses key = ('.'.join(self.objpath[:-1]), self.objpath[-1]). When generating an inherited member documenter such as Derived.attr, this is ("Derived", "attr"), so the Base comment lines are not emitted even if the member was kept by other options.
+- sphinx/ext/autodoc/importer.py get_class_members() only appends analyzer-discovered attributes when namespace == ns, using namespace = '.'.join(objpath) and a single analyzer for the current module. It neither walks base-class namespaces nor loads analyzers for base classes in other modules.
+
+Consequently inherited class attributes can still appear through dir(subject), but with ClassAttribute(None, name, value) and no analyzer docstring, and inherited instance attributes are omitted. This is especially true for unannotated attributes assigned as self.x in a base-class __init__: they are neither in the class __dict__, dir(), nor class annotations, and the analyzer branch excludes their Base namespace. Inherited annotated attributes may appear via the MRO annotation loop, and UninitializedInstanceAttributeMixin.get_attribute_comment() already searches MRO/module analyzers, which is why some typed-instance-attribute tests pass while the general inherited-attribute case fails. Cross-module bases are also missed because only the current module analyzer is consulted.
+
+Minimal compatible fix
+
+Introduce a small internal helper for resolving attribute documentation by class context. It should:
+
+1. First retain the existing exact (namespace, name) lookup to avoid changing alias/nested-class behavior.
+2. If not found and the owner is a class, walk inspect.getmro(owner) in order, using cls.__qualname__ (not just __name__) as the namespace key, and consult ModuleAnalyzer.for_module(cls.__module__) for each class, catching PycodeError. Return the first matching attr_docs entry. This preserves nearest-base precedence and supports bases in other modules. Reuse ModuleAnalyzer's own cache rather than adding another cache.
+
+Use that helper in:
+
+- sphinx/ext/autodoc/__init__.py Documenter.filter_members(): replace the exact (namespace, membername) in attr_docs test with the MRO-aware lookup for class members, preserving the existing private/member/undoc-members decisions and marking isattr as before.
+- sphinx/ext/autodoc/__init__.py Documenter.add_content(): when the direct key is absent and self.parent/self.object identifies a class, use the same MRO-aware lookup to obtain the attribute comment lines for the inherited member.
+- sphinx/ext/autodoc/importer.py get_class_members(): when analyzer docs are available, iterate the class MRO and each class's analyzer/attr_docs. Add missing inherited instance attributes as ClassAttribute(defining_cls, name, INSTANCEATTR, docstring), and attach the defining base's docstring to already-discovered inherited attributes without overriding a directly defined subclass docstring. This makes unannotated bases' __init__ attributes visible to inherited-members.
+- For consistency, the generic get_object_members() analyzer branch in importer.py can receive the same MRO-aware behavior, although ClassDocumenter uses get_class_members().
+
+No changes are required in sphinx/pycode/parser.py, sphinx/pycode/__init__.py, or sphinx/util/inspect.py. UninitializedInstanceAttributeMixin.get_attribute_comment() already implements the necessary MRO/module-analyzer pattern and is a good place to factor shared logic from, provided existing behavior is preserved.
+
+Best tests and fixtures
+
+- Primary fixture: tests/roots/test-ext-autodoc/target/inheritance.py, already used by the inheritance tests. Add a base-class attribute with a #: or string comment, a private/documented attribute for option checks, and an unannotated documented self.attr in Base.__init__, plus Derived coverage and optionally a base in a separate module.
+- Primary tests: tests/test_ext_autodoc.py, especially test_autodoc_inherited_members, test_autodoc_inherited_members_Base, and test_autodoc_inherited_members_None. Add assertions that Derived documents Base attributes and their comments without :undoc-members:, and that inherited-members="Base" still limits the boundary appropriately.
+- Also extend tests/test_ext_autodoc_autoattribute.py for direct autoattribute generation of an inherited attribute, since that exercises Documenter.add_content() independently of class-member filtering.
+- Existing test_autodoc_typed_inherited_instance_variables is insufficient as the sole regression test because it uses :undoc-members: and annotated variables; add a no-undoc/inherited-instance-variable case.
+- If a build-level fixture is preferred, tests/roots/test-root/autodoc_target.py is the existing general autodoc fixture, but the ext-autodoc target/inheritance.py tests are the closest and best locations.

@@ -1,0 +1,606 @@
+=== CURRENT CONTENTS OF pylint/config/argument.py ===
+# Licensed under the GPL: https://www.gnu.org/licenses/old-licenses/gpl-2.0.html
+# For details: https://github.com/pylint-dev/pylint/blob/main/LICENSE
+# Copyright (c) https://github.com/pylint-dev/pylint/blob/main/CONTRIBUTORS.txt
+
+"""Definition of an Argument class and transformers for various argument types.
+
+An Argument instance represents a pylint option to be handled by an argparse.ArgumentParser
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import pathlib
+import re
+from collections.abc import Callable
+from glob import glob
+from typing import Any, Literal, Pattern, Sequence, Tuple, Union
+
+from pylint import interfaces
+from pylint import utils as pylint_utils
+from pylint.config.callback_actions import _CallbackAction
+from pylint.config.deprecation_actions import _NewNamesAction, _OldNamesAction
+
+_ArgumentTypes = Union[
+    str,
+    int,
+    float,
+    bool,
+    Pattern[str],
+    Sequence[str],
+    Sequence[Pattern[str]],
+    Tuple[int, ...],
+]
+"""List of possible argument types."""
+
+
+def _confidence_transformer(value: str) -> Sequence[str]:
+    """Transforms a comma separated string of confidence values."""
+    if not value:
+        return interfaces.CONFIDENCE_LEVEL_NAMES
+    values = pylint_utils._check_csv(value)
+    for confidence in values:
+        if confidence not in interfaces.CONFIDENCE_LEVEL_NAMES:
+            raise argparse.ArgumentTypeError(
+                f"{value} should be in {*interfaces.CONFIDENCE_LEVEL_NAMES,}"
+            )
+    return values
+
+
+def _csv_transformer(value: str) -> Sequence[str]:
+    """Transforms a comma separated string."""
+    return pylint_utils._check_csv(value)
+
+
+YES_VALUES = {"y", "yes", "true"}
+NO_VALUES = {"n", "no", "false"}
+
+
+def _yn_transformer(value: str) -> bool:
+    """Transforms a yes/no or stringified bool into a bool."""
+    value = value.lower()
+    if value in YES_VALUES:
+        return True
+    if value in NO_VALUES:
+        return False
+    raise argparse.ArgumentTypeError(
+        None, f"Invalid yn value '{value}', should be in {*YES_VALUES, *NO_VALUES}"
+    )
+
+
+def _non_empty_string_transformer(value: str) -> str:
+    """Check that a string is not empty and remove quotes."""
+    if not value:
+        raise argparse.ArgumentTypeError("Option cannot be an empty string.")
+    return pylint_utils._unquote(value)
+
+
+def _path_transformer(value: str) -> str:
+    """Expand user and variables in a path."""
+    return os.path.expandvars(os.path.expanduser(value))
+
+
+def _glob_paths_csv_transformer(value: str) -> Sequence[str]:
+    """Transforms a comma separated list of paths while expanding user and
+    variables and glob patterns.
+    """
+    paths: list[str] = []
+    for path in _csv_transformer(value):
+        paths.extend(glob(_path_transformer(path), recursive=True))
+    return paths
+
+
+def _py_version_transformer(value: str) -> tuple[int, ...]:
+    """Transforms a version string into a version tuple."""
+    try:
+        version = tuple(int(val) for val in value.replace(",", ".").split("."))
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"{value} has an invalid format, should be a version string. E.g., '3.8'"
+        ) from None
+    return version
+
+
+def _regex_transformer(value: str) -> Pattern[str]:
+    """Return `re.compile(value)`."""
+    try:
+        return re.compile(value)
+    except re.error as e:
+        msg = f"Error in provided regular expression: {value} beginning at index {e.pos}: {e.msg}"
+        raise argparse.ArgumentTypeError(msg) from e
+
+
+def _regexp_csv_transfomer(value: str) -> Sequence[Pattern[str]]:
+    """Transforms a comma separated list of regular expressions."""
+    patterns: list[Pattern[str]] = []
+    for pattern in _csv_transformer(value):
+        patterns.append(_regex_transformer(pattern))
+    return patterns
+
+
+def _regexp_paths_csv_transfomer(value: str) -> Sequence[Pattern[str]]:
+    """Transforms a comma separated list of regular expressions paths."""
+    patterns: list[Pattern[str]] = []
+    for pattern in _csv_transformer(value):
+        patterns.append(
+            re.compile(
+                str(pathlib.PureWindowsPath(pattern)).replace("\\", "\\\\")
+                + "|"
+                + pathlib.PureWindowsPath(pattern).as_posix()
+            )
+        )
+    return patterns
+
+
+_TYPE_TRANSFORMERS: dict[str, Callable[[str], _ArgumentTypes]] = {
+    "choice": str,
+    "csv": _csv_transformer,
+    "float": float,
+    "int": int,
+    "confidence": _confidence_transformer,
+    "non_empty_string": _non_empty_string_transformer,
+    "path": _path_transformer,
+    "glob_paths_csv": _glob_paths_csv_transformer,
+    "py_version": _py_version_transformer,
+    "regexp": _regex_transformer,
+    "regexp_csv": _regexp_csv_transfomer,
+    "regexp_paths_csv": _regexp_paths_csv_transfomer,
+    "string": pylint_utils._unquote,
+    "yn": _yn_transformer,
+}
+"""Type transformers for all argument types.
+
+A transformer should accept a string and return one of the supported
+Argument types. It will only be called when parsing 1) command-line,
+2) configuration files and 3) a string default value.
+Non-string default values are assumed to be of the correct type.
+"""
+
+
+class _Argument:
+    """Class representing an argument to be parsed by an argparse.ArgumentsParser.
+
+    This is based on the parameters passed to argparse.ArgumentsParser.add_message.
+    See:
+    https://docs.python.org/3/library/argparse.html#argparse.ArgumentParser.add_argument
+    """
+
+    def __init__(
+        self,
+        *,
+        flags: list[str],
+        arg_help: str,
+        hide_help: bool,
+        section: str | None,
+    ) -> None:
+        self.flags = flags
+        """The name of the argument."""
+
+        self.hide_help = hide_help
+        """Whether to hide this argument in the help message."""
+
+        # argparse uses % formatting on help strings, so a % needs to be escaped
+        self.help = arg_help.replace("%", "%%")
+        """The description of the argument."""
+
+        if hide_help:
+            self.help = argparse.SUPPRESS
+
+        self.section = section
+        """The section to add this argument to."""
+
+
+class _BaseStoreArgument(_Argument):
+    """Base class for store arguments to be parsed by an argparse.ArgumentsParser.
+
+    This is based on the parameters passed to argparse.ArgumentsParser.add_message.
+    See:
+    https://docs.python.org/3/library/argparse.html#argparse.ArgumentParser.add_argument
+    """
+
+    def __init__(
+        self,
+        *,
+        flags: list[str],
+        action: str,
+        default: _ArgumentTypes,
+        arg_help: str,
+        hide_help: bool,
+        section: str | None,
+    ) -> None:
+        super().__init__(
+            flags=flags, arg_help=arg_help, hide_help=hide_help, section=section
+        )
+
+        self.action = action
+        """The action to perform with the argument."""
+
+        self.default = default
+        """The default value of the argument."""
+
+
+class _StoreArgument(_BaseStoreArgument):
+    """Class representing a store argument to be parsed by an argparse.ArgumentsParser.
+
+    This is based on the parameters passed to argparse.ArgumentsParser.add_message.
+    See:
+    https://docs.python.org/3/library/argparse.html#argparse.ArgumentParser.add_argument
+    """
+
+    # pylint: disable-next=too-many-arguments
+    def __init__(
+        self,
+        *,
+        flags: list[str],
+        action: str,
+        default: _ArgumentTypes,
+        arg_type: str,
+        choices: list[str] | None,
+        arg_help: str,
+        metavar: str,
+        hide_help: bool,
+        section: str | None,
+    ) -> None:
+        super().__init__(
+            flags=flags,
+            action=action,
+            default=default,
+            arg_help=arg_help,
+            hide_help=hide_help,
+            section=section,
+        )
+
+        self.type = _TYPE_TRANSFORMERS[arg_type]
+        """A transformer function that returns a transformed type of the argument."""
+
+        self.choices = choices
+        """A list of possible choices for the argument.
+
+        None if there are no restrictions.
+        """
+
+        self.metavar = metavar
+        """The metavar of the argument.
+
+        See:
+        https://docs.python.org/3/library/argparse.html#metavar
+        """
+
+
+class _StoreTrueArgument(_BaseStoreArgument):
+    """Class representing a 'store_true' argument to be parsed by an
+    argparse.ArgumentsParser.
+
+    This is based on the parameters passed to argparse.ArgumentsParser.add_message.
+    See:
+    https://docs.python.org/3/library/argparse.html#argparse.ArgumentParser.add_argument
+    """
+
+    # pylint: disable-next=useless-parent-delegation # We narrow down the type of action
+    def __init__(
+        self,
+        *,
+        flags: list[str],
+        action: Literal["store_true"],
+        default: _ArgumentTypes,
+        arg_help: str,
+        hide_help: bool,
+        section: str | None,
+    ) -> None:
+        super().__init__(
+            flags=flags,
+            action=action,
+            default=default,
+            arg_help=arg_help,
+            hide_help=hide_help,
+            section=section,
+        )
+
+
+class _DeprecationArgument(_Argument):
+    """Store arguments while also handling deprecation warnings for old and new names.
+
+    This is based on the parameters passed to argparse.ArgumentsParser.add_message.
+    See:
+    https://docs.python.org/3/library/argparse.html#argparse.ArgumentParser.add_argument
+    """
+
+    # pylint: disable-next=too-many-arguments
+    def __init__(
+        self,
+        *,
+        flags: list[str],
+        action: type[argparse.Action],
+        default: _ArgumentTypes,
+        arg_type: str,
+        choices: list[str] | None,
+        arg_help: str,
+        metavar: str,
+        hide_help: bool,
+        section: str | None,
+    ) -> None:
+        super().__init__(
+            flags=flags, arg_help=arg_help, hide_help=hide_help, section=section
+        )
+
+        self.action = action
+        """The action to perform with the argument."""
+
+        self.default = default
+        """The default value of the argument."""
+
+        self.type = _TYPE_TRANSFORMERS[arg_type]
+        """A transformer function that returns a transformed type of the argument."""
+
+        self.choices = choices
+        """A list of possible choices for the argument.
+
+        None if there are no restrictions.
+        """
+
+        self.metavar = metavar
+        """The metavar of the argument.
+
+        See:
+        https://docs.python.org/3/library/argparse.html#metavar
+        """
+
+
+class _ExtendArgument(_DeprecationArgument):
+    """Class for extend arguments to be parsed by an argparse.ArgumentsParser.
+
+    This is based on the parameters passed to argparse.ArgumentsParser.add_message.
+    See:
+    https://docs.python.org/3/library/argparse.html#argparse.ArgumentParser.add_argument
+    """
+
+    # pylint: disable-next=too-many-arguments
+    def __init__(
+        self,
+        *,
+        flags: list[str],
+        action: Literal["extend"],
+        default: _ArgumentTypes,
+        arg_type: str,
+        metavar: str,
+        arg_help: str,
+        hide_help: bool,
+        section: str | None,
+        choices: list[str] | None,
+        dest: str | None,
+    ) -> None:
+        action_class = argparse._ExtendAction
+
+        self.dest = dest
+        """The destination of the argument."""
+
+        super().__init__(
+            flags=flags,
+            action=action_class,
+            default=default,
+            arg_type=arg_type,
+            choices=choices,
+            arg_help=arg_help,
+            metavar=metavar,
+            hide_help=hide_help,
+            section=section,
+        )
+
+
+class _StoreOldNamesArgument(_DeprecationArgument):
+    """Store arguments while also handling old names.
+
+    This is based on the parameters passed to argparse.ArgumentsParser.add_message.
+    See:
+    https://docs.python.org/3/library/argparse.html#argparse.ArgumentParser.add_argument
+    """
+
+    # pylint: disable-next=too-many-arguments
+    def __init__(
+        self,
+        *,
+        flags: list[str],
+        default: _ArgumentTypes,
+        arg_type: str,
+        choices: list[str] | None,
+        arg_help: str,
+        metavar: str,
+        hide_help: bool,
+        kwargs: dict[str, Any],
+        section: str | None,
+    ) -> None:
+        super().__init__(
+            flags=flags,
+            action=_OldNamesAction,
+            default=default,
+            arg_type=arg_type,
+            choices=choices,
+            arg_help=arg_help,
+            metavar=metavar,
+            hide_help=hide_help,
+            section=section,
+        )
+
+        self.kwargs = kwargs
+        """Any additional arguments passed to the action."""
+
+
+class _StoreNewNamesArgument(_DeprecationArgument):
+    """Store arguments while also emitting deprecation warnings.
+
+    This is based on the parameters passed to argparse.ArgumentsParser.add_message.
+    See:
+    https://docs.python.org/3/library/argparse.html#argparse.ArgumentParser.add_argument
+    """
+
+    # pylint: disable-next=too-many-arguments
+    def __init__(
+        self,
+        *,
+        flags: list[str],
+        default: _ArgumentTypes,
+        arg_type: str,
+        choices: list[str] | None,
+        arg_help: str,
+        metavar: str,
+        hide_help: bool,
+        kwargs: dict[str, Any],
+        section: str | None,
+    ) -> None:
+        super().__init__(
+            flags=flags,
+            action=_NewNamesAction,
+            default=default,
+            arg_type=arg_type,
+            choices=choices,
+            arg_help=arg_help,
+            metavar=metavar,
+            hide_help=hide_help,
+            section=section,
+        )
+
+        self.kwargs = kwargs
+        """Any additional arguments passed to the action."""
+
+
+class _CallableArgument(_Argument):
+    """Class representing an callable argument to be parsed by an
+    argparse.ArgumentsParser.
+
+    This is based on the parameters passed to argparse.ArgumentsParser.add_message.
+    See:
+    https://docs.python.org/3/library/argparse.html#argparse.ArgumentParser.add_argument
+    """
+
+    def __init__(
+        self,
+        *,
+        flags: list[str],
+        action: type[_CallbackAction],
+        arg_help: str,
+        kwargs: dict[str, Any],
+        hide_help: bool,
+        section: str | None,
+        metavar: str,
+    ) -> None:
+        super().__init__(
+            flags=flags, arg_help=arg_help, hide_help=hide_help, section=section
+        )
+
+        self.action = action
+        """The action to perform with the argument."""
+
+        self.kwargs = kwargs
+        """Any additional arguments passed to the action."""
+
+        self.metavar = metavar
+        """The metavar of the argument.
+
+        See:
+        https://docs.python.org/3/library/argparse.html#metavar
+        """
+
+=== END OF pylint/config/argument.py ===
+
+=== OUTPUT OF UPSTREAM NODE inspect_regexp_config ===
+1. Current definition and imports in pylint/config/argument.py
+
+Imports at the top of the module are:
+```
+from __future__ import annotations
+
+import argparse
+import os
+import pathlib
+import re
+from collections.abc import Callable
+from glob import glob
+from typing import Any, Literal, Pattern, Sequence, Tuple, Union
+
+from pylint import interfaces
+from pylint import utils as pylint_utils
+from pylint.config.callback_actions import _CallbackAction
+from pylint.config.deprecation_actions import _NewNamesAction, _OldNamesAction
+```
+`_ArgumentTypes` includes `Sequence[Pattern[str]]`.
+
+The transformer is currently defined with the existing spelling `_regexp_csv_transfomer`:
+```
+def _regexp_csv_transfomer(value: str) -> Sequence[Pattern[str]]:
+    """Transforms a comma separated list of regular expressions."""
+    patterns: list[Pattern[str]] = []
+    for pattern in _csv_transformer(value):
+        patterns.append(_regex_transformer(pattern))
+    return patterns
+```
+Neighboring helpers:
+- `_csv_transformer(value)` simply returns `pylint_utils._check_csv(value)`.
+- `_regex_transformer(value)` calls `re.compile(value)` and converts `re.error` into `argparse.ArgumentTypeError` with the message `Error in provided regular expression: ... beginning at index ...: ...`.
+- `_regexp_paths_csv_transfomer(value)` is a separate transformer that also iterates over `_csv_transformer(value)` and compiles Windows/POSIX path alternatives.
+
+The transformer is registered in `_TYPE_TRANSFORMERS` as:
+```
+"regexp_csv": _regexp_csv_transfomer,
+"regexp_paths_csv": _regexp_paths_csv_transfomer,
+```
+`_StoreArgument` and `_DeprecationArgument` assign `self.type = _TYPE_TRANSFORMERS[arg_type]`, so argparse invokes this callable on each option value string. Because `_regexp_csv_transfomer` calls `_csv_transformer`, commas in the value are split before each fragment is passed to `_regex_transformer`; for `(foo{1,3})`, the first fragment is `(foo{1`.
+
+2. Options using the transformer and downstream callers
+
+In pylint/checkers/base/name_checker/checker.py, `NameChecker._options` defines two options with `"type": "regexp_csv"`:
+- `good-names-rgxs`, default `""`, help says regexes are separated by a comma, and matching names are always accepted.
+- `bad-names-rgxs`, default `""`, help says regexes are separated by a comma, and matching names are always refused.
+
+The option name in this code is `bad-names-rgxs` (plural “names”), not `bad-name-rgxs`. The existing test in tests/config/test_config.py invokes `--bad-names-rgx=(foo{1,3})`, using the `--bad-names-rgx` prefix/abbreviation that reaches the same option.
+
+Within the supplied files, the only downstream consumer of these parsed options is `NameChecker.open`:
+```
+self._good_names_rgxs_compiled = [
+    re.compile(rgxp) for rgxp in self.linter.config.good_names_rgxs
+]
+self._bad_names_rgxs_compiled = [
+    re.compile(rgxp) for rgxp in self.linter.config.bad_names_rgxs
+]
+```
+These lists are used by `_name_allowed_by_regex` and `_name_disallowed_by_regex`. The checker therefore expects `good_names_rgxs` and `bad_names_rgxs` to be iterables of patterns or regex strings and recompiles them. No other caller in the supplied files depends on the comma-splitting behavior; the defect is at the argument-transformer boundary.
+
+3. How configuration-file values reach the transformer
+
+In pylint/config/config_file_parser.py, both file formats ultimately produce a flat argument list of alternating option flags and string values:
+
+- INI: `parse_ini_file` reads each section/option with `configparser`, stores `config_content[option] = value`, and appends `[f"--{option}", value]` to `options`.
+- TOML: `parse_toml_file` reads `content["tool"]["pylint"]`; for nested dicts (e.g. a section such as `basic`) it iterates the inner `config, value` pairs, applies `_parse_rich_type_value(value)`, stores `config_content[config] = value`, and appends `[f"--{config}", value]`. Non-dict entries are handled similarly.
+- `_ConfigurationFileParser.parse_config_file` delegates to `_RawConfParser.parse_config_file` and catches `configparser.Error` / `tomllib.TOMLDecodeError`, returning `({}, [])` on failure.
+
+The resulting `options` list is passed into the normal argparse configuration parsing path (`self._arg_parser.parse_known_args(...)` as shown in the traceback). Argparse receives the entire option value as one string and applies the option’s registered `_StoreArgument.type` callable. Thus config-file values and command-line values reach `_regexp_csv_transfomer` through the same path; there is no config-file-specific bypass for commas.
+
+4. Related transformer tests, style, and safest regression-test location
+
+Primary related tests are in tests/config/test_config.py:
+- `test_regex_error` runs `Run([str(EMPTY_MODULE), r"--function-rgx=..."], exit=False)`, wraps it in `pytest.raises(SystemExit)`, captures output with `capsys.readouterr()`, and asserts a substring of `output.err`.
+- `test_csv_regex_error` directly exercises the comma-regex case with `Run([str(EMPTY_MODULE), r"--bad-names-rgx=(foo{1,3})"], exit=False)`. It currently asserts the mangled behavior:
+```
+Error in provided regular expression: (foo{1 beginning at index 0: missing ), unterminated subpattern
+```
+This test encodes the split-on-comma failure and is the most directly related existing test.
+
+tests/config/test_argparse_config.py uses the same `Run([...], exit=False)` style and inspects parsed configuration objects (for example, `test_old_names` checks `run.linter.config.ignore_patterns == (re.compile("^\\.#"),)`). It tests option parsing but does not cover bad/good-name regexes specifically.
+
+tests/config/test_functional_config_loading.py is the end-to-end configuration-file harness: it parametrizes files under tests/config/functional with extensions `toml`, `ini`, and `cfg`, calls `run_using_a_configuration_file`, and compares exit code, captured output, and parsed configuration keys/values, using optional expected `.out`/`.result.json` files.
+
+The safest existing file for a focused regression test is tests/config/test_config.py: it already contains both regex-transformer error tests and the exact comma-containing `(foo{1,3})` case, uses the lightweight `Run([...], exit=False)`/`capsys` pattern, and does not require the functional configuration-file fixture or expected-result files. If specifically testing discovery and loading through a TOML/INI file rather than CLI argument parsing, tests/config/test_functional_config_loading.py is the existing end-to-end file for that path.
+=== END OF inspect_regexp_config ===
+
+YOUR INSTRUCTION:
+Modify pylint/config/argument.py so _regexp_csv_transfomer correctly parses comma-separated regular expressions while preserving its name, signature, and return behavior. Split on commas only when they are list separators; do not split on commas that are escaped by a preceding backslash, inside a character class `[...]`, inside a parenthesized regex construct, or inside a numeric brace quantifier such as `{1,3}` or `{1,}`. Structural characters after a backslash must be ignored, and structural characters inside character classes must not alter nesting state. When a backslash is used immediately before a comma to escape the list delimiter, keep the comma in the regex but remove that single protective backslash before compiling, so escaped quantifier commas also work; preserve all other backslashes, including doubled backslashes representing literal backslashes. Preserve existing handling of empty values and consecutive separators, and compile every resulting field as before. A small private helper is acceptable. Do not change option definitions or unrelated code.
+
+OUTPUT CONTRACT: output your changes as a unified diff against the repository root, with a header for EVERY file you modify or create:
+--- a/<repo/relative/path>
++++ b/<repo/relative/path>
+@@ -<old line>,<old count> +<new line>,<new count> @@
+ <unchanged context line>
+-<removed line>
++<added line>
+Copy context and removed lines exactly from the current contents above, indentation included, with 3 unchanged context lines around each change. Hunks are located by those lines, so line numbers may be approximate. For a new file, use --- /dev/null. Do not output whole files. You may add brief analysis text outside the diff.

@@ -1,0 +1,198 @@
+--- a/pylint/pyreverse/inspector.py
++++ b/pylint/pyreverse/inspector.py
+@@ -165,7 +165,18 @@
+         for assignattrs in node.instance_attrs.values():
+             for assignattr in assignattrs:
+                 if not isinstance(assignattr, astroid.Unknown):
+                     self.handle_assignattr_type(assignattr, node)
++        # Also handle annotated instance attributes that astroid may not
++        # expose through ClassDef.instance_attrs.
++        for child in node.body:
++            if not isinstance(child, astroid.FunctionDef):
++                continue
++            for assignattr in child.nodes_of_class(astroid.AssignAttr):
++                if not isinstance(assignattr.parent, astroid.AnnAssign):
++                    continue
++                expr = getattr(assignattr, "expr", None)
++                if isinstance(expr, astroid.Name) and expr.name == "self":
++                    self.handle_assignattr_type(assignattr, node)
+         # resolve implemented interface
+         try:
+             node.implements = list(interfaces(node, self.inherited_interfaces))
+@@ -187,7 +198,75 @@
+     link_project = visit_project
+     link_module = visit_module
+     link_class = visit_classdef
+     link_function = visit_functiondef
+ 
++    @staticmethod
++    def _infer_annotation_values(annotation):
++        """Return inferred values for a type annotation, if possible."""
++        if annotation is None:
++            return set()
++        try:
++            return {
++                inferred
++                for inferred in annotation.infer()
++                if inferred is not astroid.Uninferable
++            }
++        except Exception:  # pylint: disable=broad-except
++            # Inference of complex annotations can fail in astroid.
++            return set()
++
++    @staticmethod
++    def _get_argument_annotation(function_node, name):
++        """Return the annotation for a named argument, if available."""
++        arguments = getattr(function_node, "args", None)
++        if arguments is None:
++            return None
++        argument_groups = (
++            ("posonlyargs", "posonlyargs_annotations"),
++            ("args", "annotations"),
++            ("kwonlyargs", "kwonlyargs_annotations"),
++        )
++        for args_attr, annotations_attr in argument_groups:
++            args = getattr(arguments, args_attr, None) or ()
++            annotations = getattr(arguments, annotations_attr, None) or ()
++            for index, arg in enumerate(args):
++                if getattr(arg, "name", arg) != name:
++                    continue
++                if index < len(annotations):
++                    return annotations[index]
++                return getattr(arg, "annotation", None)
++        vararg = getattr(arguments, "vararg", None)
++        if getattr(vararg, "name", vararg) == name:
++            return getattr(arguments, "varargannotation", None) or getattr(
++                vararg, "annotation", None
++            )
++        kwarg = getattr(arguments, "kwarg", None)
++        if getattr(kwarg, "name", kwarg) == name:
++            return getattr(arguments, "kwargannotation", None) or getattr(
++                kwarg, "annotation", None
++            )
++        return None
++
++    @staticmethod
++    def _get_assignattr_annotation(node):
++        """Return a PEP 484 annotation associated with an AssignAttr node."""
++        parent = node.parent
++        if isinstance(parent, astroid.AnnAssign):
++            return parent.annotation
++        if isinstance(parent, astroid.Assign):
++            if isinstance(parent.value, astroid.Name):
++                frame = node.frame()
++                if isinstance(frame, astroid.FunctionDef):
++                    return Linker._get_argument_annotation(frame, parent.value.name)
++        return None
++
++    @staticmethod
++    def _get_assignname_annotation(node):
++        """Return a PEP 484 annotation associated with an AssignName node."""
++        parent = node.parent
++        if isinstance(parent, astroid.AnnAssign) and parent.target is node:
++            return parent.annotation
++        return None
++
+     def visit_assignname(self, node):
+         """visit an astroid.AssignName node
+ 
+@@ -217,21 +296,41 @@
+             current = frame.locals_type[node.name]
+             values = set(node.infer())
+             frame.locals_type[node.name] = list(set(current) | values)
+         except astroid.InferenceError:
+             pass
++        annotation = Linker._get_assignname_annotation(node)
++        annotation_values = Linker._infer_annotation_values(annotation)
++        if annotation_values:
++            if not hasattr(frame, "locals_type"):
++                if isinstance(frame, astroid.ClassDef):
++                    self.visit_classdef(frame)
++                elif isinstance(frame, astroid.FunctionDef):
++                    self.visit_functiondef(frame)
++                else:
++                    self.visit_module(frame)
++            current = set(frame.locals_type[node.name])
++            frame.locals_type[node.name] = list(current | annotation_values)
+
+     @staticmethod
+     def handle_assignattr_type(node, parent):
+         """handle an astroid.assignattr node
+ 
+         handle instance_attrs_type
+         """
+-        try:
+-            values = set(node.infer())
+-            current = set(parent.instance_attrs_type[node.attrname])
+-            parent.instance_attrs_type[node.attrname] = list(current | values)
+-        except astroid.InferenceError:
+-            pass
++        values = None
++        try:
++            values = set(node.infer())
++        except astroid.InferenceError:
++            pass
++        annotation = Linker._get_assignattr_annotation(node)
++        annotation_values = Linker._infer_annotation_values(annotation)
++        if annotation_values:
++            if values is None:
++                values = set()
++            values.update(annotation_values)
++        if values is not None:
++            current = set(parent.instance_attrs_type[node.attrname])
++            parent.instance_attrs_type[node.attrname] = list(current | values)
+
+     def visit_import(self, node):
+         """visit an astroid.Import node
+--- a/tests/unittest_pyreverse_inspector.py
++++ b/tests/unittest_pyreverse_inspector.py
+@@ -18,8 +18,9 @@
+ import astroid
+ import pytest
+ from unittest_pyreverse_writer import get_project
+ 
+ from pylint.pyreverse import inspector
++from pylint.pyreverse.diagrams import ClassDiagram
+ 
+ 
+ @pytest.fixture
+@@ -128,3 +129,39 @@
+ def test_project_node(project):
+     expected = ["data", "data.clientmodule_test", "data.suppliermodule_test"]
+     assert sorted(project.keys()) == expected
++
++
++def test_annotated_instance_attribute_uml_type():
++    module = astroid.parse(
++        """
++    class D:
++        pass
++
++    class C:
++        def __init__(self, a: str = None):
++            self.a = a
++            self.d = D()
++    """
++    )
++    linker = inspector.Linker(module)
++    linker.visit(module)
++    klass = module["C"]
++    diagram = ClassDiagram("classes", "PUB_ONLY")
++    diagram.add_object("C", klass)
++    assert diagram.get_attrs(klass) == ["a : str", "d : D"]
++
++
++def test_direct_annotated_instance_attribute_uml_type():
++    module = astroid.parse(
++        """
++    class C:
++        def __init__(self):
++            self.a: str = None
++    """
++    )
++    linker = inspector.Linker(module)
++    linker.visit(module)
++    klass = module["C"]
++    diagram = ClassDiagram("classes", "PUB_ONLY")
++    diagram.add_object("C", klass)
++    assert diagram.get_attrs(klass) == ["a : str"]

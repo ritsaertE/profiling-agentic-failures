@@ -1,0 +1,185 @@
+diff --git a/django/db/models/fields/json.py b/django/db/models/fields/json.py
+--- a/django/db/models/fields/json.py
++++ b/django/db/models/fields/json.py
+@@ -129,14 +129,12 @@ def compile_json_path(key_transforms, include_root=True):
+ def compile_json_path(key_transforms, include_root=True):
+     path = ["$"] if include_root else []
+     for key_transform in key_transforms:
+-        try:
+-            num = int(key_transform)
+-        except ValueError:  # non-integer
++        if isinstance(key_transform, int):
++            path.append("[%s]" % key_transform)
++        else:
+             path.append(".")
+-            path.append(json.dumps(key_transform))
+-        else:
+-            path.append("[%s]" % num)
++            path.append(json.dumps(str(key_transform)))
+     return "".join(path)
+ 
+ 
+ class DataContains(PostgresOperatorLookup):
+@@ -193,19 +191,26 @@ class HasKeyLookup(PostgresOperatorLookup):
+                 *_, rhs_key_transforms = key.preprocess_lhs(compiler, connection)
+             else:
+                 rhs_key_transforms = [key]
+-            rhs_params.append(
+-                "%s%s"
+-                % (
+-                    lhs_json_path,
+-                    compile_json_path(rhs_key_transforms, include_root=False),
+-                )
+-            )
++            *rhs_key_transforms, final_key = rhs_key_transforms
++            rhs_json_path = compile_json_path(rhs_key_transforms, include_root=False)
++            rhs_json_path += self.compile_json_path_final_key(final_key)
++            rhs_params.append(lhs_json_path + rhs_json_path)
+         # Add condition for each key.
+         if self.logical_operator:
+             sql = "(%s)" % self.logical_operator.join([sql] * len(rhs_params))
+-        return sql, tuple(lhs_params) + tuple(rhs_params)
++            params = []
++            for rhs_param in rhs_params:
++                params.extend(lhs_params)
++                params.append(rhs_param)
++        else:
++            params = [*lhs_params, *rhs_params]
++        return sql, tuple(params)
+ 
++    def compile_json_path_final_key(self, key_transform):
++        # Compile the final key without interpreting ints as array elements.
++        return ".%s" % json.dumps(key_transform)
++
+     def as_mysql(self, compiler, connection):
+         return self.as_sql(
+             compiler, connection, template="JSON_CONTAINS_PATH(%s, 'one', %%s)"
+         )
+@@ -222,8 +227,8 @@ class HasKeyLookup(PostgresOperatorLookup):
+         if isinstance(self.rhs, KeyTransform):
+             *_, rhs_key_transforms = self.rhs.preprocess_lhs(compiler, connection)
+             for key in rhs_key_transforms[:-1]:
+                 self.lhs = KeyTransform(key, self.lhs)
+-            self.rhs = rhs_key_transforms[-1]
++            self.rhs = str(rhs_key_transforms[-1])
+         return super().as_postgresql(compiler, connection)
+ 
+     def as_sqlite(self, compiler, connection):
+@@ -306,7 +311,11 @@ class KeyTransform(Transform):
+     postgres_nested_operator = "#>"
+ 
+     def __init__(self, key_name, *args, **kwargs):
+         super().__init__(*args, **kwargs)
+-        self.key_name = str(key_name)
++        key_name = str(key_name)
++        try:
++            self.key_name = int(key_name)
++        except ValueError:
++            self.key_name = key_name
+ 
+     def preprocess_lhs(self, compiler, connection):
+@@ -318,7 +327,10 @@ class KeyTransform(Transform):
+         lhs, params = compiler.compile(previous)
+         if connection.vendor == "oracle":
+             # Escape string-formatting.
+-            key_transforms = [key.replace("%", "%%") for key in key_transforms]
++            key_transforms = [
++                key.replace("%", "%%") if isinstance(key, str) else key
++                for key in key_transforms
++            ]
+         return lhs, params, key_transforms
+ 
+     def as_mysql(self, compiler, connection):
+@@ -337,9 +349,10 @@ class KeyTransform(Transform):
+     def as_postgresql(self, compiler, connection):
+         lhs, params, key_transforms = self.preprocess_lhs(compiler, connection)
+         if len(key_transforms) > 1:
++            key_transforms = [str(key) for key in key_transforms]
+             sql = "(%s %s %%s)" % (lhs, self.postgres_nested_operator)
+             return sql, tuple(params) + (key_transforms,)
+         try:
+             lookup = int(self.key_name)
+         except ValueError:
+             lookup = self.key_name
+diff --git a/tests/model_fields/test_jsonfield.py b/tests/model_fields/test_jsonfield.py
+--- a/tests/model_fields/test_jsonfield.py
++++ b/tests/model_fields/test_jsonfield.py
+@@ -541,20 +541,78 @@ class TestQuerying(TestCase):
+                 self.assertSequenceEqual(
+                     NullableJSONModel.objects.filter(condition),
+                     [obj],
+                 )
+ 
++    def test_has_key_numeric(self):
++        obj = NullableJSONModel.objects.create(
++            value={"0": "numeric", "1111": "numeric", "non_numeric": "value"},
++        )
++        tests = [
++            ("0", [obj]),
++            ("1111", [obj]),
++            ("2222", []),
++        ]
++        for key, expected in tests:
++            with self.subTest(key=key):
++                self.assertSequenceEqual(
++                    NullableJSONModel.objects.filter(value__has_key=key),
++                    expected,
++                )
++
+     def test_has_keys(self):
+         self.assertSequenceEqual(
+             NullableJSONModel.objects.filter(value__has_keys=["a", "c", "h"]),
+             [self.objs[4]],
+         )
+ 
++    def test_has_keys_numeric(self):
++        obj = NullableJSONModel.objects.create(
++            value={"0": "numeric", "1111": "numeric", "non_numeric": "value"},
++        )
++        tests = [
++            (["0"], [obj]),
++            (["1111"], [obj]),
++            (["0", "1111"], [obj]),
++            (["0", "non_numeric"], [obj]),
++            (["1111", "non_numeric"], [obj]),
++            (["0", "1111", "non_numeric"], [obj]),
++            (["0", "missing"], []),
++            (["1111", "missing"], []),
++            (["0", "non_numeric", "missing"], []),
++        ]
++        for keys, expected in tests:
++            with self.subTest(keys=keys):
++                self.assertSequenceEqual(
++                    NullableJSONModel.objects.filter(value__has_keys=keys),
++                    expected,
++                )
++
+     def test_has_any_keys(self):
+         self.assertSequenceEqual(
+             NullableJSONModel.objects.filter(value__has_any_keys=["c", "l"]),
+             [self.objs[3], self.objs[4], self.objs[6]],
+         )
+ 
++    def test_has_any_keys_numeric(self):
++        obj = NullableJSONModel.objects.create(
++            value={"0": "numeric", "1111": "numeric", "non_numeric": "value"},
++        )
++        tests = [
++            (["0", "missing"], [obj]),
++            (["1111", "missing"], [obj]),
++            (["0", "non_numeric"], [obj]),
++            (["1111", "non_numeric"], [obj]),
++            (["0", "non_numeric", "missing"], [obj]),
++            (["2222", "missing"], []),
++            (["2222", "3333"], []),
++        ]
++        for keys, expected in tests:
++            with self.subTest(keys=keys):
++                self.assertSequenceEqual(
++                    NullableJSONModel.objects.filter(value__has_any_keys=keys),
++                    expected,
++                )
++
+     @skipUnlessDBFeature("supports_json_field_contains")
+     def test_contains(self):
+         tests = [

@@ -1,0 +1,30 @@
+The SQLite public alter_field() override does not bypass the base no-op gate. It repeats the same check:
+
+    if not self._field_should_be_altered(old_field, new_field):
+        return
+
+and, for non-rename alterations, calls super().alter_field(), which executes _field_should_be_altered() again before dispatching to self._alter_field().
+
+The actual problem is twofold:
+
+1. Field.deconstruct() includes choices when choices differ from None, and Field.db_parameters()/column_sql() do not use choices for ordinary fields. However, BaseDatabaseSchemaEditor._field_should_be_altered() has a non_database_attrs list that does not contain "choices". Therefore old and new deconstruction data differ, _field_should_be_altered() returns True, and neither the base nor SQLite alter_field() returns early.
+
+2. BaseDatabaseSchemaEditor._alter_field() then performs fine-grained change detection and emits nothing for a choices-only change. SQLite's _alter_field() replaces that implementation. Except for its narrow rename-column shortcut, it unconditionally calls self._remake_table(model, alter_field=(old_field, new_field)). Thus SQLite's protected _alter_field() override bypasses the base _alter_field() no-op behavior, while its public alter_field() override does not bypass the initial _field_should_be_altered() gate.
+
+The minimal correct schema-editor change is to treat "choices" as a non-database attribute in BaseDatabaseSchemaEditor._field_should_be_altered(). Then both BaseDatabaseSchemaEditor.alter_field() and SQLite's public alter_field() return before reaching _alter_field(), and no table remake is generated. Alternatively, SQLite's _alter_field() would need an additional guard proving that a database-visible property changed before invoking _remake_table().
+
+No method rename is actually required or possible as a direct rename of SQLite's public alter_field() to _alter_field(): SQLite already defines _alter_field() with the compatible protected signature
+
+    def _alter_field(
+        self,
+        model,
+        old_field,
+        new_field,
+        old_type,
+        new_type,
+        old_db_params,
+        new_db_params,
+        strict=False,
+    ):
+
+which matches BaseDatabaseSchemaEditor._alter_field() and is invoked by base alter_field() only after _field_should_be_altered(), M2M handling, and type validation. Renaming the public wrapper to _alter_field would collide with and overwrite that existing table-remaking method. If the old-SQLite foreign-key rename wrapper were merged into the protected hook, it would have to use exactly that signature and call super()._alter_field(...) rather than super().alter_field(...) inside its special branch, but that refactor alone would still not prevent choices-only remakes unless _field_should_be_altered() also excludes "choices" or _alter_field() explicitly guards against schema-invisible changes.

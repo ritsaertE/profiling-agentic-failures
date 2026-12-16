@@ -1,0 +1,32 @@
+Confirmed: no concrete defects found; the fix and regression test are consistent with Django’s expression and converter architecture and appear ready.
+
+Review notes:
+
+1. Routing and backend scope
+   - `CombinedExpression.as_sql()` still routes to `DurationExpression` only when `not connection.features.has_native_duration_field` and at least one operand has internal type `DurationField`.
+   - Therefore PostgreSQL/Oracle-style native-duration backends are unaffected: their ordinary combined-expression path is unchanged.
+   - The new numeric branch is restricted to non-native-duration backends, which is exactly SQLite and MySQL/MariaDB in this context.
+
+2. Duration-only arithmetic on SQLite/MySQL
+   - The new branch in `DurationExpression.as_sql()` activates only for `+` and `-` when both operands infer as `DurationField`. That is the correct condition for duration-only arithmetic.
+   - A `DurationValue` is converted with `DurationField.get_db_prep_value()`, giving integer microseconds on SQLite/MySQL, and is bound as a normal parameter. Other duration operands are compiled normally.
+   - The expressions are combined with `connection.ops.combine_expression()`, producing ordinary numeric SQL rather than duration-specific `INTERVAL`/`django_format_dtdelta()` syntax. This matches the storage representation of duration columns on SQLite/MySQL as integer microseconds.
+   - Mixed datetime/date + duration arithmetic does not enter this branch because both operands are not duration fields, so existing behavior is preserved.
+   - Multiplication and other unsupported duration operations do not enter the numeric branch, so `test_invalid_operator` behavior remains intact.
+   - Reverse forms such as `timedelta + F(...)` are also handled structurally because `Combinable` wraps the timedelta as a `DurationValue` with `DurationField` output.
+
+3. Conversion count and type handling
+   - For duration-only `CombinedExpression`/`DurationExpression`, output-field inference resolves both operands as `DurationField`, so the result output field is `DurationField`.
+   - On non-native backends, `DurationField.get_db_converters()` contributes `connection.ops.convert_durationfield_value`; the expression’s own `convert_value` is a no-op for duration fields.
+   - SQLite and MySQL backend operation converters do not add a second duration converter for `DurationField`, so the selected duration-only expression is converted from stored microseconds to `timedelta` exactly once.
+   - Ordinary `DurationField` selections (`Col`) similarly receive one duration converter through `DurationField.get_db_converters()`.
+   - The `isinstance(value, datetime.timedelta)` guard in `convert_durationfield_value()` safely returns already-converted values unchanged and avoids attempting another conversion. `datetime` is already imported in `django/db/backends/base/operations.py`.
+   - There is no Decimal conversion in the current `convert_durationfield_value()` implementation; the Decimal-specific path belongs to `DecimalField` conversion and is not reached for duration output fields.
+
+4. Test review
+   - `test_duration_expression_arithmetic` uses the existing `Experiment.estimated_time` `DurationField` and the existing `e3` fixture, which has a deterministic nonzero duration.
+   - It covers duration + literal duration, duration - literal duration, duration + duration field, and duration - duration field, including the zero-difference case.
+   - Expected values align exactly with Python `timedelta` semantics, and the assertions exercise result conversion through annotated queryset selection.
+   - The test is backend-agnostic and will exercise the new branch on SQLite/MySQL while still verifying native-duration behavior on backends with native duration fields.
+
+Minor non-blocking note: the regression test does not separately spell out reverse literal forms like `delta + F(...)` or `delta - F(...)`, but the implementation is symmetric and those forms are covered by the same `DurationValue` handling. No change is required.

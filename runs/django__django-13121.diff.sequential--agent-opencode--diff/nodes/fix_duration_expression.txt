@@ -1,0 +1,56 @@
+The failure comes from duration-only arithmetic being routed through `DurationExpression`, whose SQLite/MySQL formatting is intended for mixed temporal/duration arithmetic. For two durations on non-native-duration backends, both operands are already stored as integer microseconds, so ordinary numeric addition/subtraction should be used. I also made `convert_durationfield_value()` tolerate an already-converted `timedelta` defensively.
+
+```diff
+--- a/django/db/models/expressions.py
++++ b/django/db/models/expressions.py
+@@ -585,7 +585,35 @@ class DurationExpression(CombinedExpression):
+         return compiler.compile(side)
+ 
++    def _is_duration_field(self, side):
++        try:
++            output = side.output_field
++        except FieldError:
++            return False
++        return output.get_internal_type() == 'DurationField'
++
+     def as_sql(self, compiler, connection):
+         connection.ops.check_expression_support(self)
++        if (
++            self.connector in (self.ADD, self.SUB) and
++            self._is_duration_field(self.lhs) and
++            self._is_duration_field(self.rhs)
++        ):
++            expressions = []
++            expression_params = []
++            for side in (self.lhs, self.rhs):
++                if isinstance(side, DurationValue):
++                    value = side.output_field.get_db_prep_value(
++                        side.value, connection=connection,
++                    )
++                    sql, params = '%s', [value]
++                else:
++                    sql, params = compiler.compile(side)
++                expressions.append(sql)
++                expression_params.extend(params)
++            # Both operands are stored as integer microseconds, so no
++            # duration-specific SQL syntax is required.
++            sql = connection.ops.combine_expression(self.connector, expressions)
++            return '(%s)' % sql, expression_params
+         expressions = []
+         expression_params = []
+         sql, params = self.compile(self.lhs, compiler, connection)
+--- a/django/db/backends/base/operations.py
++++ b/django/db/backends/base/operations.py
+@@ -552,9 +552,11 @@ class BaseDatabaseOperations:
+         return []
+ 
+     def convert_durationfield_value(self, value, expression, connection):
+         if value is not None:
++            if isinstance(value, datetime.timedelta):
++                return value
+             return datetime.timedelta(0, 0, value)
+ 
+     def check_expression_support(self, expression):
+         """
+         Check that the backend supports the provided expression.
+```

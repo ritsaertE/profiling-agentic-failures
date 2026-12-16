@@ -1,0 +1,129 @@
+```diff
+--- a/django/db/models/fields/json.py
++++ b/django/db/models/fields/json.py
+@@ -126,14 +126,19 @@
+ def compile_json_path(key_transforms, include_root=True):
+     path = ["$"] if include_root else []
+     for key_transform in key_transforms:
+         try:
+             num = int(key_transform)
+         except ValueError:  # non-integer
+             path.append(".")
+             path.append(json.dumps(key_transform))
+         else:
+             path.append("[%s]" % num)
+     return "".join(path)
+ 
+ 
++class _KeyTransformKey:
++    def __init__(self, key_name):
++        self.key_name = key_name
++
++
+ class DataContains(PostgresOperatorLookup):
+@@ -190,25 +195,39 @@
+         sql = template % lhs
+         # Process JSON path from the right-hand side.
+         rhs = self.rhs
+-        rhs_params = []
++        rhs_paths = []
+         if not isinstance(rhs, (list, tuple)):
+             rhs = [rhs]
+         for key in rhs:
+             if isinstance(key, KeyTransform):
+                 *_, rhs_key_transforms = key.preprocess_lhs(compiler, connection)
++                rhs_path = compile_json_path(
++                    rhs_key_transforms, include_root=False
++                )
++            elif isinstance(key, _KeyTransformKey):
++                rhs_key_transforms = [key.key_name]
++                if connection.vendor == "oracle":
++                    rhs_key_transforms = [
++                        k.replace("%", "%%").replace("'", "''")
++                        for k in rhs_key_transforms
++                    ]
++                rhs_path = compile_json_path(
++                    rhs_key_transforms, include_root=False
++                )
+             else:
+-                rhs_key_transforms = [key]
+-            rhs_params.append(
+-                "%s%s"
+-                % (
+-                    lhs_json_path,
+-                    compile_json_path(rhs_key_transforms, include_root=False),
+-                )
+-            )
++                key = str(key)
++                if connection.vendor == "oracle":
++                    key = key.replace("%", "%%").replace("'", "''")
++                rhs_path = ".%s" % json.dumps(key)
++            rhs_paths.append("%s%s" % (lhs_json_path, rhs_path))
+         # Add condition for each key.
+         if self.logical_operator:
+-            sql = "(%s)" % self.logical_operator.join([sql] * len(rhs_params))
+-        return sql, tuple(lhs_params) + tuple(rhs_params)
++            sql = "(%s)" % self.logical_operator.join([sql] * len(rhs_paths))
++        params = []
++        for rhs_path in rhs_paths:
++            params.extend(lhs_params)
++            params.append(rhs_path)
++        return sql, tuple(params)
+ 
+     def as_mysql(self, compiler, connection):
+         return self.as_sql(
+@@ -300,9 +319,12 @@
+             key_transforms.insert(0, previous.key_name)
+             previous = previous.lhs
+         lhs, params = compiler.compile(previous)
+         if connection.vendor == "oracle":
+-            # Escape string-formatting.
+-            key_transforms = [key.replace("%", "%%") for key in key_transforms]
++            # Escape string-formatting and single quotes.
++            key_transforms = [
++                key.replace("%", "%%").replace("'", "''")
++                for key in key_transforms
++            ]
+         return lhs, params, key_transforms
+ 
+     def as_mysql(self, compiler, connection):
+@@ -405,20 +427,23 @@
+     def as_oracle(self, compiler, connection):
+         sql, params = HasKey(
+             self.lhs.lhs,
+-            self.lhs.key_name,
++            _KeyTransformKey(self.lhs.key_name),
+         ).as_oracle(compiler, connection)
+         if not self.rhs:
+             return sql, params
+         # Column doesn't have a key or IS NULL.
+         lhs, lhs_params, _ = self.lhs.preprocess_lhs(compiler, connection)
+         return "(NOT %s OR %s IS NULL)" % (sql, lhs), tuple(params) + tuple(lhs_params)
+ 
+     def as_sqlite(self, compiler, connection):
+         template = "JSON_TYPE(%s, %%s) IS NULL"
+         if not self.rhs:
+             template = "JSON_TYPE(%s, %%s) IS NOT NULL"
+-        return HasKey(self.lhs.lhs, self.lhs.key_name).as_sql(
++        return HasKey(
++            self.lhs.lhs,
++            _KeyTransformKey(self.lhs.key_name),
++        ).as_sql(
+             compiler,
+             connection,
+             template=template,
+         )
+@@ -470,8 +495,11 @@
+     def as_oracle(self, compiler, connection):
+         rhs, rhs_params = super().process_rhs(compiler, connection)
+         if rhs_params == ["null"]:
+             # Field has key and it's NULL.
+-            has_key_expr = HasKey(self.lhs.lhs, self.lhs.key_name)
++            has_key_expr = HasKey(
++                self.lhs.lhs,
++                _KeyTransformKey(self.lhs.key_name),
++            )
+             has_key_sql, has_key_params = has_key_expr.as_oracle(compiler, connection)
+             is_null_expr = self.lhs.get_lookup("isnull")(self.lhs, True)
+             is_null_sql, is_null_params = is_null_expr.as_sql(compiler, connection)
+```

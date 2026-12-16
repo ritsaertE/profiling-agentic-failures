@@ -1,0 +1,104 @@
+--- a/django/db/models/sql/compiler.py
++++ b/django/db/models/sql/compiler.py
+@@ -1083,8 +1083,34 @@
+         # Params for each field are still lists, and need to be flattened.
+         param_rows = [[p for ps in row for p in ps] for row in param_rows]
+ 
+         return placeholder_rows, param_rows
+ 
++    def prepare_on_conflict(self, fields=None):
++        if fields is None:
++            fields = self.query.fields or [self.query.get_meta().pk]
++        update_fields = (
++            [
++                self.query.get_meta().get_field(field).column
++                for field in self.query.update_fields
++            ]
++            if self.query.update_fields
++            else self.query.update_fields
++        )
++        unique_fields = (
++            [
++                self.query.get_meta().get_field(field).column
++                for field in self.query.unique_fields
++            ]
++            if self.query.unique_fields
++            else self.query.unique_fields
++        )
++        return self.connection.ops.on_conflict_suffix_sql(
++            fields,
++            self.query.on_conflict,
++            update_fields,
++            unique_fields,
++        )
++
+     def as_sql(self):
+         # We don't need quote_name_unless_alias() here, since these are all
+         # going to be column names (so we can avoid the extra overhead).
+@@ -1110,12 +1136,8 @@
+         )
+ 
+         placeholder_rows, param_rows = self.assemble_as_sql(fields, value_rows)
+ 
+-        on_conflict_suffix_sql = self.connection.ops.on_conflict_suffix_sql(
+-            fields,
+-            self.query.on_conflict,
+-            self.query.update_fields,
+-            self.query.unique_fields,
+-        )
++        on_conflict_suffix_sql = self.prepare_on_conflict(fields)
+         if (
+             self.returning_fields
+             and self.connection.features.can_return_columns_from_insert
+--- a/tests/bulk_create/models.py
++++ b/tests/bulk_create/models.py
+@@ -185,3 +185,8 @@ class RelatedModel(models.Model):
+     name = models.CharField(max_length=15, null=True)
+     country = models.OneToOneField(Country, models.CASCADE, primary_key=True)
+     big_auto_fields = models.ManyToManyField(BigAutoFieldModel)
++
++
++class MixedCaseColumnModel(models.Model):
++    blacklistid = models.IntegerField(primary_key=True, db_column="BlacklistID")
++    sectorid = models.IntegerField(null=True, blank=True, db_column="SectorID")
+--- a/tests/bulk_create/tests.py
++++ b/tests/bulk_create/tests.py
+@@ -17,5 +17,6 @@
+     skipIfDBFeature,
+     skipUnlessDBFeature,
+ )
++from django.test.utils import CaptureQueriesContext
+ 
+ from .models import (
+@@ -21,6 +22,7 @@
+ from .models import (
+     BigAutoFieldModel,
+     Country,
++    MixedCaseColumnModel,
+     NoFields,
+     NullableFields,
+     Pizzeria,
+@@ -1450,4 +1452,23 @@
+     @skipUnlessDBFeature("supports_update_conflicts")
+     @skipIfDBFeature("supports_update_conflicts_with_target")
+     def test_update_conflicts_no_unique_fields(self):
+         self._test_update_conflicts([])
++
++    @skipUnlessDBFeature(
++        "supports_update_conflicts", "supports_update_conflicts_with_target"
++    )
++    def test_update_conflicts_with_db_column(self):
++        MixedCaseColumnModel.objects.create(blacklistid=1, sectorid=1)
++        with CaptureQueriesContext(connection) as ctx:
++            MixedCaseColumnModel.objects.bulk_create(
++                [MixedCaseColumnModel(blacklistid=1, sectorid=2)],
++                update_conflicts=True,
++                unique_fields=["blacklistid"],
++                update_fields=["sectorid"],
++            )
++        qn = connection.ops.quote_name
++        self.assertIn(
++            f"ON CONFLICT ({qn('BlacklistID')}) DO UPDATE SET "
++            f"{qn('SectorID')} = EXCLUDED.{qn('SectorID')}",
++            ctx.captured_queries[0]["sql"],
++        )

@@ -1,0 +1,44 @@
+Trace of the current pipeline:
+
+1. `Linker.visit_classdef()` in `pylint/pyreverse/inspector.py` initializes `node.instance_attrs_type` and loops through `node.instance_attrs`. Each `AssignAttr` goes through `handle_assignattr_type()`, which infers the assignment target with `node.infer()` and unions the resulting astroid objects into the per-attribute list.
+2. `Linker.visit_assignname()` similarly populates `frame.locals_type` using `node.infer()`.
+3. `DefaultDiadefGenerator`/`ClassDiadefGenerator` add diagram objects. `ClassDiagram.extract_relationships()` then calls `get_attrs()` for every class.
+4. `ClassDiagram.get_attrs()` reads only `instance_attrs_type`, `locals_type`, and properties. It passes associated values to `class_names()`, which unwraps `astroid.Instance` to `_proxied`, keeps only `astroid.ClassDef` nodes not already represented in the diagram, deduplicates names, and formats them as `"attribute : Type1, Type2"`. Attributes are sorted.
+5. `ClassDiagram.extract_relationships()` also uses the same type maps to create association edges. `DotWriter` and `VCGWriter` only render `obj.attrs`; they do not compute attribute types. Therefore, if annotation types are inserted into the existing type maps, no writer change is normally required.
+
+Where PEP 484 annotations are available:
+
+- For `def __init__(self, a: str = None): self.a = a`, the assignment target is an `astroid.AssignAttr` whose parent is an `astroid.Assign`. Its assigned value is usually an `astroid.Name` (`a`). The enclosing function is obtainable with `assignattr.frame()` or `assignattr.scope()` and is an `astroid.FunctionDef`. Parameter annotations are exposed through the `Arguments` node, primarily `func.args.args` together with the corresponding entries in `func.args.annotations` (and the equivalent posonly/kwonly argument lists where supported). Match the `Name.name` against the argument name and take the aligned annotation node.
+- For `self.a: str`, the target is an `astroid.AssignAttr` whose parent is `astroid.AnnAssign`; the annotation is `parent.annotation`. The same applies to annotation-only assignments without a value.
+- For annotated class/module/local assignments such as `x: int`, the target is an `astroid.AssignName` whose parent is `astroid.AnnAssign`; obtain `parent.annotation` in `visit_assignname()`.
+
+Minimal implementation blueprint:
+
+1. Change only `pylint/pyreverse/inspector.py` for the core fix.
+   - Add small helpers on or near `Linker`:
+     - Identify the annotation for an `AssignAttr`: use `parent.annotation` for `AnnAssign`; for `Assign`, inspect `parent.value` for an `astroid.Name` and resolve that name against the enclosing `FunctionDef` argument annotations.
+     - Identify the annotation for an `AssignName` when its parent is `AnnAssign`.
+     - Infer annotation nodes safely with `annotation.infer()`, catching `astroid.InferenceError` and ignoring `astroid.Uninferable`.
+   - Extend `handle_assignattr_type()` so it preserves the current `node.infer()` behavior and additionally merges inferred values from any associated PEP 484 annotation into `parent.instance_attrs_type[node.attrname]`.
+   - Extend `visit_assignname()` similarly for `AnnAssign` targets so `locals_type` gains annotation types while retaining normal assignment inference.
+   - Ensure annotation inference is performed independently of value inference: an annotation-only assignment may make `node.infer()` raise or return `Uninferable`, but its annotation should still be processed.
+   - Verify whether annotation-only `self.a: str` targets already appear in `ClassDef.instance_attrs`; if astroid omits them, add handling for `AnnAssign` targets of type `AssignAttr` in `visit_classdef()` or a `visit_annassign()` callback that updates the enclosing class's `instance_attrs_type`.
+
+2. Keep the existing formatting path in `pylint/pyreverse/diagrams.py`.
+   - Inferred annotation nodes such as `astroid.ClassDef` for builtins `str` flow through `class_names()` and produce the existing convention `a : str`. `astroid.Instance` is already unwrapped; constants/`None` and `Uninferable` are ignored. If the annotated type is a user class represented in the diagram, the existing convention suppresses the inline label and uses an association edge instead.
+   - No change is needed in `DotWriter.get_values()` or `VCGWriter.get_values()` because both consume `obj.attrs`. Method arguments are still rendered by name only; displaying method parameter annotations would be a separate change.
+
+3. Consider a small fallback only if exact labels for typing constructs are required.
+   - `annotation.infer()` is sufficient for simple names such as `str`, `int`, and user classes. For forward references or constructs such as `Optional[...]`/`List[...]`, inference may yield `Uninferable` or a typing object rather than a `ClassDef`. A helper in `pylint/pyreverse/utils.py` could derive a label from `astroid.Name`, `astroid.Attribute`, and `astroid.Subscript`, with a separate annotation-label map merged in `ClassDiagram.get_attrs()`. This is beyond the minimal fix for the reported example but avoids changing association inference.
+
+Focused regression tests to add:
+
+- In `tests/unittest_pyreverse_inspector.py`:
+  - A class with `def __init__(self, a: str = None): self.a = a` produces `instance_attrs_type["a"]` containing the inferred `builtins.str` class rather than only `Const.None`.
+  - A class with `self.a: str` (with and without a value) produces the same annotation type.
+  - An unannotated `self.b = None` remains unchanged and gains no type.
+  - Optionally, a class/module annotated assignment `x: int` is reflected in `locals_type`.
+- In diagram/writer-level tests:
+  - Build the diagram and assert `get_attrs()` contains `"a : str"` for both the annotated-parameter and `AnnAssign` cases.
+  - Assert existing tests such as `test_instance_attrs_resolution` and generated DOT/VCG expectations remain unchanged for unannotated fixtures.
+  - Optionally test a user-defined annotated class to verify either association extraction or the existing suppression convention, depending on whether annotation nodes are merged into `instance_attrs_type`.

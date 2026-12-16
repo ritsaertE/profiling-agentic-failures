@@ -1,0 +1,212 @@
+diff --git a/django/core/handlers/base.py b/django/core/handlers/base.py
+index 169df6b3cf..a50d8d88e6 100644
+--- a/django/core/handlers/base.py
++++ b/django/core/handlers/base.py
+@@ -9,6 +9,7 @@ from django.core.exceptions import ImproperlyConfigured, MiddlewareNotUsed
+ from django.core.signals import request_finished
+ from django.db import connections, transaction
+ from django.urls import get_resolver, set_urlconf
++from django.utils.asyncio import iscoroutinefunction
+ from django.utils.log import log_response
+ from django.utils.module_loading import import_string
+ 
+@@ -107,7 +108,7 @@ class BaseHandler:
+           - Asynchronous methods are left alone
+         """
+         if method_is_async is None:
+-            method_is_async = asyncio.iscoroutinefunction(method)
++            method_is_async = iscoroutinefunction(method)
+         if debug and not name:
+             name = name or 'method %s()' % method.__qualname__
+         if is_async:
+@@ -173,7 +174,7 @@ class BaseHandler:
+         if response is None:
+             wrapped_callback = self.make_view_atomic(callback)
+             # If it is an asynchronous view, run it in a subthread.
+-            if asyncio.iscoroutinefunction(wrapped_callback):
++            if iscoroutinefunction(wrapped_callback):
+                 wrapped_callback = async_to_sync(wrapped_callback)
+             try:
+                 response = wrapped_callback(request, *callback_args, **callback_kwargs)
+@@ -225,7 +226,7 @@ class BaseHandler:
+         if response is None:
+             wrapped_callback = self.make_view_atomic(callback)
+             # If it is a synchronous view, run it in a subthread
+-            if not asyncio.iscoroutinefunction(wrapped_callback):
++            if not iscoroutinefunction(wrapped_callback):
+                 wrapped_callback = sync_to_async(wrapped_callback, thread_sensitive=True)
+             try:
+                 response = await wrapped_callback(request, *callback_args, **callback_kwargs)
+@@ -255,7 +256,7 @@ class BaseHandler:
+                     )
+                 )
+             try:
+-                if asyncio.iscoroutinefunction(response.render):
++                if iscoroutinefunction(response.render):
+                     response = await response.render()
+                 else:
+                     response = await sync_to_async(response.render, thread_sensitive=True)()
+@@ -321,7 +322,7 @@ class BaseHandler:
+         non_atomic_requests = getattr(view, '_non_atomic_requests', set())
+         for db in connections.all():
+             if db.settings_dict['ATOMIC_REQUESTS'] and db.alias not in non_atomic_requests:
+-                if asyncio.iscoroutinefunction(view):
++                if iscoroutinefunction(view):
+                     raise RuntimeError(
+                         'You cannot use ATOMIC_REQUESTS with async views.'
+                     )
+diff --git a/django/core/handlers/exception.py b/django/core/handlers/exception.py
+index 98fb46083a..9da77be3ee 100644
+--- a/django/core/handlers/exception.py
++++ b/django/core/handlers/exception.py
+@@ -1,4 +1,3 @@
+-import asyncio
+ import logging
+ import sys
+ from functools import wraps
+@@ -14,6 +13,7 @@ from django.core.exceptions import (
+ from django.http import Http404
+ from django.http.multipartparser import MultiPartParserError
+ from django.urls import get_resolver, get_urlconf
++from django.utils.asyncio import iscoroutinefunction
+ from django.utils.log import log_response
+ from django.views import debug
+ 
+@@ -31,7 +31,7 @@ def convert_exception_to_response(get_response):
+     no middleware leaks an exception and that the next middleware in the stack
+     can rely on getting a response instead of an exception.
+     """
+-    if asyncio.iscoroutinefunction(get_response):
++    if iscoroutinefunction(get_response):
+         @wraps(get_response)
+         async def inner(request):
+             try:
+diff --git a/django/utils/asyncio.py b/django/utils/asyncio.py
+index 2405e3413e..9a9f75cb90 100644
+--- a/django/utils/asyncio.py
++++ b/django/utils/asyncio.py
+@@ -5,6 +5,20 @@ import os
+ from django.core.exceptions import SynchronousOnlyOperation
+ 
+ 
++def iscoroutinefunction(func):
++    """
++    Return True if func is a coroutine function, including callable objects
++    whose __call__() method is a coroutine function and functools.partial()
++    wrappers.
++    """
++    while isinstance(func, functools.partial):
++        func = func.func
++    if asyncio.iscoroutinefunction(func):
++        return True
++    call = getattr(func, '__call__', None)
++    return call is not None and asyncio.iscoroutinefunction(call)
++
++
+ def async_unsafe(message):
+     """
+     Decorator to mark functions as async-unsafe. Someone trying to access
+diff --git a/tests/asgi/tests.py b/tests/asgi/tests.py
+index 2ec493085e..7942a92d08 100644
+--- a/tests/asgi/tests.py
++++ b/tests/asgi/tests.py
+@@ -11,9 +11,11 @@ from django.contrib.staticfiles.handlers import ASGIStaticFilesHandler
+ from django.core.asgi import get_asgi_application
+ from django.core.signals import request_finished, request_started
+ from django.db import close_old_connections
++from django.http import HttpResponse
+ from django.test import (
+     AsyncRequestFactory, SimpleTestCase, modify_settings, override_settings,
+ )
++from django.utils.deprecation import MiddlewareMixin
+ from django.utils.http import http_date
+ 
+ from .urls import test_filename
+@@ -21,6 +23,16 @@ from .urls import test_filename
+ TEST_STATIC_ROOT = Path(__file__).parent / 'project' / 'static'
+ 
+ 
++class AsyncMiddleware(MiddlewareMixin):
++    response = None
++
++    async def process_response(self, request, response):
++        type(self).response = response
++        if isinstance(response, HttpResponse):
++            return response
++        return HttpResponse('Response was not an HttpResponse.')
++
++
+ @skipIf(sys.platform == 'win32' and (3, 8, 0) < sys.version_info < (3, 8, 1), 'https://bugs.python.org/issue38563')
+ @override_settings(ROOT_URLCONF='asgi.urls')
+ class ASGITest(SimpleTestCase):
+@@ -56,6 +68,21 @@ class ASGITest(SimpleTestCase):
+         self.assertEqual(response_body['type'], 'http.response.body')
+         self.assertEqual(response_body['body'], b'Hello World!')
+ 
++    @override_settings(MIDDLEWARE=['asgi.tests.AsyncMiddleware'])
++    async def test_middleware_mixin_async(self):
++        AsyncMiddleware.response = None
++        application = get_asgi_application()
++        scope = self.async_request_factory._base_scope(path='/')
++        communicator = ApplicationCommunicator(application, scope)
++        await communicator.send_input({'type': 'http.request'})
++        response_start = await communicator.receive_output()
++        self.assertEqual(response_start['type'], 'http.response.start')
++        self.assertEqual(response_start['status'], 200)
++        response_body = await communicator.receive_output()
++        self.assertEqual(response_body['type'], 'http.response.body')
++        self.assertIsInstance(AsyncMiddleware.response, HttpResponse)
++        self.assertEqual(response_body['body'], b'Hello World!')
++
+     async def test_file_response(self):
+         """
+         Makes sure that FileResponse works over ASGI.
+diff --git a/tests/async/tests.py b/tests/async/tests.py
+index 783fbdd080..ae3feaa048 100644
+--- a/tests/async/tests.py
++++ b/tests/async/tests.py
+@@ -6,8 +6,10 @@ from asgiref.sync import async_to_sync
+ 
+ from django.core.cache import DEFAULT_CACHE_ALIAS, caches
+ from django.core.exceptions import SynchronousOnlyOperation
++from django.http import HttpRequest, HttpResponse
+ from django.test import SimpleTestCase
+ from django.utils.asyncio import async_unsafe
++from django.utils.deprecation import MiddlewareMixin
+ 
+ from .models import SimpleModel
+ 
+@@ -61,3 +63,33 @@ class AsyncUnsafeTest(SimpleTestCase):
+             self.dangerous_method()
+         except SynchronousOnlyOperation:
+             self.fail('SynchronousOnlyOperation should not be raised.')
++
++
++@skipIf(sys.platform == 'win32' and (3, 8, 0) < sys.version_info < (3, 8, 1), 'https://bugs.python.org/issue38563')
++class MiddlewareMixinTest(SimpleTestCase):
++    async def test_async_process_response(self):
++        request = HttpRequest()
++        response = HttpResponse()
++        seen = []
++
++        async def get_response(request):
++            return response
++
++        class TestMiddleware(MiddlewareMixin):
++            def process_request(self, request):
++                seen.append(('process_request', request))
++
++            def process_response(self, request, response):
++                seen.append(('process_response', request, response))
++                return response
++
++        middleware = TestMiddleware(get_response)
++        returned_response = await middleware(request)
++        self.assertIs(returned_response, response)
++        self.assertEqual(
++            seen,
++            [
++                ('process_request', request),
++                ('process_response', request, response),
++            ],
++        )

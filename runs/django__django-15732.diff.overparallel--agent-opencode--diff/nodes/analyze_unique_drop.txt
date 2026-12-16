@@ -1,0 +1,56 @@
+Analysis:
+
+In `django/db/backends/base/schema.py`, `BaseDatabaseSchemaEditor.alter_unique_together()` computes removed entries as `olds.difference(news)` and for each calls:
+
+    self._delete_composed_index(
+        model, fields, {"unique": True}, self.sql_delete_unique
+    )
+
+That `constraint_kwargs` dictionary is then splatted into `_constraint_names()` inside `_delete_composed_index()`:
+
+    constraint_names = self._constraint_names(
+        model,
+        columns,
+        exclude=meta_constraint_names | meta_index_names,
+        **constraint_kwargs,
+    )
+
+In `_constraint_names()`, each filter is only applied when its argument is not `None`:
+
+    if unique is not None and infodict["unique"] != unique:
+        continue
+    if primary_key is not None and infodict["primary_key"] != primary_key:
+        continue
+
+Because `alter_unique_together()` passes only `{"unique": True}`, the `primary_key` argument stays `None`, so primary-key constraints are never excluded. On PostgreSQL, introspection reports the primary key both as `unique: True` and `primary_key: True`. With `unique_together = (('id',),)` on a primary-key column `id`, there are therefore two constraints whose columns are `['id']` and whose `unique` flag is `True`: the PK constraint and the redundant `_uniq` constraint. `_constraint_names()` returns both, and `_delete_composed_index()` refuses to proceed because `len(constraint_names) != 1`, raising:
+
+    ValueError: Found wrong number (2) of constraints for ...
+
+`AlterUniqueTogether.database_forwards()` simply calls `schema_editor.alter_unique_together(...)` with the old/new values, so it reaches the same path; it does not independently pass any primary-key filter.
+
+Contrast this with the unique-removal path in `_alter_field()`, which already does the correct thing:
+
+    constraint_names = self._constraint_names(
+        model,
+        [old_field.column],
+        unique=True,
+        primary_key=False,
+        exclude=meta_constraint_names,
+    )
+
+The exact call to change is in `alter_unique_together()`:
+
+    self._delete_composed_index(
+        model, fields, {"unique": True}, self.sql_delete_unique
+    )
+
+The minimal filtering change is to pass `primary_key=False` alongside `unique=True`:
+
+    self._delete_composed_index(
+        model,
+        fields,
+        {"unique": True, "primary_key": False},
+        self.sql_delete_unique,
+    )
+
+That lets `_constraint_names()` skip constraints with `infodict["primary_key"] == True` while keeping the redundant unique_together constraint (which is `unique: True` and `primary_key: False`), leaving exactly one name to pass to `_delete_constraint_sql()`. (No files were modified.)

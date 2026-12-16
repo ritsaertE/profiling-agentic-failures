@@ -1,0 +1,76 @@
+The fix handles duration-only arithmetic on backends without native duration fields by operating on the underlying microsecond integers instead of backend duration-interval formatting. The regression test reuses `Experiment.estimated_time` to cover addition/subtraction with a timedelta and arithmetic between two duration fields.
+
+```diff
+--- a/django/db/models/expressions.py
++++ b/django/db/models/expressions.py
+@@ -9,6 +9,7 @@
+ from django.db.models.constants import LOOKUP_SEP
+ from django.db.models.query_utils import Q
+ from django.utils.deconstruct import deconstructible
++from django.utils.duration import duration_microseconds
+ from django.utils.functional import cached_property
+ from django.utils.hashable import make_hashable
+ 
+@@ -345,5 +346,26 @@
+         return compiler.compile(side)
+ 
+     def as_sql(self, compiler, connection):
+         connection.ops.check_expression_support(self)
++        try:
++            output_field = self.output_field
++        except FieldError:
++            output_field = None
++        if (
++            not connection.features.has_native_duration_field and
++            output_field is not None and
++            output_field.get_internal_type() == 'DurationField'
++        ):
++            expressions = []
++            expression_params = []
++            for side in (self.lhs, self.rhs):
++                if isinstance(side, DurationValue):
++                    sql, params = '%s', [duration_microseconds(side.value)]
++                else:
++                    sql, params = compiler.compile(side)
++                expressions.append(sql)
++                expression_params.extend(params)
++            expression_wrapper = '(%s)'
++            sql = connection.ops.combine_expression(self.connector, expressions)
++            return expression_wrapper % sql, expression_params
+         expressions = []
+         expression_params = []
+         sql, params = self.compile(self.lhs, compiler, connection)
+--- a/tests/expressions/tests.py
++++ b/tests/expressions/tests.py
+@@ -1180,8 +1180,29 @@
+         queryset = Experiment.objects.annotate(shifted=ExpressionWrapper(
+             F('start') + Value(None, output_field=DurationField()),
+             output_field=DateTimeField(),
+         ))
+         self.assertIsNone(queryset.first().shifted)
+ 
++    def test_duration_expression_arithmetic(self):
++        delta = datetime.timedelta(days=1)
++        queryset = Experiment.objects.annotate(
++            add_delta=F('estimated_time') + delta,
++            subtract_delta=F('estimated_time') - delta,
++            double=F('estimated_time') + F('estimated_time'),
++            difference=F('estimated_time') - F('estimated_time'),
++        )
++        for experiment in queryset:
++            with self.subTest(name=experiment.name):
++                self.assertEqual(experiment.add_delta, experiment.estimated_time + delta)
++                self.assertEqual(experiment.subtract_delta, experiment.estimated_time - delta)
++                self.assertEqual(
++                    experiment.double,
++                    experiment.estimated_time + experiment.estimated_time,
++                )
++                self.assertEqual(
++                    experiment.difference,
++                    experiment.estimated_time - experiment.estimated_time,
++                )
++
+     @skipUnlessDBFeature('supports_temporal_subtraction')
+     def test_date_subtraction(self):
+         queryset = Experiment.objects.annotate(
+```

@@ -1,0 +1,76 @@
+--- a/django/db/models/expressions.py
++++ b/django/db/models/expressions.py
+@@ -585,7 +585,35 @@ class DurationExpression(CombinedExpression):
+         return compiler.compile(side)
+ 
++    def _is_duration_field(self, side):
++        try:
++            output = side.output_field
++        except FieldError:
++            return False
++        return output.get_internal_type() == 'DurationField'
++
+     def as_sql(self, compiler, connection):
+         connection.ops.check_expression_support(self)
++        if (
++            self.connector in (self.ADD, self.SUB) and
++            self._is_duration_field(self.lhs) and
++            self._is_duration_field(self.rhs)
++        ):
++            expressions = []
++            expression_params = []
++            for side in (self.lhs, self.rhs):
++                if isinstance(side, DurationValue):
++                    value = side.output_field.get_db_prep_value(
++                        side.value, connection=connection,
++                    )
++                    sql, params = '%s', [value]
++                else:
++                    sql, params = compiler.compile(side)
++                expressions.append(sql)
++                expression_params.extend(params)
++            # Both operands are stored as integer microseconds, so no
++            # duration-specific SQL syntax is required.
++            sql = connection.ops.combine_expression(self.connector, expressions)
++            return '(%s)' % sql, expression_params
+         expressions = []
+         expression_params = []
+         sql, params = self.compile(self.lhs, compiler, connection)
+--- a/django/db/backends/base/operations.py
++++ b/django/db/backends/base/operations.py
+@@ -552,7 +552,9 @@ class BaseDatabaseOperations:
+         return []
+ 
+     def convert_durationfield_value(self, value, expression, connection):
+         if value is not None:
++            if isinstance(value, datetime.timedelta):
++                return value
+             return datetime.timedelta(0, 0, value)
+ 
+     def check_expression_support(self, expression):
+--- a/tests/expressions/tests.py
++++ b/tests/expressions/tests.py
+@@ -1224,9 +1224,23 @@
+         queryset = Experiment.objects.annotate(shifted=ExpressionWrapper(
+             F('start') + Value(None, output_field=DurationField()),
+             output_field=DateTimeField(),
+         ))
+         self.assertIsNone(queryset.first().shifted)
+ 
++    def test_duration_expression_arithmetic(self):
++        delta = datetime.timedelta(hours=1, seconds=2, microseconds=3)
++        experiment = Experiment.objects.get(name='e3')
++        result = Experiment.objects.filter(pk=experiment.pk).annotate(
++            duration_add=F('estimated_time') + delta,
++            duration_sub=F('estimated_time') - delta,
++            duration_fields_add=F('estimated_time') + F('estimated_time'),
++            duration_fields_sub=F('estimated_time') - F('estimated_time'),
++        ).get()
++        self.assertEqual(result.duration_add, experiment.estimated_time + delta)
++        self.assertEqual(result.duration_sub, experiment.estimated_time - delta)
++        self.assertEqual(result.duration_fields_add, experiment.estimated_time * 2)
++        self.assertEqual(result.duration_fields_sub, datetime.timedelta())
++
+     @skipUnlessDBFeature('supports_temporal_subtraction')
+     def test_date_subtraction(self):
+         queryset = Experiment.objects.annotate(

@@ -1,0 +1,81 @@
+The duration branch was routing duration-only arithmetic through the same backend helpers used for date/time ± interval operations. On SQLite/MySQL, durations are stored as integer microseconds, so those helpers either formatted/returned the result incorrectly before the normal `DurationField` converter ran. I route duration ± duration arithmetic through ordinary numeric expression combination, compile `DurationValue` operands to integer microseconds, and make the duration converter idempotent for already-converted `timedelta` values.
+
+--- a/django/db/models/expressions.py
++++ b/django/db/models/expressions.py
+@@ -450,27 +450,61 @@ class DurationExpression(CombinedExpression):
+     def compile(self, side, compiler, connection):
+         if not isinstance(side, DurationValue):
+             try:
+                 output = side.output_field
+             except FieldError:
+                 pass
+             else:
+                 if output.get_internal_type() == 'DurationField':
+                     sql, params = compiler.compile(side)
+                     return connection.ops.format_for_duration_arithmetic(sql), params
+         return compiler.compile(side)
+ 
++    def _compile_duration_value(self, side, compiler, connection):
++        if isinstance(side, DurationValue):
++            value = side.output_field.get_db_prep_value(side.value, connection)
++            if value is None:
++                return 'NULL', []
++            return '%s', [value]
++        return compiler.compile(side)
++
+     def as_sql(self, compiler, connection):
+-        connection.ops.check_expression_support(self)
++        if connection.features.has_native_duration_field:
++            return super().as_sql(compiler, connection)
++        connection.ops.check_expression_support(self)
++        try:
++            lhs_output = self.lhs.output_field
++        except FieldError:
++            lhs_output = None
++        try:
++            rhs_output = self.rhs.output_field
++        except FieldError:
++            rhs_output = None
++        if (
++            self.connector in (self.ADD, self.SUB) and
++            lhs_output and rhs_output and
++            lhs_output.get_internal_type() == 'DurationField' and
++            rhs_output.get_internal_type() == 'DurationField'
++        ):
++            expressions = []
++            expression_params = []
++            sql, params = self._compile_duration_value(self.lhs, compiler, connection)
++            expressions.append(sql)
++            expression_params.extend(params)
++            sql, params = self._compile_duration_value(self.rhs, compiler, connection)
++            expressions.append(sql)
++            expression_params.extend(params)
++            sql = connection.ops.combine_expression(self.connector, expressions)
++            return '(%s)' % sql, expression_params
+         expressions = []
+         expression_params = []
+         sql, params = self.compile(self.lhs, compiler, connection)
+         expressions.append(sql)
+         expression_params.extend(params)
+         sql, params = self.compile(self.rhs, compiler, connection)
+         expressions.append(sql)
+         expression_params.extend(params)
+         # order of precedence
+         expression_wrapper = '(%s)'
+         sql = connection.ops.combine_duration_expression(self.connector, expressions)
+         return expression_wrapper % sql, expression_params
+--- a/django/db/backends/base/operations.py
++++ b/django/db/backends/base/operations.py
+@@ -561,9 +561,10 @@ class BaseDatabaseOperations:
+         """
+         return []
+ 
+     def convert_durationfield_value(self, value, expression, connection):
+-        if value is not None:
+-            return datetime.timedelta(0, 0, value)
++        if value is not None and not isinstance(value, datetime.timedelta):
++            value = datetime.timedelta(0, 0, value)
++        return value
+ 
+     def check_expression_support(self, expression):
+         """

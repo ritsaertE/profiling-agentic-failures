@@ -1,0 +1,203 @@
+Implemented type-hint resolution in `inspector.Linker` so annotated parameter assignments and direct annotated attributes contribute inferred class types to `locals_type` / `instance_attrs_type`, which are consumed consistently by diagrams and all writers. Existing inference is preserved for unannotated attributes, while annotation inference failures are handled safely.
+
+```diff
+--- a/pylint/pyreverse/inspector.py
++++ b/pylint/pyreverse/inspector.py
+@@ -79,6 +79,127 @@
+         raise astroid.exceptions.InferenceError()
+ 
+ 
++def _infer_annotation(annotation):
++    """Infer the nodes referenced by an annotation, ignoring failures."""
++    if annotation is None:
++        return []
++    inferred = []
++    try:
++        for node in annotation.infer():
++            if node is not astroid.Uninferable:
++                inferred.append(node)
++    except Exception:  # pylint: disable=broad-except
++        pass
++    return inferred
++
++
++def _add_annotation_types(values, annotation):
++    """Use annotation types in place of non-type inferred values."""
++    annotation_values = [
++        value
++        for value in _infer_annotation(annotation)
++        if isinstance(value, (astroid.ClassDef, astroid.Instance))
++    ]
++    if not annotation_values:
++        return values
++    values = {
++        value
++        for value in values
++        if isinstance(value, (astroid.ClassDef, astroid.Instance))
++    }
++    values.update(annotation_values)
++    return values
++
++
++def _argument_annotation(arg_node):
++    """Return the annotation node of a function argument if any."""
++    arguments = getattr(arg_node, "parent", None)
++    if not isinstance(arguments, astroid.Arguments):
++        frame = arg_node.frame()
++        arguments = frame.args if isinstance(frame, astroid.FunctionDef) else None
++    if arguments is None:
++        return None
++    annotation = getattr(arg_node, "annotation", None)
++    if annotation is not None:
++        return annotation
++    annotations = getattr(arguments, "annotations", None) or []
++    if not annotations:
++        return None
++    all_args = []
++    for attr in ("posonlyargs", "args", "kwonlyargs"):
++        all_args.extend(getattr(arguments, attr, None) or [])
++    candidates = []
++    if len(annotations) == len(all_args):
++        candidates.append(all_args)
++    else:
++        args = list(getattr(arguments, "args", None) or [])
++        kwonlyargs = list(getattr(arguments, "kwonlyargs", None) or [])
++        if len(annotations) == len(args) + len(kwonlyargs):
++            candidates.append(args + kwonlyargs)
++        elif len(annotations) == len(args):
++            candidates.append(args)
++    for args_list in candidates:
++        for arg, annotation in zip(args_list, annotations):
++            if arg is arg_node:
++                return annotation
++    return None
++
++
++def _get_annotation_for_name(node):
++    """Return the annotation node associated with a Name if any."""
++    if not isinstance(node, astroid.Name):
++        return None
++    try:
++        _scope, stmts = node.lookup(node.name)
++    except astroid.InferenceError:
++        stmts = ()
++    for stmt in stmts:
++        if not isinstance(stmt, astroid.AssignName):
++            continue
++        parent = getattr(stmt, "parent", None)
++        if isinstance(parent, astroid.AnnAssign):
++            annotation = getattr(parent, "annotation", None)
++            if annotation is not None:
++                return annotation
++        if isinstance(parent, astroid.Arguments):
++            return _argument_annotation(stmt)
++    frame = node.frame()
++    if isinstance(frame, astroid.FunctionDef):
++        for attr in ("posonlyargs", "args", "kwonlyargs"):
++            for arg in getattr(frame.args, attr, None) or []:
++                if arg.name == node.name:
++                    return _argument_annotation(arg)
++    return None
++
++
++def _get_annotation_for_assignname(node):
++    """Return the annotation node associated with an AssignName if any."""
++    parent = getattr(node, "parent", None)
++    if isinstance(parent, astroid.AnnAssign):
++        annotation = getattr(parent, "annotation", None)
++        if annotation is not None:
++            return annotation
++    frame = node.frame()
++    if isinstance(frame, astroid.FunctionDef):
++        for attr in ("posonlyargs", "args", "kwonlyargs"):
++            for arg in getattr(frame.args, attr, None) or []:
++                if arg is node:
++                    return _argument_annotation(arg)
++    return None
++
++
++def _get_annotation_for_assignattr(node):
++    """Return the annotation node associated with an AssignAttr if any."""
++    parent = getattr(node, "parent", None)
++    if isinstance(parent, astroid.AnnAssign):
++        return getattr(parent, "annotation", None)
++    if isinstance(parent, astroid.Assign):
++        value = getattr(parent, "value", None)
++        if isinstance(value, astroid.Name):
++            return _get_annotation_for_name(value)
++    return None
++
++
+ class IdGeneratorMixIn:
+     """Mixin adding the ability to generate integer uid."""
+ 
+@@ -228,37 +349,57 @@
+         else:
+             # the name has been defined as 'global' in the frame and belongs
+             # there.
+             frame = node.root()
+         try:
+             if not hasattr(frame, "locals_type"):
+                 # If the frame doesn't have a locals_type yet,
+                 # it means it wasn't yet visited. Visit it now
+                 # to add what's missing from it.
+                 if isinstance(frame, astroid.ClassDef):
+                     self.visit_classdef(frame)
+                 elif isinstance(frame, astroid.FunctionDef):
+                     self.visit_functiondef(frame)
+                 else:
+                     self.visit_module(frame)
+-
+-            current = frame.locals_type[node.name]
+-            values = set(node.infer())
+-            frame.locals_type[node.name] = list(set(current) | values)
+         except astroid.InferenceError:
+-            pass
++            return
++
++        current = frame.locals_type[node.name]
++        try:
++            values = set(node.infer())
++        except astroid.InferenceError:
++            values = set()
++        annotation = _get_annotation_for_assignname(node)
++        values = _add_annotation_types(values, annotation)
++        frame.locals_type[node.name] = list(set(current) | values)
++
++    def visit_annassign(self, node):
++        """visit an astroid.AnnAssign node
++
++        handle locals_type
++        """
++        target = getattr(node, "target", None)
++        if isinstance(target, astroid.AssignName):
++            self.visit_assignname(target)
+ 
+     @staticmethod
+     def handle_assignattr_type(node, parent):
+         """handle an astroid.assignattr node
+ 
+         handle instance_attrs_type
+         """
+-        try:
+-            values = set(node.infer())
+-            current = set(parent.instance_attrs_type[node.attrname])
+-            parent.instance_attrs_type[node.attrname] = list(current | values)
+-        except astroid.InferenceError:
+-            pass
++        try:
++            values = set(node.infer())
++            inferred = True
++        except astroid.InferenceError:
++            values = set()
++            inferred = False
++        annotation = _get_annotation_for_assignattr(node)
++        if annotation is not None:
++            values = _add_annotation_types(values, annotation)
++        if inferred or values:
++            current = set(parent.instance_attrs_type[node.attrname])
++            parent.instance_attrs_type[node.attrname] = list(current | values)
+ 
+     def visit_import(self, node):
+         """visit an astroid.Import node
+```

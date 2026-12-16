@@ -1,0 +1,36 @@
+The SQLite public alter_field() override does not bypass the base no-op gate. It repeats the same gate at its start:
+
+    if not self._field_should_be_altered(old_field, new_field):
+        return
+
+It then either enters its SQLite-specific rename handling or calls super().alter_field(). In both branches it eventually reaches BaseDatabaseSchemaEditor.alter_field(), which runs the same _field_should_be_altered() check again. Thus the public override does not skip or defeat the base predicate.
+
+The actual reason choices changes generate SQL is that the predicate itself does not classify choices as a non-database attribute. Field.deconstruct() includes choices in the reconstructed kwargs when choices differ, and choices is in equals_comparison. However, BaseDatabaseSchemaEditor._field_should_be_altered() pops only the attrs in non_database_attrs, and "choices" is absent from that list. Consequently:
+
+    old_field ... new_field with different choices
+    -> deconstruct() kwargs differ by choices
+    -> _field_should_be_altered() returns True
+
+Base alter_field() therefore does not return. It computes that the database types are unchanged and dispatches to self._alter_field(). On a normal backend, BaseDatabaseSchemaEditor._alter_field() has no condition triggered by a choices-only change, so it emits no SQL. On SQLite, method dispatch selects SQLite’s _alter_field() override. That override only special-cases a simple column rename; when columns are unchanged it unconditionally calls:
+
+    self._remake_table(model, alter_field=(old_field, new_field))
+
+That produces the CREATE TABLE/INSERT/DROP TABLE/RENAME sequence described in the problem. So the effective bypass is not the public alter_field() override bypassing the no-op check; it is SQLite’s _alter_field() physical override replacing the base _alter_field()’s selective, conditional operations with an unconditional table remake once the insufficient _field_should_be_altered() gate has returned True.
+
+No method rename is required to make table remaking go through _alter_field(): SQLite already routes physical alterations through its _alter_field() override, whose signature already matches the base hook:
+
+    def _alter_field(
+        self,
+        model,
+        old_field,
+        new_field,
+        old_type,
+        new_type,
+        old_db_params,
+        new_db_params,
+        strict=False,
+    ):
+
+The semantic fix is to make the gate reject choices-only changes, i.e. treat "choices" as a non-database attribute in the _field_should_be_altered() logic (or an equivalent field-level non_db_attrs mechanism). Then both the SQLite public alter_field() override and the base alter_field() return before _alter_field() or _remake_table() is reached.
+
+Simply renaming SQLite’s public alter_field() to _alter_field() would not be valid: SQLite already defines _alter_field(), so it would collide/overwrite that method, and the public signature (model, old_field, new_field, strict=False) is not compatible with the base _alter_field() hook. If the public override were ever consolidated away, its SQLite-specific rename handling would have to be merged into the existing _alter_field() override while retaining the full signature shown above; _remake_table() remains the table-rebuilding helper. That refactor is not needed for this bug and would not by itself suppress choices-only alterations; the missing choices exclusion in _field_should_be_altered() is the decisive issue.

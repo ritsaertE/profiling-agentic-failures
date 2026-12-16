@@ -1,0 +1,48 @@
+Diagnosis
+
+The cached attribute-docstring table is built by the Python source analyzer:
+
+- sphinx/pycode/parser.py: VariableCommentPicker.add_variable_comment() stores entries in comments[(basename, name)], where basename is ".".join(qualname[:-1]). get_qualname_for() makes this the enclosing class qualname for class attributes and, for attributes assigned as self.x inside __init__, the class qualname rather than "__init__".
+- sphinx/pycode/__init__.py: ModuleAnalyzer.analyze() converts comments into OrderedDict attr_docs[(scope, name)]; find_attr_docs() returns it.
+Thus a comment on Base.attr is keyed ("Base", "attr"), and module attributes use the empty scope ("", "name"). Nested classes use their dotted qualname, e.g. ("Outer.Inner", "attr").
+
+Lookup sites in sphinx/ext/autodoc/__init__.py use only the currently documented namespace:
+
+1. Documenter.filter_members():
+   namespace = ".".join(self.objpath) and the test (namespace, membername) in attr_docs.
+   For Derived this is ("Derived", "attr"), so ("Base", "attr") is not found. This affects both keep/skip decisions and isattr detection. With no :undoc-members: the inherited attribute is dropped; with :undoc-members: it survives but is treated as undocumented.
+
+2. Documenter.add_content():
+   key = (".".join(self.objpath[:-1]), self.objpath[-1]).
+   For an inherited attribute generated as Derived.attr this is ("Derived", "attr"), not ("Base", "attr"), so the cached comment is not emitted. The documenter then falls back to get_doc() on the attribute value, which can also produce an irrelevant value-class docstring.
+
+The member-enumeration path is sphinx/ext/autodoc/importer.py::get_class_members(), called by ClassDocumenter.get_object_members(). It also knows only the requested class namespace:
+- dir(Derived) yields inherited class attributes as ClassAttribute(None, name, value) with no docstring, because name is not in Derived.__dict__.
+- The analyzer block at the end only tests ns == ".".join(objpath) and only inserts when name not in members. It therefore neither searches base-class namespaces nor attaches a base comment to the already-present inherited class attribute.
+- ClassDocumenter.get_object_members() passes ClassAttribute.docstring into ObjectMember.docstring, but that field is empty for inherited members, so filter_members() still cannot keep them as documented.
+
+Inherited instance attributes extracted only by ModuleAnalyzer are indeed omitted. If Base.__init__ defines self.x with a "#:" comment and x is not annotated and is not a class attribute, x never appears in Derived's dir(), annotation loop, or __dict__. get_class_members() only appends analyzer-only entries for namespace == Derived, so Base's ("Base", "x") entry is never added to Derived's member list. Even for annotated inherited instance attributes, the annotation MRO loop may add an INSTANCEATTR member, but without attaching Base's cached docstring; it only works incidentally for uninitialized attributes when :undoc-members: lets the member through and UninitializedInstanceAttributeMixin.get_attribute_comment() is later invoked. That existing helper already demonstrates the needed MRO/module lookup pattern.
+
+Minimal compatible fix
+
+Add an internal MRO-aware attribute-doc lookup helper (or generalize the logic in UninitializedInstanceAttributeMixin.get_attribute_comment()):
+
+- Given a class or target object and attribute name, iterate sphinx.util.inspect.getmro() in subclass-to-base order.
+- For each cls, use cls.__module__ and cls.__qualname__ (falling back to the current objpath namespace for aliases), obtain ModuleAnalyzer.for_module(module), and test (cls.__qualname__, name) in analyzer.find_attr_docs().
+- Catch AttributeError/PycodeError and continue, like get_attribute_comment().
+- Keep the existing direct key lookup first so same-class behavior, aliases, module attributes, and nested classes remain compatible; then search base classes in MRO order and stop at the first match.
+
+Use that lookup in:
+
+- sphinx/ext/autodoc/__init__.py::Documenter.filter_members(), replacing the single (namespace, membername) test so inherited attribute comments drive keep/skip and isattr.
+- sphinx/ext/autodoc/__init__.py::Documenter.add_content(), replacing the single key test so generated member documenters and direct autoattribute directives for Derived.attr retrieve Base's comment and set no_docstring=True.
+- sphinx/ext/autodoc/importer.py::get_class_members(), walking the subject MRO and its class modules to (a) attach the nearest cached docstring to existing inherited ClassAttribute entries and (b) add missing analyzer-only members as ClassAttribute(cls, name, INSTANCEATTR, docstring) for inherited instance attributes. Preserve ClassAttribute.class_ so ClassDocumenter's existing m.class_ == self.object filter still excludes inherited members when :inherited-members: is absent. The same analyzer block in get_object_members() has the same direct-namespace limitation and can be aligned if that legacy path matters.
+
+This is signature-compatible and does not change module-level lookups or analyzer caching. Search must be subclass-first so a subclass comment wins over a base comment; only fall back to base namespaces when the direct key is absent.
+
+Best tests/fixtures
+
+- tests/test_ext_autodoc.py::test_autodoc_inherited_members (and test_autodoc_inherited_members_Base/_None) using target.inheritance.Derived/Base: add a Base class attribute documented with "#:" and assert it is present with :inherited-members: without :undoc-members:, and absent without :inherited-members:.
+- tests/test_ext_autodoc.py::test_autodoc_typed_inherited_instance_variables using target.typed_vars.Derived: add an unannotated Base.__init__ attribute documented only by a "#:" comment, and test without :undoc-members: so omission is visible.
+- tests/test_ext_autodoc_autoattribute.py: add a direct do_autodoc(app, "attribute", "target.inheritance.Derived.<attr>") case to exercise add_content()'s MRO lookup independently of class member filtering.
+- Fixture locations: the target package used by these tests under tests/roots/test-ext-autodoc/target/ (notably inheritance.py and typed_vars.py). The older tests/roots/test-root/autodoc_target.py Base/Derived/Class fixtures contain analogous "#:" attribute examples if adapting tests under the test-root fixture.

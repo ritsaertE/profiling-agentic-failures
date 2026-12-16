@@ -1,0 +1,130 @@
+diff --git a/django/db/backends/base/operations.py b/django/db/backends/base/operations.py
+--- a/django/db/backends/base/operations.py
++++ b/django/db/backends/base/operations.py
+@@ -561,9 +561,10 @@ class BaseDatabaseOperations:
+         """
+         return []
+ 
+     def convert_durationfield_value(self, value, expression, connection):
+-        if value is not None:
+-            return datetime.timedelta(0, 0, value)
++        if value is not None and not isinstance(value, datetime.timedelta):
++            value = datetime.timedelta(0, 0, value)
++        return value
+ 
+     def check_expression_support(self, expression):
+         """
+diff --git a/django/db/models/expressions.py b/django/db/models/expressions.py
+--- a/django/db/models/expressions.py
++++ b/django/db/models/expressions.py
+@@ -57,6 +57,6 @@ class Combinable:
+         if not hasattr(other, 'resolve_expression'):
+             # everything must be resolvable to an expression
+             if isinstance(other, datetime.timedelta):
+-                other = DurationValue(other, output_field=fields.DurationField())
++                other = Value(other, output_field=fields.DurationField())
+             else:
+                 other = Value(other)
+ 
+@@ -417,9 +417,12 @@ class CombinedExpression(SQLiteNumericMixin, Expression):
+             rhs_output = self.rhs.output_field
+         except FieldError:
+             rhs_output = None
+-        if (not connection.features.has_native_duration_field and
+-                ((lhs_output and lhs_output.get_internal_type() == 'DurationField') or
+-                 (rhs_output and rhs_output.get_internal_type() == 'DurationField'))):
++        lhs_is_duration = bool(lhs_output and lhs_output.get_internal_type() == 'DurationField')
++        rhs_is_duration = bool(rhs_output and rhs_output.get_internal_type() == 'DurationField')
++        if (
++            not connection.features.has_native_duration_field and
++            lhs_is_duration != rhs_is_duration
++        ):
+             return DurationExpression(self.lhs, self.connector, self.rhs).as_sql(compiler, connection)
+         if (lhs_output and rhs_output and self.connector == self.SUB and
+             lhs_output.get_internal_type() in {'DateField', 'DateTimeField', 'TimeField'} and
+@@ -450,26 +450,27 @@ class DurationExpression(CombinedExpression):
+     def compile(self, side, compiler, connection):
+-        if not isinstance(side, DurationValue):
+-            try:
+-                output = side.output_field
+-            except FieldError:
+-                pass
+-            else:
+-                if output.get_internal_type() == 'DurationField':
+-                    sql, params = compiler.compile(side)
+-                    return connection.ops.format_for_duration_arithmetic(sql), params
++        try:
++            output = side.output_field
++        except FieldError:
++            pass
++        else:
++            if output.get_internal_type() == 'DurationField':
++                sql, params = compiler.compile(side)
++                return connection.ops.format_for_duration_arithmetic(sql), params
+         return compiler.compile(side)
+ 
+     def as_sql(self, compiler, connection):
++        if connection.features.has_native_duration_field:
++            return super().as_sql(compiler, connection)
+         connection.ops.check_expression_support(self)
+         expressions = []
+         expression_params = []
+@@ -674,13 +674,5 @@ class Value(Expression):
+     def get_group_by_cols(self, alias=None):
+         return []
+ 
+ 
+-class DurationValue(Value):
+-    def as_sql(self, compiler, connection):
+-        connection.ops.check_expression_support(self)
+-        if connection.features.has_native_duration_field:
+-            return super().as_sql(compiler, connection)
+-        return connection.ops.date_interval_sql(self.value), []
+-
+-
+ class RawSQL(Expression):
+     def __init__(self, sql, params, output_field=None):
+diff --git a/tests/expressions/tests.py b/tests/expressions/tests.py
+--- a/tests/expressions/tests.py
++++ b/tests/expressions/tests.py
+@@ -1180,9 +1180,40 @@ class FTimeDeltaTests(TestCase):
+         queryset = Experiment.objects.annotate(shifted=ExpressionWrapper(
+             F('start') + Value(None, output_field=DurationField()),
+             output_field=DateTimeField(),
+         ))
+         self.assertIsNone(queryset.first().shifted)
+ 
++    def test_duration_expression_arithmetic(self):
++        delta = datetime.timedelta(days=1)
++        queryset = Experiment.objects.annotate(
++            add_delta=F('estimated_time') + delta,
++            subtract_delta=F('estimated_time') - delta,
++            add_delta_reversed=delta + F('estimated_time'),
++            double=F('estimated_time') + F('estimated_time'),
++            difference=F('estimated_time') - F('estimated_time'),
++        )
++        for experiment in queryset:
++            with self.subTest(name=experiment.name):
++                self.assertEqual(experiment.add_delta, experiment.estimated_time + delta)
++                self.assertEqual(experiment.subtract_delta, experiment.estimated_time - delta)
++                self.assertEqual(
++                    experiment.add_delta_reversed,
++                    delta + experiment.estimated_time,
++                )
++                self.assertEqual(
++                    experiment.double,
++                    experiment.estimated_time + experiment.estimated_time,
++                )
++                self.assertEqual(
++                    experiment.difference,
++                    experiment.estimated_time - experiment.estimated_time,
++                )
++        experiments = Experiment.objects.order_by('name')
++        self.assertSequenceEqual(
++            list(experiments.values_list('estimated_time', flat=True)),
++            [experiment.estimated_time for experiment in experiments],
++        )
++
+     @skipUnlessDBFeature('supports_temporal_subtraction')
+     def test_date_subtraction(self):
+         queryset = Experiment.objects.annotate(

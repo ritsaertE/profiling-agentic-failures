@@ -1,0 +1,244 @@
+Analysis and implementation specification
+
+No repository files were modified.
+
+1. Where the empty option is controlled
+
+The blank option for a model choice field is produced by django/forms/models.py:
+
+- ModelChoiceField.__init__ sets self.empty_label. Existing behavior removes it only when required is true and an initial value exists.
+- ModelChoiceIterator.__iter__ yields ("", self.field.empty_label) whenever self.field.empty_label is not None.
+- ModelChoiceIterator.__len__ and __bool__ also account for empty_label.
+- ModelChoiceField._set_queryset assigns self.widget.choices = self.choices.
+
+Therefore, removing the RadioSelect empty choice must be done by setting self.empty_label to None before the ModelChoiceField choices are consumed. Merely changing RadioSelect rendering would leave the empty option present, and changing Select behavior would break the idiomatic blank option on required <select> elements.
+
+2. Model field blank information
+
+ForeignKey.formfield must pass the model field's blank flag to ModelChoiceField. Currently it passes only form_class, queryset and to_field_name. ForeignKey.formfield does not itself know whether the form should be required, and ModelChoiceField needs the model blank value in addition to required so that:
+
+- ForeignKey(blank=False): required form field and RadioSelect -> no empty choice.
+- ForeignKey(blank=True): keep the empty choice.
+- A manually optional form field (required=False) for blank=False must also keep the empty choice.
+
+The existing model-to-form conversion sets required=not self.blank, but passing blank explicitly is still needed to distinguish a model field that permits blanks from a form field merely overridden as optional, and to preserve the desired blank=True behavior.
+
+3. Custom Meta widgets
+
+ModelFormMetaclass calls fields_for_model with Meta.widgets. In fields_for_model, the custom widget is placed in kwargs["widget"] before calling f.formfield(**kwargs). ForeignKey.formfield forwards kwargs to RelatedField/Field.formfield, which constructs ModelChoiceField with that widget. Field.__init__ resolves both widget classes and widget instances into self.widget.
+
+Consequently, the RadioSelect check must happen after Field.__init__ has run, using isinstance(self.widget, RadioSelect). This supports:
+
+- widgets = {'character': forms.RadioSelect}
+- widgets = {'character': forms.RadioSelect()}
+- subclasses of RadioSelect
+
+Checking the raw widget argument before Field.__init__ would miss a widget class such as RadioSelect because a class is not an instance of RadioSelect.
+
+4. Exact production changes
+
+django/forms/models.py:
+
+Import RadioSelect:
+
+    from django.forms.widgets import (
+        HiddenInput, MultipleHiddenInput, RadioSelect, SelectMultiple,
+    )
+
+Change ModelChoiceField.__init__ to accept blank=False, resolve the widget first through Field.__init__, and then determine empty_label:
+
+    def __init__(self, queryset, *, empty_label="---------",
+                 required=True, widget=None, label=None, initial=None,
+                 help_text='', to_field_name=None, limit_choices_to=None,
+                 blank=False, **kwargs):
+        # Call Field instead of ChoiceField __init__() because we don't need
+        # ChoiceField.__init__().
+        Field.__init__(
+            self, required=required, widget=widget, label=label,
+            initial=initial, help_text=help_text, **kwargs
+        )
+        if required and (
+            initial is not None or
+            (not blank and isinstance(self.widget, RadioSelect))
+        ):
+            self.empty_label = None
+        else:
+            self.empty_label = empty_label
+        self.queryset = queryset
+        self.limit_choices_to = limit_choices_to   # limit the queryset later.
+        self.to_field_name = to_field_name
+        self.blank = blank
+
+This preserves all existing cases:
+
+- required=True, initial=... -> no empty label, for any widget.
+- required=True, blank=False, RadioSelect -> no empty label.
+- required=True, blank=False, Select -> empty label retained.
+- required=False -> empty label retained.
+- blank=True -> empty label retained.
+
+django/db/models/fields/related.py:
+
+Pass the model field's blank flag from ForeignKey.formfield:
+
+    def formfield(self, *, using=None, **kwargs):
+        if isinstance(self.remote_field.model, str):
+            raise ValueError("Cannot create form field for %r yet, because "
+                             "its related model %r has not been loaded yet" %
+                             (self.name, self.remote_field.model))
+        return super().formfield(**{
+            'form_class': forms.ModelChoiceField,
+            'queryset': self.remote_field.model._default_manager.using(using),
+            'to_field_name': self.remote_field.field_name,
+            **kwargs,
+            'blank': self.blank,
+        })
+
+No changes are required in django/forms/widgets.py or django/forms/fields.py. In particular, RadioSelect itself should continue to render whatever choices it is given; the suppression belongs in ModelChoiceField, which has model blank/required context.
+
+5. Regression test cases
+
+Use the existing models in tests/model_forms/models.py:
+
+- Award.character: models.ForeignKey(Character, models.SET_NULL, blank=False, null=True)
+- Book.author: models.ForeignKey(Writer, models.SET_NULL, blank=True, null=True)
+
+These cover blank=False even when null=True, and blank=True.
+
+Suggested tests in tests/model_forms/test_modelchoicefield.py, or equivalently in tests/model_forms/tests.py near the existing Award test:
+
+a) Required RadioSelect for blank=False omits the empty choice and renders no checked radio:
+
+    class AwardForm(forms.ModelForm):
+        class Meta:
+            model = Award
+            fields = ['character']
+            widgets = {'character': forms.RadioSelect}
+
+    character = Character.objects.create(
+        username='user', last_action=datetime.datetime.today()
+    )
+    html = str(AwardForm()['character'])
+    self.assertNotIn('value=""', html)
+    self.assertNotIn('---------', html)
+    self.assertNotIn('checked', html)
+    self.assertIn('value="%s"' % character.pk, html)
+
+b) blank=True RadioSelect retains the empty choice:
+
+    class BookRadioForm(forms.ModelForm):
+        class Meta:
+            model = Book
+            fields = ['author']
+            widgets = {'author': forms.RadioSelect}
+
+    author = Writer.objects.create(name='Test writer')
+    html = str(BookRadioForm()['author'])
+    self.assertIn('value=""', html)
+    self.assertIn('---------', html)
+    self.assertIn('value="%s"' % author.pk, html)
+
+c) Required Select for blank=False retains its idiomatic empty option:
+
+    class AwardSelectForm(forms.ModelForm):
+        class Meta:
+            model = Award
+            fields = ['character']
+
+    Character.objects.create(
+        username='user', last_action=datetime.datetime.today()
+    )
+    self.assertIn(
+        '<option value="" selected>---------</option>',
+        str(AwardSelectForm()['character']),
+    )
+
+d) Direct ModelChoiceField cases:
+
+    self.assertIsNone(
+        forms.ModelChoiceField(
+            Category.objects.all(),
+            widget=forms.RadioSelect,
+        ).empty_label
+    )
+    self.assertEqual(
+        forms.ModelChoiceField(
+            Category.objects.all(),
+            widget=forms.RadioSelect,
+            required=False,
+        ).empty_label,
+        '---------',
+    )
+    self.assertEqual(
+        forms.ModelChoiceField(
+            Category.objects.all(),
+            widget=forms.RadioSelect,
+            blank=True,
+        ).empty_label,
+        '---------',
+    )
+    self.assertEqual(
+        forms.ModelChoiceField(
+            Category.objects.all(),
+            widget=forms.Select,
+        ).empty_label,
+        '---------',
+    )
+
+6. Unified source diff
+
+    diff --git a/django/db/models/fields/related.py b/django/db/models/fields/related.py
+    --- a/django/db/models/fields/related.py
+    +++ b/django/db/models/fields/related.py
+    @@ -1325,6 +1325,7 @@ class ForeignKey(ForeignObject):
+                 'queryset': self.remote_field.model._default_manager.using(using),
+                 'to_field_name': self.remote_field.field_name,
+                 **kwargs,
+    +            'blank': self.blank,
+             })
+
+    diff --git a/django/forms/models.py b/django/forms/models.py
+    --- a/django/forms/models.py
+    +++ b/django/forms/models.py
+    @@ -13,7 +13,9 @@ from django.forms.formsets import BaseFormSet, formset_factory
+     from django.forms.utils import ErrorList
+     from django.forms.widgets import (
+    -    HiddenInput, MultipleHiddenInput, SelectMultiple,
+    +    HiddenInput, MultipleHiddenInput, RadioSelect, SelectMultiple,
+     )
+     from django.utils.text import capfirst, get_text_list
+     from django.utils.translation import gettext, gettext_lazy as _
+    @@ -1212,16 +1214,27 @@ class ModelChoiceField(ChoiceField):
+         default_error_messages = {
+             'invalid_choice': _('Select a valid choice. That choice is not one of'
+                                 ' the available choices.'),
+         }
+         iterator = ModelChoiceIterator
+
+         def __init__(self, queryset, *, empty_label="---------",
+                      required=True, widget=None, label=None, initial=None,
+                      help_text='', to_field_name=None, limit_choices_to=None,
+    -                 **kwargs):
+    -        if required and (initial is not None):
+    -            self.empty_label = None
+    -        else:
+    -            self.empty_label = empty_label
+    -
+    +                 blank=False, **kwargs):
+             # Call Field instead of ChoiceField __init__() because we don't need
+             # ChoiceField.__init__().
+             Field.__init__(
+                 self, required=required, widget=widget, label=label,
+                 initial=initial, help_text=help_text, **kwargs
+             )
+    +        if required and (
+    +            initial is not None or
+    +            (not blank and isinstance(self.widget, RadioSelect))
+    +        ):
+    +            self.empty_label = None
+    +        else:
+    +            self.empty_label = empty_label
+             self.queryset = queryset
+             self.limit_choices_to = limit_choices_to   # limit the queryset later.
+             self.to_field_name = to_field_name
+    +        self.blank = blank
