@@ -176,6 +176,9 @@
   <label>Task <select id="fTask"></select></label>
   <span><span class="lbl">Topology</span> <span class="chips" id="fTopo"></span></span>
   <label><input type="checkbox" id="fMock"> include mock runs</label>
+  <label title="Only tasks where at least one sequential run is “Fixed” (all target tests pass, no other tests broken). All runs of those tasks stay visible. Counts only runs left by the mock and “diff” label filters."><input type="checkbox" id="fSeq"> sequential passed</label>
+  <label title="Only tasks that were run at least once with each of sequential, parallel and over-parallel, graded or not. Counts only runs left by the mock and “diff” label filters."><input type="checkbox" id="fAll3"> all three topologies run</label>
+  <button id="fDiff"></button>
   <span class="muted" id="fCount"></span>
 </div>
 <main id="main">
@@ -201,13 +204,12 @@
    Definitions: every label shown in the viewer is explained here, and the
    Glossary tab is generated from the same text.
    ===================================================================== */
-const TOPO_ORDER = ["sequential", "parallel", "cut25", "cut50", "cut75", "overparallel"];
+const TOPO_ORDER = ["sequential", "parallel", "overparallel"];
+// no longer used in this project: runs of these topologies are skipped everywhere except in the Raw data tab
+const DROPPED_TOPOS = new Set(["cut25", "cut50", "cut75"]);
 const TOPO = {
   sequential:   ["Sequential", "One subtask at a time, in an order that respects every planned dependency."],
   parallel:     ["Parallel", "Each subtask runs in the earliest step after all of its planned dependencies. This is the planner's own dependency graph run with as much parallelism as it allows. Note that a step starts only when the whole previous step has finished (see “Step”)."],
-  cut25:        ["Cut 25%", "25% of the dependency edges are removed (deterministically; the final subtask's edges are never cut), so some subtasks start before work they depend on has finished. The final subtask still waits for all others."],
-  cut50:        ["Cut 50%", "As Cut 25%, with half of the dependency edges removed."],
-  cut75:        ["Cut 75%", "As Cut 25%, with three quarters of the dependency edges removed."],
   overparallel: ["Over-parallel", "All subtasks except the final one start at the same time, ignoring every dependency. The final subtask waits for all others."],
 };
 const topoLabel = t => TOPO[t]?.[0] || t;
@@ -412,7 +414,7 @@ $("main").addEventListener("scroll", () => { if (Date.now() - (S.popAt || 0) > 3
 const S = {
   dir: null, root: null, files: {}, lastChange: null,
   tab: "overview",
-  f: { task: "all", topos: new Set(), mock: false },
+  f: { task: "all", topos: new Set(), mock: false, diffOnly: false, seqPassed: false, allTopos: false },
   runSort: { col: null, desc: false },
   open: new Set(),        // expanded run ids (Runs tab)
   openNodes: new Set(),   // expanded "run¦node" ids
@@ -441,13 +443,13 @@ function derive() {
   const N = S.files["nodes.csv"]?.data.rows || [];
   const T = S.files["tests.csv"]?.data.rows || [];
   const nodesBy = group(N, r => r.run), testsBy = group(T, r => r.run);
-  return R.map(r => {
+  return R.filter(r => !DROPPED_TOPOS.has(r.topology)).map(r => {
     const nodes = (nodesBy.get(r.run) || []).map(n => ({ ...n, issues: nodeIssues(n) }))
       .sort((a, b) => (num(a.wave) ?? 99) - (num(b.wave) ?? 99) || a.node.localeCompare(b.node));
     const allIssues = nodes.flatMap(n => n.issues);
     const tokens = (num(r.exec_input_tokens) || 0) + (num(r.exec_cache_read) || 0) + (num(r.exec_output_tokens) || 0);
     return {
-      r, run: r.run, task: r.task, topo: r.topology, mock: isTrue(r.mock),
+      r, run: r.run, task: r.task, topo: r.topology, label: r.planner_label || "", mock: isTrue(r.mock),
       // diff-format runs are shown with a "diff" tag, so they are not mistaken for the FILE-block run of the same topology
       tag: r.write_format === "diff" ? "diff" + (r.tag ? " " + r.tag : "") : r.tag,
       outcome: isTrue(r.graded) || r.mech_outcome ? r.mech_outcome : "",
@@ -463,9 +465,18 @@ function derive() {
     };
   });
 }
+// the plan label (planner_label), e.g. diff, diff2, diffrerun; not the "diff" tag, which is the write format
+const hasDiffLabel = x => x.label.toLowerCase().includes("diff");
 function filtered(runs) {
-  return runs.filter(x => (S.f.task === "all" || x.task === S.f.task)
-    && (!S.f.topos.size || S.f.topos.has(x.topo)) && (S.f.mock || !x.mock));
+  const pool = runs.filter(x => (S.f.mock || !x.mock) && (!S.f.diffOnly || hasDiffLabel(x)));
+  // these two select whole tasks, judged on the pool and not on the topology chips:
+  // otherwise choosing one topology would leave no task with all three
+  const seqPassed = new Set(pool.filter(x => x.topo === "sequential" && x.outcome === "resolved").map(x => x.task));
+  const ran = new Set(pool.map(x => x.task + "|" + x.topo));
+  return pool.filter(x => (S.f.task === "all" || x.task === S.f.task)
+    && (!S.f.topos.size || S.f.topos.has(x.topo))
+    && (!S.f.seqPassed || seqPassed.has(x.task))
+    && (!S.f.allTopos || TOPO_ORDER.every(t => ran.has(x.task + "|" + t))));
 }
 const byTaskTopo = (a, b) => a.task.localeCompare(b.task) || topoRank(a.topo) - topoRank(b.topo)
   || a.topo.localeCompare(b.topo) || (a.tag || "").localeCompare(b.tag || "", undefined, { numeric: true });
@@ -494,7 +505,7 @@ function render() {
   if (!has) { $("content").innerHTML = ""; return; }
   renderTabs(); renderFilters(runs);
   const fr = filtered(runs).sort(byTaskTopo);
-  $("fCount").textContent = `${fr.length} of ${runs.length} runs`;
+  $("fCount").textContent = `${fr.length} of ${runs.length} runs · ${new Set(fr.map(r => r.task)).size} tasks`;
   // Clearing #content collapses <main> and the browser clamps scrollTop to 0;
   // keep the position so expanding a row doesn't jump back to the top.
   const st = $("main").scrollTop;
@@ -527,10 +538,18 @@ function renderFilters(runs) {
   for (const t of topos)
     box.append(el("span", { class: "chip" + (S.f.topos.has(t) ? " on" : ""), title: TOPO[t]?.[1],
       onclick: () => { S.f.topos.has(t) ? S.f.topos.delete(t) : S.f.topos.add(t); render(); } }, topoLabel(t)));
-  $("fMock").checked = S.f.mock;
+  $("fMock").checked = S.f.mock; $("fSeq").checked = S.f.seqPassed; $("fAll3").checked = S.f.allTopos;
+  const others = runs.filter(r => (S.f.mock || !r.mock) && !hasDiffLabel(r));
+  const b = $("fDiff");
+  b.textContent = S.f.diffOnly ? `Show runs without “diff” label (${others.length})` : `Remove runs without “diff” label (${others.length})`;
+  b.title = "Looks at the plan label (planner_label). Only hides the runs in this viewer; no files are deleted. "
+    + `Labels without “diff”: ${[...new Set(others.map(r => r.label || "(none)"))].sort().join(", ") || "none"}.`;
 }
 $("fTask").onchange = e => { S.f.task = e.target.value; render(); };
 $("fMock").onchange = e => { S.f.mock = e.target.checked; render(); };
+$("fSeq").onchange = e => { S.f.seqPassed = e.target.checked; render(); };
+$("fAll3").onchange = e => { S.f.allTopos = e.target.checked; render(); };
+$("fDiff").onclick = () => { S.f.diffOnly = !S.f.diffOnly; render(); };
 
 function headerCell(id, opts = {}) {
   const [label, def] = COLDEF[id] || [id, ""];
@@ -813,7 +832,7 @@ function subtaskTable(r) {
   const t = el("table");
   t.append(el("thead", {}, el("tr", {},
     el("th", {}), el("th", { class: "num" }, "Step", info("Step", "In which wave of the schedule the subtask ran. Subtasks with the same step ran at the same time.")),
-    el("th", {}, "Subtask"), el("th", {}, "Waits for", info("Waits for", "The subtask's planned dependencies. In the Cut and Over-parallel topologies the schedule may ignore some of them.")),
+    el("th", {}, "Subtask"), el("th", {}, "Waits for", info("Waits for", "The subtask's planned dependencies. In the Over-parallel topology the schedule may ignore some of them.")),
     el("th", {}, "Status"), el("th", { class: "num" }, "Time"),
     el("th", { class: "num" }, "Output tokens", info("Output tokens", "Tokens the subtask generated (including hidden reasoning, for reasoning models).")),
     el("th", { class: "num" }, "All tokens", info("All tokens", "Input + cached input + output tokens of this subtask.")),
