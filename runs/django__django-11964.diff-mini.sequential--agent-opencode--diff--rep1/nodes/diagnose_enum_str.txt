@@ -1,0 +1,60 @@
+Root cause:
+
+`IntegerChoices` and `TextChoices` both inherit from `Choices`, which inherits from `enum.Enum`:
+
+    class Choices(enum.Enum, metaclass=ChoicesMeta): ...
+    class IntegerChoices(int, Choices): ...
+    class TextChoices(str, Choices): ...
+
+For these mixed-in enum classes, `enum.Enum.__str__` is the implementation resolved for enum members. In the affected Python versions, `Enum.__str__` returns the enum member identity, effectively:
+
+    "%s.%s" % (self.__class__.__name__, self._name_)
+
+so `str(YearInSchool.FRESHMAN)` produces `"YearInSchool.FRESHMAN"` rather than `"FR"`, and similarly for integer choices. The `str`/`int` mixins do not provide an earlier `__str__` that returns the raw value in this MRO, and `ChoicesMeta` does not override `__str__`.
+
+On a newly assigned model field, Django keeps the enum member object, so the getter returns the enum member itself. After a database round-trip, the field returns a plain `str` or `int`. The string representation therefore differs between an assigned instance and a retrieved instance.
+
+Exact fix:
+
+Add `__str__` to the base `Choices` class in `django/db/models/enums.py`:
+
+    class Choices(enum.Enum, metaclass=ChoicesMeta):
+        """Class for creating enumerated choices."""
+
+        def __str__(self):
+            return str(self.value)
+
+This fixes both subclasses because `Choices` appears before `enum.Enum` in the MRO of both `IntegerChoices` and `TextChoices`. It does not need to be added separately to `IntegerChoices` or `TextChoices`. For `Suit.DIAMOND`, `str(Suit.DIAMOND)` becomes `"1"`; for `YearInSchool.FRESHMAN`, it becomes `"FR"`. `repr(member)`, `.value`, `.label`, `.choices`, and containment are unaffected.
+
+Regression test insertion points:
+
+The most direct location is `tests/model_enums/tests.py`, in the existing `ChoicesTests` class.
+
+1. In `ChoicesTests.test_integerchoices`, add an assertion such as:
+
+       self.assertEqual(str(Suit.DIAMOND), '1')
+
+   This verifies that `IntegerChoices` uses the raw integer value rather than `"Suit.DIAMOND"`.
+
+2. In `ChoicesTests.test_textchoices`, add:
+
+       self.assertEqual(str(YearInSchool.FRESHMAN), 'FR')
+
+   This verifies that `TextChoices` uses the raw string value rather than `"YearInSchool.FRESHMAN"`.
+
+3. Alternatively, or additionally, add dedicated methods to `ChoicesTests`, for example:
+
+       def test_integerchoices_str(self):
+           self.assertEqual(str(Suit.DIAMOND), '1')
+
+       def test_textchoices_str(self):
+           self.assertEqual(str(YearInSchool.FRESHMAN), 'FR')
+
+   Dedicated methods make failures more clearly attributable to each subclass.
+
+4. For coverage of the base `Choices` behavior with a custom mixin, add a small assertion in `CustomChoicesTests`, e.g. a `test_str` method checking:
+
+       self.assertEqual(str(Separator.FS), str(Separator.FS.value))
+       self.assertEqual(str(Constants.PI), str(Constants.PI.value))
+
+5. The original reported symptom involves model fields. If an integration regression test is desired, add it alongside existing field tests such as `tests/model_fields/test_charfield.py` and `tests/model_fields/test_integerfield.py`, using models with `choices=TextChoices...choices` and `choices=IntegerChoices...choices`, and assert both freshly assigned and retrieved values have the same `str()` and same underlying value. The enum-level tests above are sufficient to catch the `__str__` defect directly.

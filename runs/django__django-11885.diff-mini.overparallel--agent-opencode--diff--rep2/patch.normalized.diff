@@ -1,0 +1,103 @@
+--- a/django/db/models/deletion.py
++++ b/django/db/models/deletion.py
+@@ -1,4 +1,4 @@
+-from collections import Counter
++from collections import Counter, OrderedDict
+ from itertools import chain
+ from operator import attrgetter
+ 
+@@ -423,11 +423,20 @@ def delete(self):
+                         sender=model, instance=obj, using=self.using
+                     )
+ 
+             # fast deletes
+-            for qs in self.fast_deletes:
+-                count = qs._raw_delete(using=self.using)
+-                deleted_counter[qs.model._meta.label] += count
++            fast_deletes = OrderedDict()
++            for qs in self.fast_deletes:
++                if hasattr(qs, '_meta'):
++                    qs = qs._meta.model._base_manager.using(self.using).filter(pk=qs.pk)
++                model = qs.model
++                if model in fast_deletes:
++                    fast_deletes[model] = fast_deletes[model] | qs
++                else:
++                    fast_deletes[model] = qs
++            for qs in fast_deletes.values():
++                count = qs._raw_delete(using=self.using)
++                deleted_counter[qs.model._meta.label] += count
+ 
+             # update fields
+             for model, instances_for_fieldvalues in self.field_updates.items():
+                 for (field, value), instances in instances_for_fieldvalues.items():
+                     query = sql.UpdateQuery(model)
+--- a/tests/delete/models.py
++++ b/tests/delete/models.py
+@@ -147,3 +147,16 @@
+     other_referrer = models.ForeignKey(
+         Referrer, models.CASCADE, to_field='unique_field', related_name='+'
+     )
++
++
++class FastDeletePerson(models.Model):
++    friends = models.ManyToManyField('self')
++
++
++class FastDeleteUser(models.Model):
++    pass
++
++
++class FastDeleteEntry(models.Model):
++    created_by = models.ForeignKey(FastDeleteUser, models.CASCADE)
++    updated_by = models.ForeignKey(FastDeleteUser, models.CASCADE)
+--- a/tests/delete/tests.py
++++ b/tests/delete/tests.py
+@@ -4,3 +4,4 @@
+ from django.db.models.deletion import Collector
+ from django.db.models.sql.constants import GET_ITERATOR_CHUNK_SIZE
+ from django.test import TestCase, skipIfDBFeature, skipUnlessDBFeature
++from django.test.utils import CaptureQueriesContext
+@@ -8,5 +9,6 @@
+ from .models import (
+-    MR, A, Avatar, Base, Child, HiddenUser, HiddenUserProfile, M, M2MFrom,
+-    M2MTo, MRNull, Origin, Parent, R, RChild, RChildChild, Referrer, S, T,
+-    User, create_a, get_default_r,
++    MR, A, Avatar, Base, Child, FastDeleteEntry, FastDeletePerson,
++    FastDeleteUser, HiddenUser, HiddenUserProfile, M, M2MFrom, M2MTo, MRNull,
++    Origin, Parent, R, RChild, RChildChild, Referrer, S, T, User, create_a,
++    get_default_r,
+ )
+@@ -529,8 +531,32 @@
+         collector = Collector(using='default')
+         self.assertTrue(collector.can_fast_delete(u))
+         u.delete()
+         self.assertIsNone(u.pk)
+-
++
++    def test_fast_delete_combined_relationships(self):
++        p1 = FastDeletePerson.objects.create()
++        p2 = FastDeletePerson.objects.create()
++        p1.friends.add(p2)
++        with CaptureQueriesContext(connection) as ctx:
++            p1.delete()
++        delete_queries = [
++            query['sql'] for query in ctx.captured_queries
++            if query['sql'].strip().upper().startswith('DELETE')
++        ]
++        self.assertEqual(len(delete_queries), 2)
++
++        u1 = FastDeleteUser.objects.create()
++        u2 = FastDeleteUser.objects.create()
++        FastDeleteEntry.objects.create(created_by=u1, updated_by=u2)
++        FastDeleteEntry.objects.create(created_by=u2, updated_by=u1)
++        with CaptureQueriesContext(connection) as ctx:
++            u1.delete()
++        delete_queries = [
++            query['sql'] for query in ctx.captured_queries
++            if query['sql'].strip().upper().startswith('DELETE')
++        ]
++        self.assertEqual(len(delete_queries), 2)
++
+     def test_fast_delete_joined_qs(self):
+         a = Avatar.objects.create(desc='a')
+         User.objects.create(avatar=a)

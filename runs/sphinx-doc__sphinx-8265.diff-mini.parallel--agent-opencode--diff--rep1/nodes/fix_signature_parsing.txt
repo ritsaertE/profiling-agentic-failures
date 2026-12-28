@@ -1,0 +1,157 @@
+I traced the path: autodoc/stringify produces `add_lines(lines, color=(1, 1, 1), ...)`, then `PyObject.handle_signature()` calls `_parse_arglist()`. That parser converts defaults through the AST unparser, which can lose the grouping parentheses around tuple defaults, yielding `color=1, 1, 1`. The fix below keeps the original top-level default text from the argument list, using a quote- and nesting-aware splitter so commas inside tuples/lists/dicts/strings are not treated as argument separators.
+
+```diff
+--- a/sphinx/domains/python.py
++++ b/sphinx/domains/python.py
+@@ -12,7 +12,7 @@ import sys
+ import typing
+ import warnings
+ from inspect import Parameter
+-from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Tuple
++from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
+ from typing import cast
+ 
+ from docutils import nodes
+@@ -183,13 +183,125 @@ def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Nod
+     except SyntaxError:
+         return [type_to_xref(annotation, env)]
+ 
+ 
++def _split_arglist(arglist: str) -> List[str]:
++    """Split an argument list at top-level commas."""
++    result = []  # type: List[str]
++    current = []  # type: List[str]
++    depth = 0
++    quote = None  # type: Optional[str]
++    i = 0
++    while i < len(arglist):
++        char = arglist[i]
++        if quote:
++            if char == '\\' and i + 1 < len(arglist):
++                current.append(char)
++                current.append(arglist[i + 1])
++                i += 2
++                continue
++            elif len(quote) == 3 and arglist.startswith(quote, i):
++                current.append(quote)
++                i += 3
++                quote = None
++                continue
++            elif len(quote) == 1 and char == quote:
++                current.append(char)
++                i += 1
++                quote = None
++                continue
++            else:
++                current.append(char)
++                i += 1
++                continue
++
++        if char in ('"', "'"):
++            if arglist.startswith(char * 3, i):
++                quote = char * 3
++                current.append(quote)
++                i += 3
++            else:
++                quote = char
++                current.append(char)
++                i += 1
++        elif char in '([{':
++            depth += 1
++            current.append(char)
++            i += 1
++        elif char in ')]}':
++            if depth > 0:
++                depth -= 1
++            current.append(char)
++            i += 1
++        elif char == ',' and depth == 0:
++            argument = ''.join(current).strip()
++            if argument:
++                result.append(argument)
++            current = []
++            i += 1
++        else:
++            current.append(char)
++            i += 1
++
++    argument = ''.join(current).strip()
++    if argument:
++        result.append(argument)
++
++    return result
++
++
++def _find_default(argument: str) -> Optional[str]:
++    """Extract the default value from an argument."""
++    depth = 0
++    quote = None  # type: Optional[str]
++    i = 0
++    while i < len(argument):
++        char = argument[i]
++        if quote:
++            if char == '\\' and i + 1 < len(argument):
++                i += 2
++                continue
++            elif len(quote) == 3 and argument.startswith(quote, i):
++                i += 3
++                quote = None
++                continue
++            elif len(quote) == 1 and char == quote:
++                i += 1
++                quote = None
++                continue
++            else:
++                i += 1
++                continue
++
++        if char in ('"', "'"):
++            if argument.startswith(char * 3, i):
++                quote = char * 3
++                i += 3
++            else:
++                quote = char
++                i += 1
++        elif char in '([{':
++            depth += 1
++            i += 1
++        elif char in ')]}':
++            if depth > 0:
++                depth -= 1
++            i += 1
++        elif char == '=' and depth == 0:
++            return argument[i + 1:].strip()
++        else:
++            i += 1
++
++    return None
++
++
+ def _parse_arglist(arglist: str, env: BuildEnvironment = None) -> addnodes.desc_parameterlist:
+     """Parse a list of arguments using AST parser"""
+     params = addnodes.desc_parameterlist(arglist)
+     sig = signature_from_str('(%s)' % arglist)
++    raw_args = [arg for arg in _split_arglist(arglist) if arg not in ('*', '/')]
++    if len(raw_args) == len(sig.parameters):
++        raw_defaults = [_find_default(arg) for arg in raw_args]
++    else:
++        raw_defaults = [None] * len(sig.parameters)
+     last_kind = None
+-    for param in sig.parameters.values():
++    for param_index, param in enumerate(sig.parameters.values()):
+         if param.kind != param.POSITIONAL_ONLY and last_kind == param.POSITIONAL_ONLY:
+             # PEP-570: Separator for Positional Only Parameter: /
+             params += addnodes.desc_parameter('', '', addnodes.desc_sig_operator('', '/'))
+@@ -218,6 +330,9 @@ def _parse_arglist(arglist: str, env: BuildEnvironment = None) -> addnodes.desc_
+                 node += nodes.Text(' ')
+             else:
+                 node += addnodes.desc_sig_operator('', '=')
++            default = raw_defaults[param_index]
++            if default is None:
++                default = param.default
+-            node += nodes.inline('', param.default, classes=['default_value'],
++            node += nodes.inline('', default, classes=['default_value'],
+                                  support_smartquotes=False)
+ 
+         params += node
+```

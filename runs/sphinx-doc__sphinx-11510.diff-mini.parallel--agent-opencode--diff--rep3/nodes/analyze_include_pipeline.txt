@@ -1,0 +1,51 @@
+1. Event registration
+
+Register 'include-read' in the core_events mapping in sphinx/events.py, alongside 'source-read', for example:
+
+    'include-read': 'relative path, parent docname, source text',
+
+This is the exact registration location. EventManager.__init__ copies core_events into its listeners registry, so no app.add_event() call is needed. The event is therefore a core Sphinx event, not an extension-added event.
+
+2. Current Include directive and wrapping strategy
+
+sphinx/directives/other.py currently defines Include(BaseInclude, SphinxDirective). It delegates docutils handling to BaseInclude.run(), after Sphinx converts the argument with env.relfn2path(), stores the absolute filename in self.arguments[0], and calls env.note_included(filename). The '<...>' branch delegates directly to docutils and bypasses Sphinx path resolution.
+
+For normal file inclusion, temporarily replace the module-level function docutils.parsers.rst.directives.misc.include_file. BaseInclude.run() looks up include_file in its own module globals, so patching that module attribute is what intercepts the actual read; patching a name in sphinx.directives.other would have no effect.
+
+The wrapper should call the saved original include_file with the same *args/**kwargs, preserving docutils encoding and option handling, then emit the event with a mutable list:
+
+    original = misc.include_file
+    def _include_file(*args, **kwargs):
+        content = original(*args, **kwargs)
+        source = [content]
+        env.events.emit('include-read', rel_filename, env.docname, source)
+        return source[0]
+    misc.include_file = _include_file
+
+Here rel_filename is the path relative to the source directory returned by env.relfn2path(), and env.docname is the parent document name. Using env.events.emit is equivalent to using app.emit because the event manager belongs to the Sphinx application. Returning source[0] allows handlers to replace or modify the included source before docutils parses it.
+
+3. Obtaining the environment
+
+Do not rely on self.env in Include.run(). Obtain the Sphinx environment from the active docutils document:
+
+    env = self.state_machine.document.settings.env
+
+Then use that env for relfn2path(), note_included(), docname, and event emission. This follows the active parser/state-machine context and avoids assumptions about attributes attached directly to the directive instance. Keep the existing '<...>' fast path before this processing unless support for docutils-standard includes is explicitly wanted; that branch has no Sphinx relative filename.
+
+4. Restoration
+
+Install the wrapper only around the BaseInclude.run() call and always restore the original function in a finally block:
+
+    misc.include_file = _include_file
+    try:
+        return super().run()
+    finally:
+        misc.include_file = original
+
+This prevents leakage into later directives or processed files, including when parsing raises an exception. Each nested include directive installs its own wrapper when parsed.
+
+Existing event-test conventions
+
+tests/test_events.py tests EventManager mechanics directly using a dummy app object, connects handlers with explicit priorities, emits events, and checks ordering/side effects. It also verifies that handler exceptions are converted to ExtensionError, that allowed_exceptions are passed through, and that pdb mode propagates the original exception.
+
+Integration tests use pytest.mark.sphinx with a test root, parse text through sphinx.testing.restructuredtext.parse(), and use assert_node for doctree assertions, as in tests/test_directive_other.py. An include-read test should therefore connect a handler, include a fixture file, assert the handler receives the relative path and parent docname, and assert that its mutated source appears in the parsed/built output.

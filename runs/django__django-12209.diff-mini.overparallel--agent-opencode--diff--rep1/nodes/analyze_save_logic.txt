@@ -1,0 +1,62 @@
+Implementation recommendation
+
+The regression is the unconditional “default primary key means INSERT” shortcut in `Model._save_table()`:
+
+    if (
+        not force_insert and
+        self._state.adding and
+        self._meta.pk.default and
+        self._meta.pk.default is not NOT_PROVIDED
+    ):
+        force_insert = True
+
+This runs even when `pk_set` is already `True` (explicit PK or a default evaluated during `__init__`). It therefore bypasses the normal UPDATE-then-INSERT fallback.
+
+The minimal behavioral fix is to remove this block, or equivalently restrict it to the case where the PK is still unset:
+
+    if (
+        not force_insert and
+        self._state.adding and
+        not pk_set and
+        self._meta.pk.default and
+        self._meta.pk.default is not NOT_PROVIDED
+    ):
+        force_insert = True
+
+Because the subsequent UPDATE is already guarded by `if pk_set and not force_insert:`, the added `not pk_set` makes the block effectively redundant; removing it is clearer. The resulting logic is:
+
+- `pk_set is True` and not `force_insert`: attempt UPDATE; if no row matched, INSERT.
+- `pk_set is False` (e.g. unset auto-increment PK): skip UPDATE and INSERT directly, avoiding an unnecessary existence check.
+- Non-new instances always attempt UPDATE when the PK is set.
+- Explicit default-PK values and default-generated values both attempt UPDATE first and then INSERT only when absent.
+
+Interactions:
+
+- `force_insert=True`: still suppresses UPDATE and inserts directly.
+- `force_update=True`: still requires a PK and raises if no row is updated; no INSERT fallback.
+- `update_fields`: still requires an existing row and raises if the update affects none.
+- `raw=True` / `loaddata`: now also follows UPDATE-then-INSERT instead of being forced to INSERT, so reloading fixtures with existing explicit PKs updates rather than raising an integrity error.
+
+This does give up the #29260 optimization for ordinary default-generated UUID PKs unless explicit-vs-default provenance is tracked separately during `Model.__init__`; that would not be a minimal condition change. If the optimization must be preserved, the PK field initialization would need to record whether the value came from a default rather than from an explicit argument.
+
+Test plan
+
+Best location: `tests/model_fields/test_uuid.py::TestAsPrimaryKey`, reusing `PrimaryKeyUUIDModel` from `tests/model_fields/models.py`.
+
+Add a regression such as:
+
+    def test_save_with_explicit_default_pk(self):
+        obj = PrimaryKeyUUIDModel.objects.create()
+        duplicate = PrimaryKeyUUIDModel(id=obj.id)
+        duplicate.save()
+        self.assertEqual(PrimaryKeyUUIDModel.objects.count(), 1)
+
+This fails with the current shortcut (second save is an INSERT and raises `IntegrityError`) and passes once UPDATE-then-INSERT is restored.
+
+Also cover:
+
+- A newly constructed default-PK object still inserts successfully (`test_creation`, `test_uuid_pk_on_save`).
+- `id=None` still receives a generated UUID and inserts (`test_uuid_pk_on_save`).
+- A raw/deserialized save with an existing PK updates rather than inserting; this can be tested by serializing a `PrimaryKeyUUIDModel`, deserializing it, calling `.save()`, or by loading the same fixture twice through `loaddata`.
+- If the test needs to verify that non-PK data is actually updated, add a small test model in `tests/model_fields/models.py` with a default UUID primary key and a normal field; otherwise `PrimaryKeyUUIDModel` is sufficient because the failure is the attempted duplicate INSERT.
+- Optionally retain a check that `force_insert=True` still forces an INSERT despite the PK being set.

@@ -1,0 +1,280 @@
+--- a/sphinx/domains/python.py
++++ b/sphinx/domains/python.py
+@@ -162,5 +162,170 @@
+     except SyntaxError:
+         return [type_to_xref(annotation, env)]
+ 
+ 
++def _split_arglist(arglist: str) -> List[str]:
++    """Split an argument list at top-level commas."""
++    args = []  # type: List[str]
++    current = []  # type: List[str]
++    stack = []  # type: List[str]
++    quote = None
++    triple = False
++    escaped = False
++    lambda_depth = 0
++    i = 0
++    while i < len(arglist):
++        char = arglist[i]
++        if quote:
++            current.append(char)
++            if escaped:
++                escaped = False
++                i += 1
++            elif char == '\\':
++                escaped = True
++                i += 1
++            elif char == quote:
++                if triple and arglist[i:i + 3] == quote * 3:
++                    current.append(arglist[i + 1:i + 3])
++                    quote = None
++                    triple = False
++                    i += 3
++                else:
++                    quote = None
++                    i += 1
++            else:
++                i += 1
++            continue
++
++        if char in '"\'':
++            if arglist[i:i + 3] == char * 3:
++                quote = char
++                triple = True
++                current.append(arglist[i:i + 3])
++                i += 3
++            else:
++                quote = char
++                triple = False
++                current.append(char)
++                i += 1
++            continue
++
++        if char.isalpha() or char == '_':
++            j = i + 1
++            while j < len(arglist) and (arglist[j].isalnum() or arglist[j] == '_'):
++                j += 1
++            word = arglist[i:j]
++            if word == 'lambda' and not stack:
++                lambda_depth += 1
++            current.append(word)
++            i = j
++            continue
++
++        if char in '([{':
++            stack.append(char)
++        elif char in ')]}':
++            if stack:
++                stack.pop()
++        elif char == ':' and not stack and lambda_depth:
++            lambda_depth -= 1
++        elif char == ',' and not stack and lambda_depth == 0:
++            args.append(''.join(current).strip())
++            current = []
++            i += 1
++            continue
++
++        current.append(char)
++        i += 1
++
++    args.append(''.join(current).strip())
++    return args
++
++
++def _find_default(arg: str) -> Any:
++    """Return the default value text of a single argument, if any."""
++    stack = []  # type: List[str]
++    quote = None
++    triple = False
++    escaped = False
++    i = 0
++    while i < len(arg):
++        char = arg[i]
++        if quote:
++            if escaped:
++                escaped = False
++            elif char == '\\':
++                escaped = True
++            elif char == quote:
++                if triple and arg[i:i + 3] == quote * 3:
++                    quote = None
++                    triple = False
++                    i += 2
++                else:
++                    quote = None
++            i += 1
++            continue
++
++        if char in '"\'':
++            if arg[i:i + 3] == char * 3:
++                quote = char
++                triple = True
++                i += 3
++                continue
++            quote = char
++            triple = False
++            i += 1
++            continue
++
++        if char in '([{':
++            stack.append(char)
++        elif char in ')]}':
++            if stack:
++                stack.pop()
++        elif char == '=' and not stack:
++            prev = arg[i - 1] if i else ''
++            nxt = arg[i + 1] if i + 1 < len(arg) else ''
++            if prev not in '<>!=:' and nxt != '=':
++                return arg[i + 1:].strip()
++        i += 1
++
++    return None
++
++
++def _extract_defaults(arglist: str) -> Dict[str, str]:
++    """Extract raw default values from an argument list."""
++    defaults = {}  # type: Dict[str, str]
++    for arg in _split_arglist(arglist):
++        if not arg or arg in ('/', '*'):
++            continue
++        matched = re.match(r'^\*{0,2}\s*(\w+)', arg)
++        if not matched:
++            continue
++        default = _find_default(arg)
++        if default is not None:
++            defaults[matched.group(1)] = default
++    return defaults
++
++
++def _has_tuple_default(default: str) -> bool:
++    """Check whether a default value expression contains a tuple literal."""
++    try:
++        tree = ast_parse(default)
++        return any(isinstance(node, ast.Tuple) for node in ast.walk(tree))
++    except (SyntaxError, ValueError):
++        return False
++
++
++def _is_parenthesized(expr: str) -> bool:
++    if expr.strip() == '()':
++        return True
++    elif expr.startswith('(') and expr.endswith(')'):
++        try:
++            ast_parse(expr[1:-1], 'eval')
++        except SyntaxError:
++            return False
++        else:
++            return True
++    else:
++        return False
++
++
+ def _parse_arglist(arglist: str, env: BuildEnvironment = None) -> addnodes.desc_parameterlist:
+@@ -168,5 +333,6 @@
+     params = addnodes.desc_parameterlist(arglist)
+     sig = signature_from_str('(%s)' % arglist)
++    raw_defaults = _extract_defaults(arglist)
+     last_kind = None
+     for param in sig.parameters.values():
+         if param.kind != param.POSITIONAL_ONLY and last_kind == param.POSITIONAL_ONLY:
+@@ -210,9 +376,27 @@
+         if param.default is not param.empty:
++            default = param.default
++            raw_default = raw_defaults.get(param.name)
++            if raw_default is not None and _has_tuple_default(raw_default):
++                default = raw_default
++
++            if isinstance(default, str):
++                if default == '':
++                    default = '()'
++                else:
++                    try:
++                        tree = ast_parse(default, 'eval')
++                    except SyntaxError:
++                        pass
++                    else:
++                        if isinstance(tree.body, ast.Tuple):
++                            if not _is_parenthesized(default):
++                                default = '(%s)' % default
+             if param.annotation is not param.empty:
+                 node += nodes.Text(' ')
+                 node += addnodes.desc_sig_operator('', '=')
+                 node += nodes.Text(' ')
+             else:
+                 node += addnodes.desc_sig_operator('', '=')
+-            node += nodes.inline('', param.default, classes=['default_value'],
++            node += nodes.inline('', default, classes=['default_value'],
+                                  support_smartquotes=False)
+--- a/tests/test_domain_py.py
++++ b/tests/test_domain_py.py
+@@ -779,3 +779,34 @@
+     assert_node(doctree, (addnodes.index, desc, addnodes.index, desc))
+     assert_node(doctree[0], addnodes.index, entries=[('single', 'f (built-in class)', 'f', '', None)])
+     assert_node(doctree[2], addnodes.index, entries=[])
++
++
++def test_pyfunction_signature_with_tuple_default(app):
++    text = (".. py:function:: add_lines(lines, color=(1, 1, 1), width=5, "
++            "label=None, name=None)")
++    doctree = restructuredtext.parse(app, text)
++    assert_node(doctree[1][0][1],
++                [desc_parameterlist, ([desc_parameter, desc_sig_name, "lines"],
++                                      [desc_parameter, ([desc_sig_name, "color"],
++                                                        [desc_sig_operator, "="],
++                                                        [nodes.inline, "(1, 1, 1)"])],
++                                      [desc_parameter, ([desc_sig_name, "width"],
++                                                        [desc_sig_operator, "="],
++                                                        [nodes.inline, "5"])],
++                                      [desc_parameter, ([desc_sig_name, "label"],
++                                                        [desc_sig_operator, "="],
++                                                        [nodes.inline, "None"])],
++                                      [desc_parameter, ([desc_sig_name, "name"],
++                                                        [desc_sig_operator, "="],
++                                                        [nodes.inline, "None"])])])
++    assert len(doctree[1][0][1]) == 5
++
++
++def test_pyfunction_signature_with_nested_default(app):
++    text = ".. py:function:: func(a=(1, (2, 3)))"
++    doctree = restructuredtext.parse(app, text)
++    assert_node(doctree[1][0][1],
++                [desc_parameterlist, desc_parameter, ([desc_sig_name, "a"],
++                                                      [desc_sig_operator, "="],
++                                                      [nodes.inline, "(1, (2, 3))"])])
++    assert len(doctree[1][0][1]) == 1
+--- /dev/null
++++ b/tests/roots/test-root/autodoc_tuple_default.py
+@@ -0,0 +1,2 @@
++def add_lines(lines, color=(1, 1, 1), width=5, label=None, name=None):
++    """Add lines."""
+--- a/tests/test_ext_autodoc.py
++++ b/tests/test_ext_autodoc.py
+@@ -26,5 +26,6 @@
+ from sphinx import addnodes
+ from sphinx.ext.autodoc import ModuleLevelDocumenter, ALL, Options
+ from sphinx.ext.autodoc.directive import DocumenterBridge, process_documenter_options
++from sphinx.testing import restructuredtext
+ from sphinx.testing.util import SphinxTestApp, Struct  # NOQA
+ from sphinx.util.docutils import LoggingReporter
+@@ -1532,7 +1533,20 @@
+         '   .. py:attribute:: Foo.__name',
+         '      :module: target.name_mangling',
+         '      :value: None',
+         '',
+         '      name of Foo',
+         '',
+     ]
++
++
++@pytest.mark.sphinx('html', testroot='root')
++def test_autodoc_tuple_default(app):
++    actual = do_autodoc(app, 'function', 'autodoc_tuple_default.add_lines')
++    doctree = restructuredtext.parse(app, '\n'.join(actual))
++
++    signatures = list(doctree.traverse(addnodes.desc_signature))
++    assert len(signatures) == 1
++    assert signatures[0].astext() == (
++        'autodoc_tuple_default.add_lines(lines, color=(1, 1, 1), width=5, '
++        'label=None, name=None)'
++    )

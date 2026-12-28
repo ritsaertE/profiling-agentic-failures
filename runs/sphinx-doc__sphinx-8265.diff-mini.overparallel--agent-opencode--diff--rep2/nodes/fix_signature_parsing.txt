@@ -1,0 +1,233 @@
+### Analysis
+
+Tracing `add_lines(...)`:
+
+1. `autodoc` formats the method signature from `inspect.signature()`.
+2. The resulting argument list is passed to `py:method`, i.e. `PyObject.handle_signature()`.
+3. `handle_signature()` calls `_parse_arglist()`.
+4. `_parse_arglist()` uses `signature_from_str()`, which converts the argument list through an AST and back into parameter default strings via `sphinx.util.inspect.signature_from_ast()`.
+5. Tuple defaults such as `(1, 1, 1)` can lose their grouping when unparsed, yielding `color=1, 1, 1`.
+6. The fallback `_pseudo_parse_arglist()` naively uses `arglist.split(',')`, so commas inside parenthesized, bracketed, braced, or quoted default values are incorrectly treated as parameter separators.
+
+The fix below:
+- Preserves parentheses around AST tuple defaults in `sphinx/util/inspect.py`.
+- Makes the fallback argument splitter aware of nesting and string literals in `sphinx/domains/python.py`.
+- Prevents expression brackets in list defaults from being mistaken for legacy optional-argument brackets.
+
+```diff
+--- a/sphinx/util/inspect.py
++++ b/sphinx/util/inspect.py
+@@ -685,6 +685,20 @@ def signature_from_str(signature: str) -> inspect.Signature:
+     return signature_from_ast(function)
+ 
+ 
++def _unparse_default(node: ast.AST) -> str:
++    """Unparse a default value, preserving tuple parentheses."""
++    default = ast_unparse(node)
++    if isinstance(node, ast.Tuple):
++        if not default.strip() and not node.elts:
++            return '()'
++
++        if _has_top_level_comma(default):
++            return '(%s)' % default
++
++    return default
++
++
+ def signature_from_ast(node: ast.FunctionDef) -> inspect.Signature:
+     """Create a Signature object from AST *node*."""
+     args = node.args
+@@ -709,7 +723,7 @@ def signature_from_ast(node: ast.FunctionDef) -> inspect.Signature:
+             if defaults[i] is Parameter.empty:
+                 default = Parameter.empty
+             else:
+-                default = ast_unparse(defaults[i])
++                default = _unparse_default(defaults[i])
+ 
+             annotation = ast_unparse(arg.annotation) or Parameter.empty
+             params.append(Parameter(arg.arg, Parameter.POSITIONAL_ONLY,
+@@ -720,7 +734,7 @@ def signature_from_ast(node: ast.FunctionDef) -> inspect.Signature:
+         if defaults[i + posonlyargs] is Parameter.empty:
+             default = Parameter.empty
+         else:
+-            default = ast_unparse(defaults[i + posonlyargs])
++            default = _unparse_default(defaults[i + posonlyargs])
+ 
+         annotation = ast_unparse(arg.annotation) or Parameter.empty
+         params.append(Parameter(arg.arg, Parameter.POSITIONAL_OR_KEYWORD,
+@@ -735,7 +749,12 @@ def signature_from_ast(node: ast.FunctionDef) -> inspect.Signature:
+                                 annotation=annotation))
+ 
+     for i, arg in enumerate(args.kwonlyargs):
+-        default = ast_unparse(args.kw_defaults[i]) or Parameter.empty
++        if args.kw_defaults[i] is None:
++            default = Parameter.empty
++        else:
++            default = _unparse_default(args.kw_defaults[i])
++
+         annotation = ast_unparse(arg.annotation) or Parameter.empty
+         params.append(Parameter(arg.arg, Parameter.KEYWORD_ONLY, default=default,
+                                 annotation=annotation))
+--- a/sphinx/domains/python.py
++++ b/sphinx/domains/python.py
+@@ -209,6 +209,94 @@ def _parse_arglist(arglist: str, env: BuildEnvironment = None) -> addnodes.desc_
+     return params
+ 
+ 
++def _has_top_level_comma(text: str) -> bool:
++    """Check whether *text* contains a top-level comma."""
++    stack = []  # type: List[str]
++    quote = None  # type: Optional[str]
++    i = 0
++    while i < len(text):
++        ch = text[i]
++        if quote:
++            if ch == '\\':
++                i += 2
++                continue
++            elif text.startswith(quote, i):
++                i += len(quote)
++                quote = None
++                continue
++        elif ch in ('"', "'"):
++            if text.startswith(ch * 3, i):
++                quote = ch * 3
++                i += 3
++            else:
++                quote = ch
++                i += 1
++            continue
++        elif ch in '([{':
++            stack.append(ch)
++        elif ch == ')':
++            if stack and stack[-1] == '(':
++                stack.pop()
++        elif ch == ']':
++            if stack and stack[-1] == '[':
++                stack.pop()
++        elif ch == '}':
++            if stack and stack[-1] == '{':
++                stack.pop()
++        elif ch == ',' and not stack:
++            return True
++
++        i += 1
++
++    return False
++
++
++def _split_arglist(arglist: str) -> Iterator[str]:
++    """Split an argument list on top-level commas only."""
++    stack = []  # type: List[str]
++    context = False
++    quote = None  # type: Optional[str]
++    start = 0
++    i = 0
++    while i < len(arglist):
++        ch = arglist[i]
++        if quote:
++            if ch == '\\':
++                i += 2
++                continue
++            elif arglist.startswith(quote, i):
++                i += len(quote)
++                quote = None
++                continue
++        elif ch in ('"', "'"):
++            if arglist.startswith(ch * 3, i):
++                quote = ch * 3
++                i += 3
++            else:
++                quote = ch
++                i += 1
++            continue
++        elif ch in '({':
++            stack.append(ch)
++        elif ch == '[':
++            if stack or context:
++                stack.append(ch)
++        elif ch == ')':
++            if stack and stack[-1] == '(':
++                stack.pop()
++        elif ch == ']':
++            if stack and stack[-1] == '[':
++                stack.pop()
++        elif ch == '}':
++            if stack and stack[-1] == '{':
++                stack.pop()
++        elif ch in (':', '=') and not stack:
++            context = True
++        elif ch == ',' and not stack:
++            yield arglist[start:i]
++            start = i + 1
++            context = False
++
++        i += 1
++
++    yield arglist[start:]
++
++
++def _square_bracket_balance(text: str) -> int:
++    """Count unmatched square brackets in *text*, ignoring quoted strings."""
++    balance = 0
++    quote = None  # type: Optional[str]
++    i = 0
++    while i < len(text):
++        ch = text[i]
++        if quote:
++            if ch == '\\':
++                i += 2
++                continue
++            elif text.startswith(quote, i):
++                i += len(quote)
++                quote = None
++                continue
++        elif ch in ('"', "'"):
++            if text.startswith(ch * 3, i):
++                quote = ch * 3
++                i += 3
++            else:
++                quote = ch
++                i += 1
++            continue
++        elif ch == '[':
++            balance += 1
++        elif ch == ']':
++            balance -= 1
++
++        i += 1
++
++    return balance
++
++
+ def _pseudo_parse_arglist(signode: desc_signature, arglist: str) -> None:
+     """"Parse" a list of arguments separated by commas.
+ 
+@@ -218,13 +306,14 @@ def _pseudo_parse_arglist(signode: desc_signature, arglist: str) -> None:
+     string literal (e.g. default argument value).
+     """
+     paramlist = addnodes.desc_parameterlist()
+     stack = [paramlist]  # type: List[Element]
+     try:
+-        for argument in arglist.split(','):
++        for argument in _split_arglist(arglist):
+             argument = argument.strip()
+             ends_open = ends_close = 0
+             while argument.startswith('['):
+                 stack.append(addnodes.desc_optional())
+                 stack[-2] += stack[-1]
+                 argument = argument[1:].strip()
+             while argument.startswith(']'):
+                 stack.pop()
+                 argument = argument[1:].strip()
+-            while argument.endswith(']') and not argument.endswith('[]'):
++            while (argument.endswith(']') and not argument.endswith('[]') and
++                   _square_bracket_balance(argument) < 0):
+                 ends_close += 1
+                 argument = argument[:-1].strip()
+             while argument.endswith('['):
+                 ends_open += 1
+                 argument = argument[:-1].strip()
+             if argument:
+                 stack[-1] += addnodes.desc_parameter(argument, argument)
+```

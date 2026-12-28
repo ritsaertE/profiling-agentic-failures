@@ -1,0 +1,223 @@
+diff --git a/sphinx/builders/linkcheck.py b/sphinx/builders/linkcheck.py
+--- a/sphinx/builders/linkcheck.py
++++ b/sphinx/builders/linkcheck.py
+@@ -9,11 +9,12 @@
+ """
+ 
+ import json
++import posixpath
+ import queue
+ import re
+ import socket
+ import threading
+ from html.parser import HTMLParser
+ from os import path
+ from typing import Any, Dict, List, Set, Tuple
+-from urllib.parse import unquote, urlparse
++from urllib.parse import unquote, urlparse, urlsplit
+ 
+ from docutils import nodes
+ from docutils.nodes import Node
+@@ -92,6 +93,7 @@
+         self.good = set()       # type: Set[str]
+         self.broken = {}        # type: Dict[str, str]
+         self.redirected = {}    # type: Dict[str, Tuple[str, int]]
++        self._anchors = {}      # type: Dict[str, Set[str]]
+         # set a timeout for non-responding servers
+         socket.setdefaulttimeout(5.0)
+         # create output file
+@@ -110,6 +112,148 @@
+             thread.start()
+             self.workers.append(thread)
+ 
++    def _get_anchors(self, docname: str, doctree: Node = None) -> Set[str]:
++        """Return the set of anchor IDs available in *docname*."""
++        if docname in self._anchors:
++            return self._anchors[docname]
++
++        if doctree is None:
++            try:
++                doctree = self.env.get_doctree(docname)
++            except Exception:
++                doctree = None
++
++        anchors = set()  # type: Set[str]
++        if doctree is not None:
++            for node in doctree.traverse(nodes.Element):
++                if 'ids' in node:
++                    anchors.update(node['ids'])
++
++        # Include labels registered in the standard domain.  These are not
++        # always represented directly on a node in the doctree.
++        try:
++            std = self.env.get_domain('std')
++        except Exception:
++            std = None
++        if std is not None:
++            for attr in ('labels', 'anonlabels'):
++                labels = getattr(std, attr, {})
++                if not isinstance(labels, dict):
++                    continue
++                for label, info in labels.items():
++                    if info and info[0] == docname:
++                        anchors.add(label)
++                        if len(info) > 1 and info[1]:
++                            anchors.add(info[1])
++
++        self._anchors[docname] = anchors
++        return anchors
++
++    def _docname_exists(self, docname: str) -> bool:
++        if not docname:
++            return False
++        if docname in self.env.found_docs:
++            return True
++
++        suffixes = self.config.source_suffix
++        if isinstance(suffixes, str):
++            suffixes = [suffixes]
++        else:
++            suffixes = list(suffixes)
++        if '.rst' not in suffixes:
++            suffixes.append('.rst')
++
++        for suffix in suffixes:
++            if path.isfile(path.join(self.srcdir, docname + suffix)):
++                return True
++        return False
++
++    def _resolve_docname(self, rel_path: str, trailing_slash: bool) -> str:
++        candidates = []  # type: List[str]
++        if rel_path:
++            candidates.append(rel_path)
++        if trailing_slash:
++            if rel_path:
++                candidates.insert(0, posixpath.join(rel_path, 'index'))
++            else:
++                candidates.append('index')
++                if self.config.master_doc not in candidates:
++                    candidates.append(self.config.master_doc)
++
++        for candidate in list(candidates):
++            lower = candidate.lower()
++            if lower.endswith('.html'):
++                stripped = candidate[:-5]
++            elif lower.endswith('.htm'):
++                stripped = candidate[:-4]
++            else:
++                continue
++            if stripped and stripped not in candidates:
++                candidates.append(stripped)
++
++        for candidate in candidates:
++            if candidate and self._docname_exists(candidate):
++                return candidate
++        return None
++
++    def _local_file_exists(self, docname: str, rel_path: str) -> bool:
++        if not rel_path:
++            return False
++
++        try:
++            source_path = self.env.doc2path(docname)
++        except Exception:
++            source_path = path.join(self.srcdir, docname)
++        source_dir = path.dirname(source_path)
++        if path.exists(path.join(source_dir, rel_path)):
++            return True
++        if path.exists(path.join(self.srcdir, rel_path)):
++            return True
++        return False
++
++    def _is_generated_target(self, rel_path: str) -> bool:
++        if not rel_path:
++            return False
++        for prefix in ('_downloads', '_images', '_sources', '_static', '_modules'):
++            if rel_path == prefix or rel_path.startswith(prefix + '/'):
++                return True
++        return False
++
++    def _is_local_uri(self, uri: str) -> bool:
++        if not uri:
++            return False
++        try:
++            parsed = urlsplit(uri)
++        except ValueError:
++            return False
++        return not parsed.scheme and not parsed.netloc
++
++    def _check_local_link(self, uri: str, docname: str,
++                          doctree: Node) -> Tuple[str, str, int]:
++        parsed = urlsplit(uri)
++        path_part = unquote(parsed.path)
++        fragment = unquote(parsed.fragment)
++        trailing_slash = path_part.endswith('/')
++
++        if path_part:
++            if path_part.startswith('/'):
++                rel_path = path_part.lstrip('/')
++            else:
++                rel_path = posixpath.join(posixpath.dirname(docname), path_part)
++            normalized_path = posixpath.normpath(rel_path)
++            if normalized_path == '.':
++                normalized_path = ''
++        else:
++            normalized_path = ''
++
++        if not path_part:
++            target_docname = docname
++        else:
++            target_docname = self._resolve_docname(normalized_path, trailing_slash)
++
++        if target_docname:
++            if fragment and self.app.config.linkcheck_anchors:
++                for rex in self.anchors_ignore:
++                    if rex.match(fragment):
++                        break
++                else:
++                    anchors = self._get_anchors(
++                        target_docname,
++                        doctree if target_docname == docname else None
++                    )
++                    if fragment not in anchors:
++                        return 'broken', __("Anchor '%s' not found") % fragment, 0
++            if not path_part and uri.startswith('#'):
++                return 'unchecked', '', 0
++            return 'local', '', 0
++
++        if self._is_generated_target(normalized_path):
++            return 'local', '', 0
++
++        if normalized_path and self._local_file_exists(docname, normalized_path):
++            return 'local', '', 0
++
++        return 'broken', __('local link not found'), 0
++
+     def check_thread(self) -> None:
+         kwargs = {
+             'allow_redirects': True,
+@@ -304,7 +446,13 @@
+             if 'refuri' not in refnode:
+                 continue
+             uri = refnode['refuri']
+             lineno = get_node_line(refnode)
+-            self.wqueue.put((uri, docname, lineno), False)
++            if self._is_local_uri(uri):
++                status, info, code = self._check_local_link(uri, docname, doctree)
++                if status == 'broken':
++                    self.broken[uri] = info
++                self.process_result((uri, docname, lineno, status, info, code))
++            else:
++                self.wqueue.put((uri, docname, lineno), False)
+             n += 1
+ 
+         # image nodes
+@@ -341,7 +489,7 @@
+             self.write_linkstat(linkstat)
+ 
+     def get_target_uri(self, docname: str, typ: str = None) -> str:
+-        return ''
++        return docname
+ 
+     def get_outdated_docs(self) -> Set[str]:
+         return self.env.found_docs

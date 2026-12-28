@@ -1,0 +1,48 @@
+Implementation recommendation:
+
+In `django/db/models/base.py`, `Model._save_table()` currently promotes `force_insert` whenever a new instance has a primary-key field default:
+
+    if (
+        not force_insert and
+        self._state.adding and
+        self._meta.pk.default and
+        self._meta.pk.default is not NOT_PROVIDED
+    ):
+        force_insert = True
+
+This is the ticket #29260 regression. It suppresses the normal `pk_set and not force_insert` UPDATE path even when the caller supplied an explicit PK, or when the PK just received its default through `get_pk_value_on_save()`. Consequently saving an object with an existing explicit PK goes directly to INSERT, and `raw=True` / `loaddata` can also try to INSERT a PK that already exists.
+
+Remove this promotion block (and the now-unused `NOT_PROVIDED` import if nothing else uses it). If expressed as an explicit condition, the skip should only apply when `not pk_set`; but that is already enforced by `if pk_set and not force_insert:`, so an additional `force_insert` assignment is unnecessary. Keep the existing UPDATE-then-INSERT fallback unchanged:
+
+    if pk_set and not force_insert:
+        ...
+        updated = self._do_update(...)
+    if not updated:
+        ... _do_insert(...)
+
+This preserves UPDATE-then-INSERT whenever the instance already has a PK or is not newly added, while a new instance with an unset auto-generated PK still skips `_do_update()` because `pk_set` is false.
+
+Do not fix this by only adding `not raw`: that would repair fixture reloading but leave ordinary explicit-PK saves broken.
+
+Interactions:
+
+* Explicit `force_insert=True` still forces INSERT and bypasses UPDATE.
+* `force_update=True` and `update_fields` with a PK now reach `_do_update()`; if no row matches they correctly raise `DatabaseError`. The old synthetic `force_insert` masked those checks.
+* `raw=True` saves used by deserialization/loaddata with an explicit PK now UPDATE first and INSERT only if absent, fixing repeated fixture loads.
+* Non-add instances (`_state.adding=False`) still go through UPDATE as before.
+* Unset AutoField PKs still go straight to INSERT with no existence check.
+
+Test plan:
+
+The best location is `tests/model_fields/test_uuid.py`, class `TestAsPrimaryKey`, using `PrimaryKeyUUIDModel` from `tests/model_fields/models.py`, which has `id = UUIDField(primary_key=True, default=uuid.uuid4)`.
+
+Add a regression test that:
+1. Creates an existing `PrimaryKeyUUIDModel`.
+2. Constructs a second instance with `id=existing.id` and calls `.save()` directly (not `objects.create()`, since `create()` passes `force_insert=True` and would mask the bug).
+3. Asserts saving succeeds and the row count remains one; ideally add a non-PK field to the test model or a dedicated adjacent model and assert its value was updated.
+
+Additional useful coverage:
+* Direct `PrimaryKeyUUIDModel().save()` still inserts once after the UPDATE misses.
+* `save_base(raw=True)` with an existing explicit/default PK updates rather than raising an IntegrityError, covering the loaddata path.
+* A nonexistent explicit PK with `force_update=True` or only `update_fields` raises `DatabaseError` instead of inserting.
+* Existing AutoField tests can be extended or inspected to confirm an unset auto-generated PK still produces only an INSERT.

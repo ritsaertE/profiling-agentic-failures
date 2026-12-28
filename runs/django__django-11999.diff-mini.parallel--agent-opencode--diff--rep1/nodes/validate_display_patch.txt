@@ -1,0 +1,42 @@
+Analysis of the applied change in django/db/models/fields/__init__.py:
+
+Applied hunk (in Field.contribute_to_class):
+
+        if self.choices is not None:
+            if 'get_%s_display' % self.name not in cls.__dict__:
+                setattr(cls, 'get_%s_display' % self.name,
+                        partialmethod(cls._get_FIELD_display, field=self))
+
+1) Explicit override detection (cls.__dict__)
+   - ModelBase.__new__ separates attributes without contribute_to_class (including a user-defined def get_foo_bar_display(self)) into new_attrs and installs them on the class via super_new before contributable field attributes are attached through add_to_class -> Field.contribute_to_class.
+   - Therefore, when contribute_to_class runs, an explicitly defined get_<name>_display is already present in cls.__dict__. The new guard prevents the unconditional setattr from overwriting it. This resolves the reported regression: FooBar.get_foo_bar_display() returns "something".
+   - self.name has already been finalized by set_attributes_from_name(), including the explicit name= kwarg case (e.g. RenamedField.modelname has self.name == "fieldname"), so the guard key matches the method name that would be generated (get_fieldname_display).
+   - Note: legacy condition `if self.choices is not None:` is retained, so fields with choices=() or iterator-converted empty choices still generate display methods (WhizDelayed, WhizIter, WhizIterEmpty behavior preserved), and fields with choices=None (Choiceful.no_choices) generate nothing.
+
+2) Inherited generated methods do not block subclass generation
+   - Abstract-base fields are deep-copied and re-attached to concrete subclasses via new_class.add_to_class -> contribute_to_class, and a concrete subclass may redefine the field with different choices (parent field is skipped when field.name is in field_names).
+   - Any get_<field>_display generated on the abstract parent lives in parent.__dict__, not in the child's cls.__dict__. Checking cls.__dict__ (rather than hasattr/getattr) means the inherited generated method does not block generation on the subclass, so the subclass gets a method bound to its own field (with its updated =redefined choices). Using hasattr() here would have incorrectly suppressed generation and left the child bound to the stale parent field's flatchoices.
+   - Multi-table/proxy models are not re-contributed and keep the inherited method, which is correct.
+
+3) setattr target and partialmethod arguments
+   - The setattr call itself is unchanged: target attribute remains `'get_%s_display' % self.name`, assigned on `cls`; the value remains `partialmethod(cls._get_FIELD_display, field=self)`.
+   - Model._get_FIELD_display(self, field) in django/db/models/base.py is unchanged and still reads getattr(self, field.attname) and maps through dict(field.flatchoices) with force_str(..., strings_only=True). The partialmethod still binds the instance via descriptor __get__ and passes field=..., so behavior is identical for all non-overridden cases (Whiz, WhizDelayed, WhizIter, WhizIterEmpty).
+
+4) Scope / unrelated edits
+   - Only the guard line and indentation changes are present; no modifications to imports (partialmethod is still used), base.py, models.py, or tests. The continuation line remains aligned under the setattr( opening parenthesis, consistent with the surrounding style.
+
+Defects found: none. Tests in tests/model_fields/tests.py (GetFieldDisplayTests, BasicFieldTests.test_field_name, etc.) remain compatible, and any new test defining a direct get_<field>_display override or a subclass redefining choices will behave correctly.
+
+The exact single-file hunk below is correct and suitable for the final deliverable:
+
+--- a/django/db/models/fields/__init__.py
++++ b/django/db/models/fields/__init__.py
+@@ -597,9 +597,10 @@ class Field(RegisterLookupMixin):
+             if not getattr(cls, self.attname, None):
+                 setattr(cls, self.attname, self.descriptor_class(self))
+         if self.choices is not None:
+-            setattr(cls, 'get_%s_display' % self.name,
+-                    partialmethod(cls._get_FIELD_display, field=self))
++            if 'get_%s_display' % self.name not in cls.__dict__:
++                setattr(cls, 'get_%s_display' % self.name,
++                        partialmethod(cls._get_FIELD_display, field=self))

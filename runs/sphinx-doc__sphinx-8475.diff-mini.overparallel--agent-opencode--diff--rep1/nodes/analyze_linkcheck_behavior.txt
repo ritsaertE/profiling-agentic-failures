@@ -1,0 +1,61 @@
+In sphinx/builders/linkcheck.py, the non-anchor HEAD path is:
+
+    try:
+        response = requests.head(req_url, allow_redirects=True,
+                                 config=self.app.config, auth=auth_info,
+                                 **kwargs)
+        response.raise_for_status()
+    except HTTPError:
+        # retry with GET request if that fails, some servers
+        # don't like HEAD requests.
+        response = requests.get(req_url, stream=True, config=self.app.config,
+                                auth=auth_info, **kwargs)
+        response.raise_for_status()
+
+Only HTTPError is imported from requests.exceptions. TooManyRedirects is raised directly by requests.head() while following redirects, before raise_for_status(), and is not a subclass of HTTPError. It therefore escapes this inner except block and is caught by the outer generic "except Exception as err", which reports the URL as broken.
+
+The precise minimal source change is two edits:
+
+    -from requests.exceptions import HTTPError
+    +from requests.exceptions import HTTPError, TooManyRedirects
+
+and:
+
+    -                    except HTTPError:
+    +                    except (HTTPError, TooManyRedirects):
+
+This keeps the existing GET fallback and Its response.raise_for_status() behavior unchanged. If the GET retry itself raises TooManyRedirects, it will still propagate to the outer generic exception handler and be reported as broken. HTTPError responses such as 401 and 503 continue through the existing outer HTTPError handling.
+
+Existing tests use local HTTP servers via http_server from tests.utils. In particular, make_redirect_handler and test_follows_redirects_on_GET model the HEAD-to-GET fallback: HEAD returns 405, GET redirects once, and the assertions check both output.txt and logged requests. They do not use external network access for those cases.
+
+A focused regression test can follow that pattern using the existing linkcheck-localserver test root:
+
+    @pytest.mark.sphinx('linkcheck', testroot='linkcheck-localserver', freshenv=True)
+    def test_fallback_to_get_on_too_many_redirects(app):
+        get_requests = []
+
+        class HeadRedirectLoopHandler(http.server.BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                # Always redirect to the same URL, producing TooManyRedirects
+                # after requests' redirect limit is reached.
+                self.send_response(302, "Found")
+                self.send_header("Location", "http://localhost:7777/")
+                self.end_headers()
+
+            def do_GET(self):
+                get_requests.append(self.path)
+                self.send_response(200, "OK")
+                self.end_headers()
+                self.wfile.write(b"ok\n")
+
+        with http_server(HeadRedirectLoopHandler):
+            app.builder.build_all()
+
+        assert get_requests == ['/']
+        assert (app.outdir / 'output.txt').read_text() == ''
+        with open(app.outdir / 'output.json') as fp:
+            content = json.load(fp)
+        assert content['status'] == 'working'
+        assert content['uri'] == 'http://localhost:7777/'
+
+Before the fix, HEAD follows the self-redirect until TooManyRedirects, the outer generic handler marks the link broken, no GET is made, get_requests remains empty, and output.txt contains a broken-link entry. After the fix, TooManyRedirects from HEAD enters the GET fallback, GET succeeds, and the link is recorded as working.

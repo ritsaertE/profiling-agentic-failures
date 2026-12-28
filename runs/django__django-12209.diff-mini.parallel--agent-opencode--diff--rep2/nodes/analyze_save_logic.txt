@@ -1,0 +1,34 @@
+In django/db/models/base.py, Model._save_table() contains the Django 3.0 regression:
+
+    if (
+        not force_insert and
+        self._state.adding and
+        self._meta.pk.default and
+        self._meta.pk.default is not NOT_PROVIDED
+    ):
+        force_insert = True
+
+This coercion is wrong because it fires even when pk_set is already True, including explicit primary-key values and UUID defaults generated during __init__. It prevents the normal UPDATE-then-INSERT fallback.
+
+Recommended minimal fix: remove this block and let the existing gate
+
+    if pk_set and not force_insert:
+
+alone decide whether to try _do_update(). If it updates zero rows, the existing "if not updated" path performs the INSERT. Remove NOT_PROVIDED from the django.db.models import if it becomes unused.
+
+Why this satisfies the requirements:
+- pk_set False (new object with an unset auto-generated PK): the UPDATE block is skipped, so no unnecessary existence check occurs.
+- pk_set True (explicit PK, default-generated PK such as UUIDField(default=uuid4), or a non-adding instance): _do_update() is attempted first, followed by INSERT only when no row was updated.
+- force_insert=True still skips UPDATE, preserving explicit force-insert behavior.
+- force_update/update_fields still enter the update path when a PK exists and still raise DatabaseError if no row is updated; without a PK, the existing ValueError remains.
+- raw saves (save_base(raw=True), including loaddata) are restored to UPDATE existing rows and INSERT missing rows instead of always forcing INSERT, so loading a fixture twice updates rather than failing on duplicate PKs.
+
+Test plan: Add a regression test in tests/model_fields/test_uuid.py, class TestAsPrimaryKey, since PrimaryKeyUUIDModel already has a UUID primary key with a default. For example:
+
+    def test_save_with_explicit_pk(self):
+        obj = PrimaryKeyUUIDModel.objects.create()
+        duplicate = PrimaryKeyUUIDModel(id=obj.pk)
+        duplicate.save()
+        self.assertEqual(PrimaryKeyUUIDModel.objects.count(), 1)
+
+Without the fix, the second save takes force_insert=True and raises IntegrityError. With the fix, _do_update() succeeds against the existing row and no second row is inserted. Existing tests such as test_creation and test_uuid_pk_on_save continue to cover INSERT of a new default-generated PK. Also run the force_insert_update, fixtures/loaddata, and model_fields test suites to verify force_insert, force_update, update_fields, and raw-save behavior remain intact.

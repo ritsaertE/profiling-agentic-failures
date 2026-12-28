@@ -1,0 +1,89 @@
+The defect is in the candidate ordering in `PythonDomain.find_obj()`, amplified by the role/type filtering and by the ambiguous suffix-match fallback.
+
+1. How the xref is built
+
+- `PyXRefMixin.make_xref()` (used by `PyField`, `PyGroupedField`, and `PyTypedField`) sets `refspecific=True` and copies `py:module` and `py:class` from `env.ref_context`. This is used for doc fields such as the variable fields (`:var:`, `:ivar:`, `:cvar:`), whose `rolename` is `'obj'`.
+- `PyXRefRole.process_link()` copies `py:module` and `py:class`, but sets `refspecific=True` only when the target begins with `.`. A normal `:obj:` or `:attr:` reference therefore uses `searchmode == 0`.
+- `resolve_xref()` computes `searchmode = 1 if node.hasattr('refspecific') else 0` and calls `find_obj(..., type, searchmode)`. It also retries `type == 'attr'` as `'meth'`. If `find_obj()` returns several matches, `resolve_xref()` logs an ambiguity warning but still uses `matches[0]`.
+
+2. The exact bad branches
+
+The clearest responsible branch is the `searchmode == 0` exact-match chain:
+
+```python
+if name in self.objects:
+    newname = name
+elif type == 'mod':
+    return []
+elif classname and classname + '.' + name in self.objects:
+    newname = classname + '.' + name
+elif modname and modname + '.' + name in self.objects:
+    newname = modname + '.' + name
+elif modname and classname and \
+        modname + '.' + classname + '.' + name in self.objects:
+    newname = modname + '.' + classname + '.' + name
+```
+
+The most specific contextual name, `modname + '.' + classname + '.' + name`, is checked last. Consequently, inside `pkg.mod` class `C`, a reference to `limit` resolves to the module-level `pkg.mod.limit` before the class attribute `pkg.mod.C.limit`. A bare `limit` can also shadow the contextual object. Since this branch explicitly does not filter by object type, a generic `obj` reference, and even an `attr` reference, can be captured by a module data object, function, or other unrelated object of the same short name. This directly produces the reported module/global collision, including for generic `obj` references without a leading dot.
+
+The `searchmode == 1` chain is better only in the case where both `modname` and `classname` are present:
+
+```python
+if modname and classname:
+    fullname = modname + '.' + classname + '.' + name
+    ...
+if not newname:
+    if modname and modname + '.' + name in self.objects and ...:
+        newname = modname + '.' + name
+    elif name in self.objects and ...:
+        newname = name
+    else:
+        searchname = '.' + name
+        matches = [... oname.endswith(searchname) ...]
+```
+
+It has no direct `classname + '.' + name` candidate. Thus when the class context is itself fully qualified and `modname` is absent, an existing in-context `pkg.mod.C.limit` is missed; a bare global `limit` can win first, and otherwise the suffix search may return attributes of unrelated classes across packages. In the suffix branch, there is no shortest-name preference: matches are collected in dictionary insertion order, an ambiguity warning is emitted if there is more than one, and `resolve_xref()` still links the first one. That explains the reported seemingly random cross-package links.
+
+Type filtering does not save the generic case. In `searchmode == 1`, `objtypes = self.objtypes_for_role(type)` filters candidates, but for `type == 'obj'` every Python object type is accepted because all object types list `'obj'` among their roles. In `searchmode == 0`, type filtering is intentionally absent. The `attr` to `meth` retry in `resolve_xref()` can also produce a same-named method link when the attribute target is not found.
+
+3. Minimal behavior-preserving fix
+
+Keep the exact-match and fuzzy behavior, but check exact names in specificity order and add the missing class-only candidate. In both search modes the contextual candidates should be tried before module-level and bare names:
+
+1. `modname + '.' + classname + '.' + name`
+2. `classname + '.' + name`
+3. `modname + '.' + name`
+4. `name`
+
+In `searchmode == 1`, retain the `objtypes` filter on each candidate, then perform the existing suffix/fuzzy search only if all exact candidates failed. In `searchmode == 0`, retain the type-agnostic exact behavior and preserve the special `type == 'mod'` handling; the important part is that the contextual module+class name is no longer placed after `modname + '.' + name` or the bare name. Do not introduce a shortest-name or first-match rule as the primary resolution; the exact contextual match must be selected before any fuzzy match. Fuzzy matches should remain a last-resort fallback (and the existing ambiguity warning/first-match behavior can remain unchanged if minimality is required).
+
+4. Concrete regression scenarios
+
+Module plus class context, generic `obj`:
+
+```rst
+.. py:module:: pkg.mod
+
+.. py:data:: limit
+
+.. py:class:: C
+
+   .. py:attribute:: limit
+
+   .. obj:: limit
+```
+
+The object table contains `pkg.mod.limit` and `pkg.mod.C.limit`. The `:obj:` reference inside `C` has `py:module='pkg.mod'`, `py:class='C'`, and normally `searchmode == 0`. The old code checks `pkg.mod.limit` before `pkg.mod.C.limit` and links the data object. The fixed code must return `pkg.mod.C.limit`.
+
+Class-only/full-class context with a refspecific generic `obj` xref, as produced for an `:ivar:` field:
+
+```rst
+.. py:class:: pkg.mod.C
+
+   .. py:attribute:: limit
+   .. obj:: .limit
+```
+
+Here `modname` is absent and `classname` is `pkg.mod.C`; with `refspecific=True` the old code never checks `pkg.mod.C.limit` directly, can choose a bare `limit`, and otherwise enters the suffix search where `pkg.mod.C.limit` competes with every other object ending in `.limit`. The fixed code must check `classname + '.' + name` and return the in-context attribute before any bare/global object or suffix match.
+
+A final ambiguity scenario is two unrelated classes, `pkg.a.A.limit` and `pkg.b.B.limit`, referenced from a context with no exact local target. The old suffix search collects both in insertion order, warns, and still links `matches[0]`. This is not a shortest-name algorithm; it is an insertion-order fallback after the exact contextual lookup has been missed or misordered.

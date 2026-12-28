@@ -1,0 +1,83 @@
+Current behavior of `EnumSerializer` (django/db/migrations/serializer.py):
+
+- `Serializer._registry` maps `enum.Enum` to `EnumSerializer`, but `models.Choices` is registered before `enum.Enum`. Therefore:
+  - `models.TextChoices`, `models.IntegerChoices`, and other `models.Choices` members are handled by `ChoicesSerializer`, which serializes only their underlying primitive value.
+  - Ordinary `enum.Enum`, `enum.IntEnum`, and similar enum members are handled by `EnumSerializer`.
+- `EnumSerializer.serialize()` currently does:
+  1. Gets `enum_class = self.value.__class__` and `module = enum_class.__module__`.
+  2. Calls `serializer_factory(self.value.value)` on the enum member’s *value*.
+  3. Merges the value serializer’s imports with `{'import %s' % module}`.
+  4. Formats the result as `module.EnumClass(<serialized-value>)`.
+- Thus `TextEnum.A` with value `'a-value'` becomes `migrations.test_writer.TextEnum('a-value')`, and an enum whose value is `gettext_lazy(...)` evaluates that lazy string during serialization and writes the current translation into the migration. This is the source of the reported failure.
+- Existing tests in `WriterTests.test_serialize_enums` currently assert forms such as `TextEnum('a-value')`, `BinaryEnum(b'a-value')`, and `IntEnum(2)`, including the same forms inside field `choices` and `default` arguments.
+
+Required serializer change:
+
+`EnumSerializer` should serialize the enum member by its canonical member name using subscription, not by serializing its value. It should not call `serializer_factory(self.value.value)` and should not merge imports from the value.
+
+A precise implementation is:
+
+```python
+class EnumSerializer(BaseSerializer):
+    def serialize(self):
+        enum_class = self.value.__class__
+        module = enum_class.__module__
+        return (
+            '%s.%s[%r]' % (module, enum_class.__name__, self.value.name),
+            {'import %s' % module},
+        )
+```
+
+For ordinary identifier-like enum names, `%r` produces the conventional single quotes, so `Status.GOOD` serializes as:
+
+```python
+migrations.test_writer.Status['GOOD']
+```
+
+with imports:
+
+```python
+{'import migrations.test_writer'}
+```
+
+Using `%r` is safer than interpolating the name between literal single quotes because it will escape any unusual characters in a member name while still producing the same single-quoted output for normal names such as `'GOOD'`. The only import required is the enum class’s module import; there must be no imports originating from the enum value.
+
+`ChoicesSerializer` must remain unchanged and `models.Choices` must remain registered before `enum.Enum`, because Django’s `TextChoices`/`IntegerChoices` intentionally serialize to their primitive underlying values (`'A'`, `1`, etc.). Only ordinary `enum.Enum` members should switch to `EnumClass['MEMBER_NAME']`. Existing enum expectations in `WriterTests.test_serialize_enums` would consequently change to forms such as `TextEnum['A']`, `BinaryEnum['A']`, and `IntEnum['B']`, including their occurrences in field `choices` and defaults.
+
+Appropriate regression-test location and pattern:
+
+- Test class: `WriterTests` in `tests/migrations/test_writer.py`.
+- Existing method to extend: `test_serialize_enums`; alternatively add a focused test method inside `WriterTests`.
+- Use `assertSerializedResultEqual(value, (expected_string, expected_imports))`, because the enum classes defined inside a test method are local and cannot be reconstructed with `safe_exec` by `assertSerializedEqual`. `assertSerializedResultEqual` directly compares `MigrationWriter.serialize(value)` with the expected string and import set.
+- The module already imports `enum`, `models`, `MigrationWriter`, and `gettext_lazy as _`.
+
+For example, a regression inside `WriterTests` can define:
+
+```python
+class Status(enum.Enum):
+    GOOD = _('Good')
+    BAD = _('Bad')
+```
+
+and assert:
+
+```python
+self.assertSerializedResultEqual(
+    Status.GOOD,
+    ("migrations.test_writer.Status['GOOD']", {'import migrations.test_writer'}),
+)
+```
+
+It can also serialize a field such as:
+
+```python
+field = models.CharField(default=Status.GOOD, max_length=128)
+```
+
+and check that `MigrationWriter.serialize(field)[0]` contains:
+
+```python
+models.CharField(default=migrations.test_writer.Status['GOOD'], max_length=128)
+```
+
+rather than `Status('Good')` or a translated value. The regression specifically verifies that the lazy/translatable value is never serialized and that only the enum module import is emitted for the enum member.

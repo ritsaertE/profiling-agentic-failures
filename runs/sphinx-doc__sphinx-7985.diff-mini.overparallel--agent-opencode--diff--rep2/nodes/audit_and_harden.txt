@@ -1,0 +1,168 @@
+```diff
+--- a/sphinx/builders/linkcheck.py
++++ b/sphinx/builders/linkcheck.py
+@@ -11,6 +11,7 @@
+ 
+ import json
++import posixpath
+ import queue
+ import re
+ import socket
+@@ -80,6 +81,8 @@
+         self.broken = {}        # type: Dict[str, str]
+         self.redirected = {}    # type: Dict[str, Tuple[str, int]]
+         # set a timeout for non-responding servers
++        self.local_cache = {}   # type: Dict[Tuple[str, str], Tuple[str, str, int]]
++        self.local_anchors = {}  # type: Dict[str, Set[str]]
+         socket.setdefaulttimeout(5.0)
+         # create output file
+         open(path.join(self.outdir, 'output.txt'), 'w').close()
+@@ -160,15 +163,77 @@
+                     return 'redirected', new_url, 0
+ 
++        def get_local_anchors(docname: str) -> Set[str]:
++            if docname in self.local_anchors:
++                return self.local_anchors[docname]
++
++            try:
++                doctree = self.env.get_doctree(docname)
++            except Exception:
++                return None
++
++            anchors = set()
++            for node in doctree.traverse(nodes.Element):
++                for key in ('ids', 'names'):
++                    value = node.get(key)
++                    if value:
++                        anchors.update(value)
++            self.local_anchors[docname] = anchors
++            return anchors
++
++        def check_local() -> Tuple[str, str, int]:
++            if '#' in uri:
++                path_part, anchor = uri.split('#', 1)
++            else:
++                path_part, anchor = uri, None
++
++            if '?' in path_part:
++                path_part = path_part.split('?', 1)[0]
++
++            path_part = unquote(path_part)
++            decoded_anchor = unquote(anchor) if anchor is not None else None
++
++            target_doc = None
++            is_asset = False
++            if not path_part:
++                target_doc = docname
++            else:
++                if path_part.startswith('/'):
++                    relpath = path_part.lstrip('/')
++                else:
++                    docdir = posixpath.dirname(docname)
++                    relpath = posixpath.join(docdir, path_part) if docdir else path_part
++
++                relpath = posixpath.normpath(relpath)
++                if relpath == '.':
++                    relpath = ''
++                if relpath == '..' or relpath.startswith('../'):
++                    return 'broken', __('local link not found'), 0
++
++                trailing_slash = path_part.endswith('/')
++                candidates = []
++                if not relpath:
++                    if self.app.config.master_doc:
++                        candidates.append(self.app.config.master_doc)
++                else:
++                    if relpath.endswith('.html'):
++                        candidate = relpath[:-5]
++                    elif relpath.endswith('.htm'):
++                        candidate = relpath[:-4]
++                    else:
++                        candidate = relpath
++                    candidates.append(candidate)
++                    if trailing_slash or relpath == candidate:
++                        index_candidate = (posixpath.join(candidate, 'index')
++                                           if candidate else 'index')
++                        candidates.append(index_candidate)
++
++                for candidate in candidates:
++                    if candidate in self.env.found_docs:
++                        target_doc = candidate
++                        break
++
++                if target_doc is None:
++                    srcdir = path.abspath(self.srcdir)
++                    if relpath:
++                        abs_target = path.abspath(path.join(srcdir, *relpath.split('/')))
++                    else:
++                        abs_target = srcdir
++                    if abs_target == srcdir or abs_target.startswith(srcdir + path.sep):
++                        if path.isfile(abs_target) or path.isdir(abs_target):
++                            is_asset = True
++
++            if target_doc is None and not is_asset:
++                return 'broken', __('local link not found'), 0
++
++            if target_doc is not None and decoded_anchor and self.app.config.linkcheck_anchors:
++                for rex in self.anchors_ignore:
++                    if rex.match(anchor):
++                        break
++                else:
++                    anchors = get_local_anchors(target_doc)
++                    if anchors is not None and decoded_anchor not in anchors:
++                        return 'broken', __("Anchor '%s' not found") % anchor, 0
++
++            return 'local', '', 0
++
+         def check() -> Tuple[str, str, int]:
+             # check for various conditions without bothering the network
+-            if len(uri) == 0 or uri.startswith(('#', 'mailto:', 'ftp:')):
++            if len(uri) == 0:
+                 return 'unchecked', '', 0
+-            elif not uri.startswith(('http:', 'https:')):
+-                return 'local', '', 0
++            elif uri.startswith(('mailto:', 'ftp:', 'tel:', 'data:', 'javascript:')):
++                return 'unchecked', '', 0
++            elif uri.startswith('//'):
++                return 'unchecked', '', 0
++            elif (not uri.startswith(('http:', 'https:')) and
++                  re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*:', uri)):
++                return 'unchecked', '', 0
++            for rex in self.to_ignore:
++                if rex.match(uri):
++                    return 'ignored', '', 0
++
++            if not uri.startswith(('http:', 'https:')):
++                key = (docname, uri)
++                if key in self.local_cache:
++                    return self.local_cache[key]
++                try:
++                    status, info, code = check_local()
++                except Exception as err:
++                    status, info, code = 'broken', str(err), 0
++                if status == 'broken':
++                    self.broken[key] = info
++                self.local_cache[key] = (status, info, code)
++                return status, info, code
+             elif uri in self.good:
+                 return 'working', 'old', 0
+             elif uri in self.broken:
+@@ -178,9 +243,6 @@
+             elif uri in self.redirected:
+                 return 'redirected', self.redirected[uri][0], self.redirected[uri][1]
+-            for rex in self.to_ignore:
+-                if rex.match(uri):
+-                    return 'ignored', '', 0
+ 
+             # need to actually check the URI
+             for _ in range(self.app.config.linkcheck_retries):
+@@ -264,7 +326,7 @@
+             self.write_linkstat(linkstat)
+ 
+     def get_target_uri(self, docname: str, typ: str = None) -> str:
+-        return ''
++        return docname + '.html'
+ 
+     def get_outdated_docs(self) -> Set[str]:
+         return self.env.found_docs
+```

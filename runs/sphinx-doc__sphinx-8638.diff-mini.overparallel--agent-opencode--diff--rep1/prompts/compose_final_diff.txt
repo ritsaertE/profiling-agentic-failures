@@ -1,0 +1,148 @@
+=== OUTPUT OF UPSTREAM NODE fix_python_domain_lookup ===
+To fix the Python-domain cross-reference resolution, `find_obj()` must stop resolving unqualified instance-variable references to unrelated objects by suffix heuristics or by returning the first ambiguous suffix match. It should instead:
+
+- Check context-qualified names in specificity order.
+- Respect object-type compatibility, including the generic `obj` role.
+- Only use suffix fallback when no in-context candidate is available, and avoid silently choosing among ambiguous suffix matches.
+
+```diff
+--- a/sphinx/domains/python.py
++++ b/sphinx/domains/python.py
+@@ -2058,30 +2058,36 @@
+     def find_obj(self, env: BuildEnvironment, modname: str, classname: str,
+                  name: str, type: str, searchmode: int = 0
+                  ) -> List[Tuple[str, ObjectEntry]]:
+         """Find a Python object for "name", perhaps using the given module
+         and/or classname.  Returns a list of (name, object entry) tuples.
+         """
+         # skip parens
+         if name[-2:] == '()':
+             name = name[:-2]
+ 
+         if not name:
+             return []
+ 
+         matches = []  # type: List[Tuple[str, ObjectEntry]]
+ 
+         newname = None
+         if searchmode == 1:
+             if type is None:
+                 objtypes = list(self.object_types)
+             else:
+                 objtypes = self.objtypes_for_role(type)
+             if objtypes is not None:
+-                if modname and classname:
+-                    fullname = modname + '.' + classname + '.' + name
+-                    if fullname in self.objects and self.objects[fullname].objtype in objtypes:
+-                        newname = fullname
+-                if not newname:
+-                    if modname and modname + '.' + name in self.objects and \
+-                       self.objects[modname + '.' + name].objtype in objtypes:
+-                        newname = modname + '.' + name
+-                    elif name in self.objects and self.objects[name].objtype in objtypes:
+-                        newname = name
+-                    else:
+-                        # "fuzzy" searching mode
+-                        searchname = '.' + name
+-                        matches = [(oname, self.objects[oname]) for oname in self.objects
+-                                   if oname.endswith(searchname) and
+-                                   self.objects[oname].objtype in objtypes]
++                # search for candidates in order of specificity
++                candidates = []  # type: List[str]
++                if modname and classname:
++                    candidates.append(modname + '.' + classname + '.' + name)
++                if modname:
++                    candidates.append(modname + '.' + name)
++                if classname:
++                    candidates.append(classname + '.' + name)
++                candidates.append(name)
++
++                for candidate in candidates:
++                    if (candidate in self.objects and
++                            self.objects[candidate].objtype in objtypes):
++                        newname = candidate
++                        break
++                else:
++                    # "fuzzy" searching mode
++                    searchname = '.' + name
++                    matches = [(oname, self.objects[oname]) for oname in self.objects
++                               if oname.endswith(searchname) and
++                               self.objects[oname].objtype in objtypes]
+         else:
+             # NOTE: searching for exact match, object type is not considered
+             if name in self.objects:
+                 newname = name
+             elif type == 'mod':
+                 # only exact matches allowed for modules
+                 return []
+-            elif classname and classname + '.' + name in self.objects:
+-                newname = classname + '.' + name
+-            elif modname and modname + '.' + name in self.objects:
+-                newname = modname + '.' + name
+             elif modname and classname and \
+                     modname + '.' + classname + '.' + name in self.objects:
+                 newname = modname + '.' + classname + '.' + name
++            elif modname and modname + '.' + name in self.objects:
++                newname = modname + '.' + name
++            elif classname and classname + '.' + name in self.objects:
++                newname = classname + '.' + name
+         if newname is not None:
+             matches.append((newname, self.objects[newname]))
+         return matches
+```
+
+The change makes exact contextual resolution deterministic and prevents a module-level or unrelated same-named object from taking precedence over a class-qualified object. The suffix fallback remains only after all context-qualified candidates have been checked.
+=== END OF fix_python_domain_lookup ===
+
+=== OUTPUT OF UPSTREAM NODE add_regression_tests ===
+```diff
+--- a/tests/test_domain_py.py
++++ b/tests/test_domain_py.py
+@@ -190,6 +190,41 @@
+     assert objects['NestedParentB'][2] == 'class'
+     assert objects['NestedParentB.child_1'][2] == 'method'
+ 
++
++@pytest.mark.sphinx('dummy', testroot='domain-py')
++def test_domain_py_find_obj_context_priority(app, status, warning):
++    """An in-context class/module attribute takes precedence over a same-named
++    global object and over an attribute of another class/package.
++    """
++    app.builder.build_all()
++
++    domain = app.env.domains['py']
++    domain.note_object('unrelated.limit', 'data', 'unrelated.limit')
++    domain.note_object('NestedParentA.limit', 'attribute', 'NestedParentA.limit')
++    domain.note_object('NestedParentA.NestedChildA.limit', 'attribute',
++                       'NestedParentA.NestedChildA.limit')
++
++    def find_obj(modname, prefix, obj_name, obj_type, searchmode=0):
++        return domain.find_obj(app.env, modname, prefix, obj_name, obj_type, searchmode)
++
++    # exact search from class context prefers the class-local attribute over
++    # an unrelated global object with the same short name.
++    assert (find_obj('module_a.submodule', 'NestedParentA', 'limit', 'attr') ==
++            [('NestedParentA.limit',
++              ('index', 'NestedParentA.limit', 'attribute', False))])
++    assert (find_obj('module_a.submodule', 'NestedParentA', 'limit', 'obj') ==
++            [('NestedParentA.limit',
++              ('index', 'NestedParentA.limit', 'attribute', False))])
++
++    # the same applies to nested class contexts and to a search for a module
++    # attribute when no class-local attribute exists.
++    assert (find_obj('module_a.submodule', 'NestedParentA.NestedChildA',
++                     'limit', 'attr') ==
++            [('NestedParentA.NestedChildA.limit',
++              ('index', 'NestedParentA.NestedChildA.limit', 'attribute', False))])
++
++
+ @pytest.mark.sphinx('html', testroot='domain-py')
+ def test_resolve_xref_for_properties(app, status, warning):
+     app.builder.build_all()
+```
+=== END OF add_regression_tests ===
+
+YOUR INSTRUCTION:
+Produce the final deliverable: one unified diff against the repository root. Take the unified diff output from fix_python_domain_lookup and the unified diff output from add_regression_tests and concatenate them unchanged in repository-path order. Preserve every file header and hunk exactly, omit empty outputs, ensure no file is duplicated, and ensure the result ends with a newline. Do not include diagnosis, commentary, markdown fences, or any text outside the unified diff. The concatenated patch must apply cleanly with git apply.
+
+OUTPUT CONTRACT: output a single raw unified diff against the repository root, applying cleanly with git apply. No prose, no fences, no markers.

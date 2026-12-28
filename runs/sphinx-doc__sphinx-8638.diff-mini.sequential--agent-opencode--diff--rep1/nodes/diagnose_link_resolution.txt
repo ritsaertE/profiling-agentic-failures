@@ -1,0 +1,64 @@
+The faulty lookup is in `PythonDomain.find_obj()` in `sphinx/domains/python.py`, specifically the non-refspecific branch (`searchmode == 0`).
+
+For an xref node carrying both Python context attributes (`py:module` and `py:class`) and a short target name such as `limit`, the current exact-match branches are evaluated in this order:
+
+1. bare `name` (`if name in self.objects`)
+2. module-only `modname + "." + name`
+3. class-only `classname + "." + name`
+4. fully contextual `modname + "." + classname + "." + name`
+
+Relevant code:
+
+```python
+        else:
+            # NOTE: searching for exact match, object type is not considered
+            if name in self.objects:
+                newname = name
+            elif type == 'mod':
+                # only exact matches allowed for modules
+                return []
+            elif classname and classname + '.' + name in self.objects:
+                newname = classname + '.' + name
+            elif modname and modname + '.' + name in self.objects:
+                newname = modname + '.' + name
+            elif modname and classname and \
+                    modname + '.' + classname + '.' + name in self.objects:
+                newname = modname + '.' + classname + '.' + name
+```
+
+Thus, if a global/module-level object named `limit` exists, the first or second branch wins before the resolver ever checks for the documented class attribute `package.module.Class.limit`. The same is true when a different class qualifies as `Class.limit`: the class-only branch can win before the full `modname.Class.limit` branch. Since this branch explicitly ignores object type, it affects `:attr:`, `:obj:`, and other exact roles alike. In particular, generic `obj` references are affected because `searchmode == 0` performs no role/type filtering at all.
+
+`resolve_xref()` chooses `searchmode = 1` only when the node has the `refspecific` attribute:
+
+```python
+        searchmode = 1 if node.hasattr('refspecific') else 0
+        matches = self.find_obj(env, modname, clsname, target,
+                                type, searchmode)
+```
+
+Ordinary explicit roles created by `PyXRefRole.process_link()` get `py:module` and `py:class` but do not get `refspecific` unless the target begins with a dot. Therefore they use the faulty `searchmode == 0` ordering. Doc-field xrefs from `PyXrefMixin.make_xref()` do set `refspecific = True`, but direct roles, annotations created through `type_to_xref()` (which does not set `refspecific`), and generic `obj` references can still hit the non-refspecific path.
+
+The refspecific path has a related contextual gap: it checks `modname + classname + name`, then `modname + name`, then bare `name`, but never checks `classname + name` when `modname` is absent. Therefore, in a class context without a module context, a local `Class.attr` can still lose to a bare global `attr`. Its fuzzy fallback is also dangerous:
+
+```python
+                        searchname = '.' + name
+                        matches = [(oname, self.objects[oname]) for oname in self.objects
+                                   if oname.endswith(searchname) and
+                                   self.objects[oname].objtype in objtypes]
+```
+
+That matches every suffix occurrence and returns all of them; `resolve_xref()` warns when there is more than one but still uses `matches[0]`, whose choice depends on dictionary/insertion order. There is no shortest-name or same-package preference. That explains the “randomly links to another class/package” behavior when no exact contextual object is found.
+
+The minimal behavior-preserving correction is to make exact lookup most-specific-first in `find_obj()`: check the full `modname + "." + classname + "." + name` before `classname + "." + name`, `modname + "." + name`, and bare `name`; also check `classname + "." + name` in the refspecific path before module/bare fallbacks. Keep the existing module special case and the existing permissive exact-match behavior so existing `:const:` and other roles that lack an object-type mapping are not broken. Generic `obj` must continue to accept all object types (`objtypes_for_role('obj')` already yields the full set in refspecific mode, and non-refspecific lookup is intentionally type-agnostic).
+
+A concrete regression case is:
+
+```python
+# mod_a.py
+value = 1                 # documented global object "value"
+
+class C:
+    value = 2             # documented as mod_a.C.value
+```
+
+with an `:attr:` or `:obj:` reference to `value` made while the Python domain context is `py:module = "mod_a"`, `py:class = "C"`. The resolver must return `mod_a.C.value`, not the bare global `value` or `mod_a.value`. Likewise, with `objects = {"C.value": ..., "value": ...}` and no module context, `find_obj(env, None, "C", "value", "obj", searchmode=1)` must return `C.value` before the bare `value`. If the demo uses field-generated variable references and no corresponding class-scoped object is registered at all, the remaining module/bare/fuzzy fallback in `searchmode == 1` must also be prevented or restricted for class-scoped generic `obj` field references; otherwise the variable field can still auto-link to an unrelated global or arbitrary suffix match even after the ordering bug is corrected.

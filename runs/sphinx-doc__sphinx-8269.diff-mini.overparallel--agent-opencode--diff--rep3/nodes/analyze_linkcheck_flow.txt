@@ -1,0 +1,33 @@
+Root cause
+- In `sphinx/builders/linkcheck.py`, inside `CheckExternalLinksBuilder.check_thread()` -> nested `check_uri()`, when `anchor` is set and `linkcheck_anchors` is True, the code performs:
+  `response = requests.get(req_url, stream=True, ...)`
+  and immediately calls `check_anchor(response, unquote(anchor))`.
+- Because `stream=True` does not raise for HTTP error statuses, and `response.raise_for_status()` is never called in this branch, a 404/500 response proceeds to anchor parsing.
+- The error page does not contain the requested anchor, so `check_anchor()` returns False and the code raises a generic `Exception("Anchor '%s' not found")`.
+- That generic exception is caught by `except Exception`, not by `except HTTPError`, and is reported as `broken ... - Anchor '...' not found`, masking the HTTP error. The existing HTTP status handling is never reached.
+
+Exact required source change
+- In `check_uri()`, inside the `if anchor and self.app.config.linkcheck_anchors:` branch, call `response.raise_for_status()` immediately after `requests.get(...)` and before `check_anchor(...)`:
+  - `response = requests.get(req_url, stream=True, config=self.app.config, auth=auth_info, **kwargs)`
+  - `response.raise_for_status()`
+  - `found = check_anchor(response, unquote(anchor))`
+- This makes 4xx/5xx responses raise `requests.exceptions.HTTPError`, which must continue to be handled by the existing `except HTTPError as err:` block:
+  - 401 -> `'working', ' - unauthorized', 0`
+  - 503 -> `'ignored', str(err), 0`
+  - other HTTP errors -> `'broken', str(err), 0`
+- Preserve the following unchanged:
+  - `except Exception` remains responsible for SSL errors, ordinary request errors, and the real `Anchor '...' not found` case after a successful HTTP response.
+  - Successful anchor checks after `raise_for_status()` continue to use `check_anchor()` and the existing redirect/history handling.
+  - The non-anchor HEAD-then-GET fallback already calls `raise_for_status()` in both paths and must not be altered.
+  - Redirect tracking and `response.url` handling after a successful anchor check remain unchanged.
+
+Test integration approach
+- Existing tests in `tests/test_build_linkcheck.py` provide the needed patterns:
+  - `@pytest.mark.sphinx('linkcheck', testroot='linkcheck', freshenv=True)` runs the linkcheck builder against the existing fixture.
+  - `test_defaults()` / `test_defaults_json()` assert `output.txt` and `output.json` contents.
+  - `test_auth()` and `test_linkcheck_request_headers()` use `mock.patch.multiple('requests', get=mock_req, head=mock_req)` to avoid real network access and inspect request behavior.
+- Add a network-free regression test using that same `mock.patch.multiple(...)` pattern with a URL-dependent `side_effect`.
+  - For the anchored target URL, return a fake response whose `raise_for_status()` raises `HTTPError` with `err.response.status_code == 404` (or use a real `requests.Response` with status 404). Return benign/mocked responses for other URLs, or ignore unrelated links via `confoverrides={'linkcheck_ignore': ...}`.
+  - Build the project and assert the targeted URI’s `output.json` row is `broken` with `info` containing `"404 Client Error"` rather than `"Anchor '...' not found"`; assert the same in `output.txt`.
+  - Confirm the anchor parser is not invoked for that error response, e.g. `iter_content` was not called.
+  - Keep/avoid regressing the existing behavior for HTTP-200 responses lacking anchors, where `"Anchor '...' not found"` must still be reported. Optionally add analogous checks for 500, and preserve 401/503 special handling through the existing `HTTPError` branch.

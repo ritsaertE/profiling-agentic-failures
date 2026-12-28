@@ -1,0 +1,3354 @@
+=== CURRENT CONTENTS OF sphinx/builders/__init__.py ===
+"""Builder superclass for all builders."""
+
+import codecs
+import pickle
+import time
+import warnings
+from os import path
+from typing import (TYPE_CHECKING, Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple,
+                    Type, Union)
+
+from docutils import nodes
+from docutils.nodes import Node
+
+from sphinx.config import Config
+from sphinx.deprecation import RemovedInSphinx70Warning
+from sphinx.environment import CONFIG_CHANGED_REASON, CONFIG_OK, BuildEnvironment
+from sphinx.environment.adapters.asset import ImageAdapter
+from sphinx.errors import SphinxError
+from sphinx.events import EventManager
+from sphinx.locale import __
+from sphinx.util import (UnicodeDecodeErrorHandler, get_filetype, import_object, logging,
+                         progress_message, rst, status_iterator)
+from sphinx.util.build_phase import BuildPhase
+from sphinx.util.console import bold  # type: ignore
+from sphinx.util.docutils import sphinx_domains
+from sphinx.util.i18n import CatalogInfo, CatalogRepository, docname_to_domain
+from sphinx.util.osutil import SEP, ensuredir, relative_uri, relpath
+from sphinx.util.parallel import ParallelTasks, SerialTasks, make_chunks, parallel_available
+from sphinx.util.tags import Tags
+from sphinx.util.typing import NoneType
+
+# side effect: registers roles and directives
+from sphinx import directives  # NOQA isort:skip
+from sphinx import roles  # NOQA isort:skip
+try:
+    import multiprocessing
+except ImportError:
+    multiprocessing = None
+
+if TYPE_CHECKING:
+    from sphinx.application import Sphinx
+
+
+logger = logging.getLogger(__name__)
+
+
+class Builder:
+    """
+    Builds target formats from the reST sources.
+    """
+
+    #: The builder's name, for the -b command line option.
+    name = ''
+    #: The builder's output format, or '' if no document output is produced.
+    format = ''
+    #: The message emitted upon successful build completion. This can be a
+    #: printf-style template string with the following keys: ``outdir``,
+    #: ``project``
+    epilog = ''
+
+    #: default translator class for the builder.  This can be overridden by
+    #: :py:meth:`app.set_translator()`.
+    default_translator_class: Type[nodes.NodeVisitor] = None
+    # doctree versioning method
+    versioning_method = 'none'
+    versioning_compare = False
+    #: allow parallel write_doc() calls
+    allow_parallel = False
+    # support translation
+    use_message_catalog = True
+
+    #: The list of MIME types of image formats supported by the builder.
+    #: Image files are searched in the order in which they appear here.
+    supported_image_types: List[str] = []
+    #: The builder supports remote images or not.
+    supported_remote_images = False
+    #: The builder supports data URIs or not.
+    supported_data_uri_images = False
+
+    def __init__(self, app: "Sphinx", env: BuildEnvironment = None) -> None:
+        self.srcdir = app.srcdir
+        self.confdir = app.confdir
+        self.outdir = app.outdir
+        self.doctreedir = app.doctreedir
+        ensuredir(self.doctreedir)
+
+        self.app: Sphinx = app
+        if env is not None:
+            self.env: BuildEnvironment = env
+            self.env.set_versioning_method(self.versioning_method,
+                                           self.versioning_compare)
+        else:
+            # ... is passed by SphinxComponentRegistry.create_builder to not show two warnings.
+            warnings.warn("The 'env' argument to Builder will be required from Sphinx 7.",
+                          RemovedInSphinx70Warning, stacklevel=2)
+            self.env = None
+        self.events: EventManager = app.events
+        self.config: Config = app.config
+        self.tags: Tags = app.tags
+        self.tags.add(self.format)
+        self.tags.add(self.name)
+        self.tags.add("format_%s" % self.format)
+        self.tags.add("builder_%s" % self.name)
+
+        # images that need to be copied over (source -> dest)
+        self.images: Dict[str, str] = {}
+        # basename of images directory
+        self.imagedir = ""
+        # relative path to image directory from current docname (used at writing docs)
+        self.imgpath = ""
+
+        # these get set later
+        self.parallel_ok = False
+        self.finish_tasks: Any = None
+
+    def set_environment(self, env: BuildEnvironment) -> None:
+        """Store BuildEnvironment object."""
+        warnings.warn("Builder.set_environment is deprecated, pass env to "
+                      "'Builder.__init__()' instead.",
+                      RemovedInSphinx70Warning, stacklevel=2)
+        self.env = env
+        self.env.set_versioning_method(self.versioning_method,
+                                       self.versioning_compare)
+
+    def get_translator_class(self, *args: Any) -> Type[nodes.NodeVisitor]:
+        """Return a class of translator."""
+        return self.app.registry.get_translator_class(self)
+
+    def create_translator(self, *args: Any) -> nodes.NodeVisitor:
+        """Return an instance of translator.
+
+        This method returns an instance of ``default_translator_class`` by default.
+        Users can replace the translator class with ``app.set_translator()`` API.
+        """
+        return self.app.registry.create_translator(self, *args)
+
+    # helper methods
+    def init(self) -> None:
+        """Load necessary templates and perform initialization.  The default
+        implementation does nothing.
+        """
+        pass
+
+    def create_template_bridge(self) -> None:
+        """Return the template bridge configured."""
+        if self.config.template_bridge:
+            self.templates = import_object(self.config.template_bridge,
+                                           'template_bridge setting')()
+        else:
+            from sphinx.jinja2glue import BuiltinTemplateLoader
+            self.templates = BuiltinTemplateLoader()
+
+    def get_target_uri(self, docname: str, typ: str = None) -> str:
+        """Return the target URI for a document name.
+
+        *typ* can be used to qualify the link characteristic for individual
+        builders.
+        """
+        raise NotImplementedError
+
+    def get_relative_uri(self, from_: str, to: str, typ: str = None) -> str:
+        """Return a relative URI between two source filenames.
+
+        May raise environment.NoUri if there's no way to return a sensible URI.
+        """
+        return relative_uri(self.get_target_uri(from_),
+                            self.get_target_uri(to, typ))
+
+    def get_outdated_docs(self) -> Union[str, Iterable[str]]:
+        """Return an iterable of output files that are outdated, or a string
+        describing what an update build will build.
+
+        If the builder does not output individual files corresponding to
+        source files, return a string here.  If it does, return an iterable
+        of those files that need to be written.
+        """
+        raise NotImplementedError
+
+    def get_asset_paths(self) -> List[str]:
+        """Return list of paths for assets (ex. templates, CSS, etc.)."""
+        return []
+
+    def post_process_images(self, doctree: Node) -> None:
+        """Pick the best candidate for all image URIs."""
+        images = ImageAdapter(self.env)
+        for node in doctree.findall(nodes.image):
+            if '?' in node['candidates']:
+                # don't rewrite nonlocal image URIs
+                continue
+            if '*' not in node['candidates']:
+                for imgtype in self.supported_image_types:
+                    candidate = node['candidates'].get(imgtype, None)
+                    if candidate:
+                        break
+                else:
+                    mimetypes = sorted(node['candidates'])
+                    image_uri = images.get_original_image_uri(node['uri'])
+                    if mimetypes:
+                        logger.warning(__('a suitable image for %s builder not found: '
+                                          '%s (%s)'),
+                                       self.name, mimetypes, image_uri, location=node)
+                    else:
+                        logger.warning(__('a suitable image for %s builder not found: %s'),
+                                       self.name, image_uri, location=node)
+                    continue
+                node['uri'] = candidate
+            else:
+                candidate = node['uri']
+            if candidate not in self.env.images:
+                # non-existing URI; let it alone
+                continue
+            self.images[candidate] = self.env.images[candidate][1]
+
+    # compile po methods
+
+    def compile_catalogs(self, catalogs: Set[CatalogInfo], message: str) -> None:
+        if not self.config.gettext_auto_build:
+            return
+
+        def cat2relpath(cat: CatalogInfo) -> str:
+            return relpath(cat.mo_path, self.env.srcdir).replace(path.sep, SEP)
+
+        logger.info(bold(__('building [mo]: ')) + message)
+        for catalog in status_iterator(catalogs, __('writing output... '), "darkgreen",
+                                       len(catalogs), self.app.verbosity,
+                                       stringify_func=cat2relpath):
+            catalog.write_mo(self.config.language,
+                             self.config.gettext_allow_fuzzy_translations)
+
+    def compile_all_catalogs(self) -> None:
+        repo = CatalogRepository(self.srcdir, self.config.locale_dirs,
+                                 self.config.language, self.config.source_encoding)
+        message = __('all of %d po files') % len(list(repo.catalogs))
+        self.compile_catalogs(set(repo.catalogs), message)
+
+    def compile_specific_catalogs(self, specified_files: List[str]) -> None:
+        def to_domain(fpath: str) -> Optional[str]:
+            docname = self.env.path2doc(path.abspath(fpath))
+            if docname:
+                return docname_to_domain(docname, self.config.gettext_compact)
+            else:
+                return None
+
+        catalogs = set()
+        domains = set(map(to_domain, specified_files))
+        repo = CatalogRepository(self.srcdir, self.config.locale_dirs,
+                                 self.config.language, self.config.source_encoding)
+        for catalog in repo.catalogs:
+            if catalog.domain in domains and catalog.is_outdated():
+                catalogs.add(catalog)
+        message = __('targets for %d po files that are specified') % len(catalogs)
+        self.compile_catalogs(catalogs, message)
+
+    def compile_update_catalogs(self) -> None:
+        repo = CatalogRepository(self.srcdir, self.config.locale_dirs,
+                                 self.config.language, self.config.source_encoding)
+        catalogs = {c for c in repo.catalogs if c.is_outdated()}
+        message = __('targets for %d po files that are out of date') % len(catalogs)
+        self.compile_catalogs(catalogs, message)
+
+    # build methods
+
+    def build_all(self) -> None:
+        """Build all source files."""
+        self.build(None, summary=__('all source files'), method='all')
+
+    def build_specific(self, filenames: List[str]) -> None:
+        """Only rebuild as much as needed for changes in the *filenames*."""
+        # bring the filenames to the canonical format, that is,
+        # relative to the source directory and without source_suffix.
+        dirlen = len(self.srcdir) + 1
+        to_write = []
+        suffixes: Tuple[str] = tuple(self.config.source_suffix)  # type: ignore
+        for filename in filenames:
+            filename = path.normpath(path.abspath(filename))
+            if not filename.startswith(self.srcdir):
+                logger.warning(__('file %r given on command line is not under the '
+                                  'source directory, ignoring'), filename)
+                continue
+            if not path.isfile(filename):
+                logger.warning(__('file %r given on command line does not exist, '
+                                  'ignoring'), filename)
+                continue
+            filename = filename[dirlen:]
+            for suffix in suffixes:
+                if filename.endswith(suffix):
+                    filename = filename[:-len(suffix)]
+                    break
+            filename = filename.replace(path.sep, SEP)
+            to_write.append(filename)
+        self.build(to_write, method='specific',
+                   summary=__('%d source files given on command line') % len(to_write))
+
+    def build_update(self) -> None:
+        """Only rebuild what was changed or added since last build."""
+        to_build = self.get_outdated_docs()
+        if isinstance(to_build, str):
+            self.build(['__all__'], to_build)
+        else:
+            to_build = list(to_build)
+            self.build(to_build,
+                       summary=__('targets for %d source files that are out of date') %
+                       len(to_build))
+
+    def build(
+        self, docnames: Iterable[str], summary: Optional[str] = None, method: str = 'update'
+    ) -> None:
+        """Main build method.
+
+        First updates the environment, and then calls :meth:`write`.
+        """
+        if summary:
+            logger.info(bold(__('building [%s]: ') % self.name) + summary)
+
+        # while reading, collect all warnings from docutils
+        with logging.pending_warnings():
+            updated_docnames = set(self.read())
+
+        doccount = len(updated_docnames)
+        logger.info(bold(__('looking for now-outdated files... ')), nonl=True)
+        for docname in self.env.check_dependents(self.app, updated_docnames):
+            updated_docnames.add(docname)
+        outdated = len(updated_docnames) - doccount
+        if outdated:
+            logger.info(__('%d found'), outdated)
+        else:
+            logger.info(__('none found'))
+
+        if updated_docnames:
+            # save the environment
+            from sphinx.application import ENV_PICKLE_FILENAME
+            with progress_message(__('pickling environment')):
+                with open(path.join(self.doctreedir, ENV_PICKLE_FILENAME), 'wb') as f:
+                    pickle.dump(self.env, f, pickle.HIGHEST_PROTOCOL)
+
+            # global actions
+            self.app.phase = BuildPhase.CONSISTENCY_CHECK
+            with progress_message(__('checking consistency')):
+                self.env.check_consistency()
+        else:
+            if method == 'update' and not docnames:
+                logger.info(bold(__('no targets are out of date.')))
+                return
+
+        self.app.phase = BuildPhase.RESOLVING
+
+        # filter "docnames" (list of outdated files) by the updated
+        # found_docs of the environment; this will remove docs that
+        # have since been removed
+        if docnames and docnames != ['__all__']:
+            docnames = set(docnames) & self.env.found_docs
+
+        # determine if we can write in parallel
+        if parallel_available and self.app.parallel > 1 and self.allow_parallel:
+            self.parallel_ok = self.app.is_parallel_allowed('write')
+        else:
+            self.parallel_ok = False
+
+        #  create a task executor to use for misc. "finish-up" tasks
+        # if self.parallel_ok:
+        #     self.finish_tasks = ParallelTasks(self.app.parallel)
+        # else:
+        # for now, just execute them serially
+        self.finish_tasks = SerialTasks()
+
+        # write all "normal" documents (or everything for some builders)
+        self.write(docnames, list(updated_docnames), method)
+
+        # finish (write static files etc.)
+        self.finish()
+
+        # wait for all tasks
+        self.finish_tasks.join()
+
+    def read(self) -> List[str]:
+        """(Re-)read all files new or changed since last update.
+
+        Store all environment docnames in the canonical format (ie using SEP as
+        a separator in place of os.path.sep).
+        """
+        logger.info(bold(__('updating environment: ')), nonl=True)
+
+        self.env.find_files(self.config, self)
+        updated = (self.env.config_status != CONFIG_OK)
+        added, changed, removed = self.env.get_outdated_files(updated)
+
+        # allow user intervention as well
+        for docs in self.events.emit('env-get-outdated', self.env, added, changed, removed):
+            changed.update(set(docs) & self.env.found_docs)
+
+        # if files were added or removed, all documents with globbed toctrees
+        # must be reread
+        if added or removed:
+            # ... but not those that already were removed
+            changed.update(self.env.glob_toctrees & self.env.found_docs)
+
+        if updated:  # explain the change iff build config status was not ok
+            reason = (CONFIG_CHANGED_REASON.get(self.env.config_status, '') +
+                      (self.env.config_status_extra or ''))
+            logger.info('[%s] ', reason, nonl=True)
+
+        logger.info(__('%s added, %s changed, %s removed'),
+                    len(added), len(changed), len(removed))
+
+        # clear all files no longer present
+        for docname in removed:
+            self.events.emit('env-purge-doc', self.env, docname)
+            self.env.clear_doc(docname)
+
+        # read all new and changed files
+        docnames = sorted(added | changed)
+        # allow changing and reordering the list of docs to read
+        self.events.emit('env-before-read-docs', self.env, docnames)
+
+        # check if we should do parallel or serial read
+        if parallel_available and len(docnames) > 5 and self.app.parallel > 1:
+            par_ok = self.app.is_parallel_allowed('read')
+        else:
+            par_ok = False
+
+        if par_ok:
+            self._read_parallel(docnames, nproc=self.app.parallel)
+        else:
+            self._read_serial(docnames)
+
+        if self.config.root_doc not in self.env.all_docs:
+            raise SphinxError('root file %s not found' %
+                              self.env.doc2path(self.config.root_doc))
+
+        for retval in self.events.emit('env-updated', self.env):
+            if retval is not None:
+                docnames.extend(retval)
+
+        # workaround: marked as okay to call builder.read() twice in same process
+        self.env.config_status = CONFIG_OK
+
+        return sorted(docnames)
+
+    def _read_serial(self, docnames: List[str]) -> None:
+        for docname in status_iterator(docnames, __('reading sources... '), "purple",
+                                       len(docnames), self.app.verbosity):
+            # remove all inventory entries for that file
+            self.events.emit('env-purge-doc', self.env, docname)
+            self.env.clear_doc(docname)
+            self.read_doc(docname)
+
+    def _read_parallel(self, docnames: List[str], nproc: int) -> None:
+        chunks = make_chunks(docnames, nproc)
+
+        # create a status_iterator to step progressbar after reading a document
+        # (see: ``merge()`` function)
+        progress = status_iterator(chunks, __('reading sources... '), "purple",
+                                   len(chunks), self.app.verbosity)
+
+        # clear all outdated docs at once
+        for docname in docnames:
+            self.events.emit('env-purge-doc', self.env, docname)
+            self.env.clear_doc(docname)
+
+        def read_process(docs: List[str]) -> bytes:
+            self.env.app = self.app
+            for docname in docs:
+                self.read_doc(docname)
+            # allow pickling self to send it back
+            return pickle.dumps(self.env, pickle.HIGHEST_PROTOCOL)
+
+        def merge(docs: List[str], otherenv: bytes) -> None:
+            env = pickle.loads(otherenv)
+            self.env.merge_info_from(docs, env, self.app)
+
+            next(progress)
+
+        tasks = ParallelTasks(nproc)
+        for chunk in chunks:
+            tasks.add_task(read_process, chunk, merge)
+
+        # make sure all threads have finished
+        tasks.join()
+        logger.info('')
+
+    def read_doc(self, docname: str) -> None:
+        """Parse a file and add/update inventory entries for the doctree."""
+        self.env.prepare_settings(docname)
+
+        # Add confdir/docutils.conf to dependencies list if exists
+        docutilsconf = path.join(self.confdir, 'docutils.conf')
+        if path.isfile(docutilsconf):
+            self.env.note_dependency(docutilsconf)
+
+        filename = self.env.doc2path(docname)
+        filetype = get_filetype(self.app.config.source_suffix, filename)
+        publisher = self.app.registry.get_publisher(self.app, filetype)
+        with sphinx_domains(self.env), rst.default_role(docname, self.config.default_role):
+            # set up error_handler for the target document
+            codecs.register_error('sphinx', UnicodeDecodeErrorHandler(docname))  # type: ignore
+
+            publisher.set_source(source_path=filename)
+            publisher.publish()
+            doctree = publisher.document
+
+        # store time of reading, for outdated files detection
+        # (Some filesystems have coarse timestamp resolution;
+        # therefore time.time() can be older than filesystem's timestamp.
+        # For example, FAT32 has 2sec timestamp resolution.)
+        self.env.all_docs[docname] = max(time.time(),
+                                         path.getmtime(self.env.doc2path(docname)))
+
+        # cleanup
+        self.env.temp_data.clear()
+        self.env.ref_context.clear()
+
+        self.write_doctree(docname, doctree)
+
+    def write_doctree(self, docname: str, doctree: nodes.document) -> None:
+        """Write the doctree to a file."""
+        # make it picklable
+        doctree.reporter = None
+        doctree.transformer = None
+
+        # Create a copy of settings object before modification because it is
+        # shared with other documents.
+        doctree.settings = doctree.settings.copy()
+        doctree.settings.warning_stream = None
+        doctree.settings.env = None
+        doctree.settings.record_dependencies = None
+
+        doctree_filename = path.join(self.doctreedir, docname + '.doctree')
+        ensuredir(path.dirname(doctree_filename))
+        with open(doctree_filename, 'wb') as f:
+            pickle.dump(doctree, f, pickle.HIGHEST_PROTOCOL)
+
+    def write(self, build_docnames: Iterable[str], updated_docnames: Sequence[str], method: str = 'update') -> None:  # NOQA
+        if build_docnames is None or build_docnames == ['__all__']:
+            # build_all
+            build_docnames = self.env.found_docs
+        if method == 'update':
+            # build updated ones as well
+            docnames = set(build_docnames) | set(updated_docnames)
+        else:
+            docnames = set(build_docnames)
+        logger.debug(__('docnames to write: %s'), ', '.join(sorted(docnames)))
+
+        # add all toctree-containing files that may have changed
+        for docname in list(docnames):
+            for tocdocname in self.env.files_to_rebuild.get(docname, set()):
+                if tocdocname in self.env.found_docs:
+                    docnames.add(tocdocname)
+        docnames.add(self.config.root_doc)
+
+        with progress_message(__('preparing documents')):
+            self.prepare_writing(docnames)
+
+        if self.parallel_ok:
+            # number of subprocesses is parallel-1 because the main process
+            # is busy loading doctrees and doing write_doc_serialized()
+            self._write_parallel(sorted(docnames),
+                                 nproc=self.app.parallel - 1)
+        else:
+            self._write_serial(sorted(docnames))
+
+    def _write_serial(self, docnames: Sequence[str]) -> None:
+        with logging.pending_warnings():
+            for docname in status_iterator(docnames, __('writing output... '), "darkgreen",
+                                           len(docnames), self.app.verbosity):
+                self.app.phase = BuildPhase.RESOLVING
+                doctree = self.env.get_and_resolve_doctree(docname, self)
+                self.app.phase = BuildPhase.WRITING
+                self.write_doc_serialized(docname, doctree)
+                self.write_doc(docname, doctree)
+
+    def _write_parallel(self, docnames: Sequence[str], nproc: int) -> None:
+        def write_process(docs: List[Tuple[str, nodes.document]]) -> None:
+            self.app.phase = BuildPhase.WRITING
+            for docname, doctree in docs:
+                self.write_doc(docname, doctree)
+
+        # warm up caches/compile templates using the first document
+        firstname, docnames = docnames[0], docnames[1:]
+        self.app.phase = BuildPhase.RESOLVING
+        doctree = self.env.get_and_resolve_doctree(firstname, self)
+        self.app.phase = BuildPhase.WRITING
+        self.write_doc_serialized(firstname, doctree)
+        self.write_doc(firstname, doctree)
+
+        tasks = ParallelTasks(nproc)
+        chunks = make_chunks(docnames, nproc)
+
+        # create a status_iterator to step progressbar after writing a document
+        # (see: ``on_chunk_done()`` function)
+        progress = status_iterator(chunks, __('writing output... '), "darkgreen",
+                                   len(chunks), self.app.verbosity)
+
+        def on_chunk_done(args: List[Tuple[str, NoneType]], result: NoneType) -> None:
+            next(progress)
+
+        self.app.phase = BuildPhase.RESOLVING
+        for chunk in chunks:
+            arg = []
+            for docname in chunk:
+                doctree = self.env.get_and_resolve_doctree(docname, self)
+                self.write_doc_serialized(docname, doctree)
+                arg.append((docname, doctree))
+            tasks.add_task(write_process, arg, on_chunk_done)
+
+        # make sure all threads have finished
+        tasks.join()
+        logger.info('')
+
+    def prepare_writing(self, docnames: Set[str]) -> None:
+        """A place where you can add logic before :meth:`write_doc` is run"""
+        raise NotImplementedError
+
+    def write_doc(self, docname: str, doctree: nodes.document) -> None:
+        """Where you actually write something to the filesystem."""
+        raise NotImplementedError
+
+    def write_doc_serialized(self, docname: str, doctree: nodes.document) -> None:
+        """Handle parts of write_doc that must be called in the main process
+        if parallel build is active.
+        """
+        pass
+
+    def finish(self) -> None:
+        """Finish the building process.
+
+        The default implementation does nothing.
+        """
+        pass
+
+    def cleanup(self) -> None:
+        """Cleanup any resources.
+
+        The default implementation does nothing.
+        """
+        pass
+
+    def get_builder_config(self, option: str, default: str) -> Any:
+        """Return a builder specific option.
+
+        This method allows customization of common builder settings by
+        inserting the name of the current builder in the option key.
+        If the key does not exist, use default as builder name.
+        """
+        # At the moment, only XXX_use_index is looked up this way.
+        # Every new builder variant must be registered in Config.config_values.
+        try:
+            optname = '%s_%s' % (self.name, option)
+            return getattr(self.config, optname)
+        except AttributeError:
+            optname = '%s_%s' % (default, option)
+            return getattr(self.config, optname)
+
+=== END OF sphinx/builders/__init__.py ===
+
+=== CURRENT CONTENTS OF sphinx/builders/html/__init__.py ===
+"""Several HTML builders."""
+
+import html
+import os
+import posixpath
+import re
+import sys
+import warnings
+from datetime import datetime
+from os import path
+from typing import IO, Any, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Type
+from urllib.parse import quote
+
+import docutils.readers.doctree
+from docutils import nodes
+from docutils.core import Publisher
+from docutils.frontend import OptionParser
+from docutils.io import DocTreeInput, StringOutput
+from docutils.nodes import Node
+from docutils.utils import relative_path
+
+from sphinx import __display_version__, package_dir
+from sphinx import version_info as sphinx_version
+from sphinx.application import Sphinx
+from sphinx.builders import Builder
+from sphinx.config import ENUM, Config
+from sphinx.deprecation import RemovedInSphinx70Warning, deprecated_alias
+from sphinx.domains import Domain, Index, IndexEntry
+from sphinx.environment import BuildEnvironment
+from sphinx.environment.adapters.asset import ImageAdapter
+from sphinx.environment.adapters.indexentries import IndexEntries
+from sphinx.environment.adapters.toctree import TocTree
+from sphinx.errors import ConfigError, ThemeError
+from sphinx.highlighting import PygmentsBridge
+from sphinx.locale import _, __
+from sphinx.search import js_index
+from sphinx.theming import HTMLThemeFactory
+from sphinx.util import isurl, logging, md5, progress_message, status_iterator
+from sphinx.util.docutils import new_document
+from sphinx.util.fileutil import copy_asset
+from sphinx.util.i18n import format_date
+from sphinx.util.inventory import InventoryFile
+from sphinx.util.matching import DOTFILES, Matcher, patmatch
+from sphinx.util.osutil import copyfile, ensuredir, os_path, relative_uri
+from sphinx.util.tags import Tags
+from sphinx.writers.html import HTMLTranslator, HTMLWriter
+from sphinx.writers.html5 import HTML5Translator
+
+#: the filename for the inventory of objects
+INVENTORY_FILENAME = 'objects.inv'
+
+logger = logging.getLogger(__name__)
+return_codes_re = re.compile('[\r\n]+')
+
+DOMAIN_INDEX_TYPE = Tuple[
+    # Index name (e.g. py-modindex)
+    str,
+    # Index class
+    Type[Index],
+    # list of (heading string, list of index entries) pairs.
+    List[Tuple[str, List[IndexEntry]]],
+    # whether sub-entries should start collapsed
+    bool
+]
+
+
+def get_stable_hash(obj: Any) -> str:
+    """
+    Return a stable hash for a Python data structure.  We can't just use
+    the md5 of str(obj) since for example dictionary items are enumerated
+    in unpredictable order due to hash randomization in newer Pythons.
+    """
+    if isinstance(obj, dict):
+        return get_stable_hash(list(obj.items()))
+    elif isinstance(obj, (list, tuple)):
+        obj = sorted(get_stable_hash(o) for o in obj)
+    return md5(str(obj).encode()).hexdigest()
+
+
+def convert_locale_to_language_tag(locale: Optional[str]) -> Optional[str]:
+    """Convert a locale string to a language tag (ex. en_US -> en-US).
+
+    refs: BCP 47 (:rfc:`5646`)
+    """
+    if locale:
+        return locale.replace('_', '-')
+    else:
+        return None
+
+
+class Stylesheet(str):
+    """A metadata of stylesheet.
+
+    To keep compatibility with old themes, an instance of stylesheet behaves as
+    its filename (str).
+    """
+
+    attributes: Dict[str, str] = None
+    filename: str = None
+    priority: int = None
+
+    def __new__(cls, filename: str, *args: str, priority: int = 500, **attributes: Any
+                ) -> "Stylesheet":
+        self = str.__new__(cls, filename)
+        self.filename = filename
+        self.priority = priority
+        self.attributes = attributes
+        self.attributes.setdefault('rel', 'stylesheet')
+        self.attributes.setdefault('type', 'text/css')
+        if args:  # old style arguments (rel, title)
+            self.attributes['rel'] = args[0]
+            self.attributes['title'] = args[1]
+
+        return self
+
+
+class JavaScript(str):
+    """A metadata of javascript file.
+
+    To keep compatibility with old themes, an instance of javascript behaves as
+    its filename (str).
+    """
+
+    attributes: Dict[str, str] = None
+    filename: str = None
+    priority: int = None
+
+    def __new__(cls, filename: str, priority: int = 500, **attributes: str) -> "JavaScript":
+        self = str.__new__(cls, filename)
+        self.filename = filename
+        self.priority = priority
+        self.attributes = attributes
+
+        return self
+
+
+class BuildInfo:
+    """buildinfo file manipulator.
+
+    HTMLBuilder and its family are storing their own envdata to ``.buildinfo``.
+    This class is a manipulator for the file.
+    """
+
+    @classmethod
+    def load(cls, f: IO) -> "BuildInfo":
+        try:
+            lines = f.readlines()
+            assert lines[0].rstrip() == '# Sphinx build info version 1'
+            assert lines[2].startswith('config: ')
+            assert lines[3].startswith('tags: ')
+
+            build_info = BuildInfo()
+            build_info.config_hash = lines[2].split()[1].strip()
+            build_info.tags_hash = lines[3].split()[1].strip()
+            return build_info
+        except Exception as exc:
+            raise ValueError(__('build info file is broken: %r') % exc) from exc
+
+    def __init__(self, config: Config = None, tags: Tags = None, config_categories: List[str] = []) -> None:  # NOQA
+        self.config_hash = ''
+        self.tags_hash = ''
+
+        if config:
+            values = {c.name: c.value for c in config.filter(config_categories)}
+            self.config_hash = get_stable_hash(values)
+
+        if tags:
+            self.tags_hash = get_stable_hash(sorted(tags))
+
+    def __eq__(self, other: "BuildInfo") -> bool:  # type: ignore
+        return (self.config_hash == other.config_hash and
+                self.tags_hash == other.tags_hash)
+
+    def dump(self, f: IO) -> None:
+        f.write('# Sphinx build info version 1\n'
+                '# This file hashes the configuration used when building these files.'
+                ' When it is not found, a full rebuild will be done.\n'
+                'config: %s\n'
+                'tags: %s\n' %
+                (self.config_hash, self.tags_hash))
+
+
+class StandaloneHTMLBuilder(Builder):
+    """
+    Builds standalone HTML docs.
+    """
+    name = 'html'
+    format = 'html'
+    epilog = __('The HTML pages are in %(outdir)s.')
+
+    copysource = True
+    allow_parallel = True
+    out_suffix = '.html'
+    link_suffix = '.html'  # defaults to matching out_suffix
+    indexer_format: Any = js_index
+    indexer_dumps_unicode = True
+    # create links to original images from images [True/False]
+    html_scaled_image_link = True
+    supported_image_types = ['image/svg+xml', 'image/png',
+                             'image/gif', 'image/jpeg']
+    supported_remote_images = True
+    supported_data_uri_images = True
+    searchindex_filename = 'searchindex.js'
+    add_permalinks = True
+    allow_sharp_as_current_path = True
+    embedded = False  # for things like HTML help or Qt help: suppresses sidebar
+    search = True  # for things like HTML help and Apple help: suppress search
+    use_index = False
+    download_support = True  # enable download role
+
+    imgpath: str = None
+    domain_indices: List[DOMAIN_INDEX_TYPE] = []
+
+    def __init__(self, app: Sphinx, env: BuildEnvironment = None) -> None:
+        super().__init__(app, env)
+
+        # CSS files
+        self.css_files: List[Stylesheet] = []
+
+        # JS files
+        self.script_files: List[JavaScript] = []
+
+        # Cached Publisher for writing doctrees to HTML
+        reader = docutils.readers.doctree.Reader(parser_name='restructuredtext')
+        pub = Publisher(
+            reader=reader,
+            parser=reader.parser,
+            writer=HTMLWriter(self),
+            source_class=DocTreeInput,
+            destination=StringOutput(encoding='unicode'),
+        )
+        if docutils.__version_info__[:2] >= (0, 19):
+            pub.get_settings(output_encoding='unicode', traceback=True)
+        else:
+            op = pub.setup_option_parser(output_encoding='unicode', traceback=True)
+            pub.settings = op.get_default_values()
+        self._publisher = pub
+
+    def init(self) -> None:
+        self.build_info = self.create_build_info()
+        # basename of images directory
+        self.imagedir = '_images'
+        # section numbers for headings in the currently visited document
+        self.secnumbers: Dict[str, Tuple[int, ...]] = {}
+        # currently written docname
+        self.current_docname: str = None
+
+        self.init_templates()
+        self.init_highlighter()
+        self.init_css_files()
+        self.init_js_files()
+
+        html_file_suffix = self.get_builder_config('file_suffix', 'html')
+        if html_file_suffix is not None:
+            self.out_suffix = html_file_suffix
+
+        html_link_suffix = self.get_builder_config('link_suffix', 'html')
+        if html_link_suffix is not None:
+            self.link_suffix = html_link_suffix
+        else:
+            self.link_suffix = self.out_suffix
+
+        self.use_index = self.get_builder_config('use_index', 'html')
+
+    def create_build_info(self) -> BuildInfo:
+        return BuildInfo(self.config, self.tags, ['html'])
+
+    def _get_translations_js(self) -> str:
+        candidates = [path.join(dir, self.config.language,
+                                'LC_MESSAGES', 'sphinx.js')
+                      for dir in self.config.locale_dirs] + \
+                     [path.join(package_dir, 'locale', self.config.language,
+                                'LC_MESSAGES', 'sphinx.js'),
+                      path.join(sys.prefix, 'share/sphinx/locale',
+                                self.config.language, 'sphinx.js')]
+
+        for jsfile in candidates:
+            if path.isfile(jsfile):
+                return jsfile
+        return None
+
+    def _get_style_filenames(self) -> Iterator[str]:
+        if isinstance(self.config.html_style, str):
+            yield self.config.html_style
+        elif self.config.html_style is not None:
+            yield from self.config.html_style
+        elif self.theme:
+            stylesheet = self.theme.get_config('theme', 'stylesheet')
+            yield from map(str.strip, stylesheet.split(','))
+        else:
+            yield 'default.css'
+
+    def get_theme_config(self) -> Tuple[str, Dict]:
+        return self.config.html_theme, self.config.html_theme_options
+
+    def init_templates(self) -> None:
+        theme_factory = HTMLThemeFactory(self.app)
+        themename, themeoptions = self.get_theme_config()
+        self.theme = theme_factory.create(themename)
+        self.theme_options = themeoptions.copy()
+        self.create_template_bridge()
+        self.templates.init(self, self.theme)
+
+    def init_highlighter(self) -> None:
+        # determine Pygments style and create the highlighter
+        if self.config.pygments_style is not None:
+            style = self.config.pygments_style
+        elif self.theme:
+            style = self.theme.get_config('theme', 'pygments_style', 'none')
+        else:
+            style = 'sphinx'
+        self.highlighter = PygmentsBridge('html', style)
+
+        if self.theme:
+            dark_style = self.theme.get_config('theme', 'pygments_dark_style', None)
+        else:
+            dark_style = None
+
+        if dark_style is not None:
+            self.dark_highlighter = PygmentsBridge('html', dark_style)
+            self.app.add_css_file('pygments_dark.css',
+                                  media='(prefers-color-scheme: dark)',
+                                  id='pygments_dark_css')
+        else:
+            self.dark_highlighter = None
+
+    def init_css_files(self) -> None:
+        self.css_files = []
+        self.add_css_file('pygments.css', priority=200)
+
+        for filename in self._get_style_filenames():
+            self.add_css_file(filename, priority=200)
+
+        for filename, attrs in self.app.registry.css_files:
+            self.add_css_file(filename, **attrs)
+
+        for filename, attrs in self.get_builder_config('css_files', 'html'):
+            attrs.setdefault('priority', 800)  # User's CSSs are loaded after extensions'
+            self.add_css_file(filename, **attrs)
+
+    def add_css_file(self, filename: str, **kwargs: Any) -> None:
+        if '://' not in filename:
+            filename = posixpath.join('_static', filename)
+
+        self.css_files.append(Stylesheet(filename, **kwargs))
+
+    def init_js_files(self) -> None:
+        self.script_files = []
+        self.add_js_file('documentation_options.js', id="documentation_options",
+                         data_url_root='', priority=200)
+        # Remove frameworks and compatability module below in Sphinx 6.0
+        # xref RemovedInSphinx60Warning
+        self.add_js_file('jquery.js', priority=200)
+        self.add_js_file('underscore.js', priority=200)
+        self.add_js_file('_sphinx_javascript_frameworks_compat.js', priority=200)
+        self.add_js_file('doctools.js', priority=200)
+
+        for filename, attrs in self.app.registry.js_files:
+            self.add_js_file(filename, **attrs)
+
+        for filename, attrs in self.get_builder_config('js_files', 'html'):
+            attrs.setdefault('priority', 800)  # User's JSs are loaded after extensions'
+            self.add_js_file(filename, **attrs)
+
+        if self._get_translations_js():
+            self.add_js_file('translations.js')
+
+    def add_js_file(self, filename: str, **kwargs: Any) -> None:
+        if filename and '://' not in filename:
+            filename = posixpath.join('_static', filename)
+
+        self.script_files.append(JavaScript(filename, **kwargs))
+
+    @property
+    def default_translator_class(self) -> Type[nodes.NodeVisitor]:  # type: ignore
+        if self.config.html4_writer:
+            return HTMLTranslator
+        else:
+            return HTML5Translator
+
+    @property
+    def math_renderer_name(self) -> str:
+        name = self.get_builder_config('math_renderer', 'html')
+        if name is not None:
+            # use given name
+            return name
+        else:
+            # not given: choose a math_renderer from registered ones as possible
+            renderers = list(self.app.registry.html_inline_math_renderers)
+            if len(renderers) == 1:
+                # only default math_renderer (mathjax) is registered
+                return renderers[0]
+            elif len(renderers) == 2:
+                # default and another math_renderer are registered; prior the another
+                renderers.remove('mathjax')
+                return renderers[0]
+            else:
+                # many math_renderers are registered. can't choose automatically!
+                return None
+
+    def get_outdated_docs(self) -> Iterator[str]:
+        try:
+            with open(path.join(self.outdir, '.buildinfo'), encoding="utf-8") as fp:
+                buildinfo = BuildInfo.load(fp)
+
+            if self.build_info != buildinfo:
+                logger.debug('[build target] did not match: build_info ')
+                yield from self.env.found_docs
+                return
+        except ValueError as exc:
+            logger.warning(__('Failed to read build info file: %r'), exc)
+        except OSError:
+            # ignore errors on reading
+            pass
+
+        if self.templates:
+            template_mtime = self.templates.newest_template_mtime()
+        else:
+            template_mtime = 0
+        for docname in self.env.found_docs:
+            if docname not in self.env.all_docs:
+                logger.debug('[build target] did not in env: %r', docname)
+                yield docname
+                continue
+            targetname = self.get_outfilename(docname)
+            try:
+                targetmtime = path.getmtime(targetname)
+            except Exception:
+                targetmtime = 0
+            try:
+                srcmtime = max(path.getmtime(self.env.doc2path(docname)),
+                               template_mtime)
+                if srcmtime > targetmtime:
+                    logger.debug(
+                        '[build target] targetname %r(%s), template(%s), docname %r(%s)',
+                        targetname,
+                        datetime.utcfromtimestamp(targetmtime),
+                        datetime.utcfromtimestamp(template_mtime),
+                        docname,
+                        datetime.utcfromtimestamp(path.getmtime(self.env.doc2path(docname))),
+                    )
+                    yield docname
+            except OSError:
+                # source doesn't exist anymore
+                pass
+
+    def get_asset_paths(self) -> List[str]:
+        return self.config.html_extra_path + self.config.html_static_path
+
+    def render_partial(self, node: Optional[Node]) -> Dict[str, str]:
+        """Utility: Render a lone doctree node."""
+        if node is None:
+            return {'fragment': ''}
+
+        doc = new_document('<partial node>')
+        doc.append(node)
+        self._publisher.set_source(doc)
+        self._publisher.publish()
+        return self._publisher.writer.parts
+
+    def prepare_writing(self, docnames: Set[str]) -> None:
+        # create the search indexer
+        self.indexer = None
+        if self.search:
+            from sphinx.search import IndexBuilder
+            lang = self.config.html_search_language or self.config.language
+            self.indexer = IndexBuilder(self.env, lang,
+                                        self.config.html_search_options,
+                                        self.config.html_search_scorer)
+            self.load_indexer(docnames)
+
+        self.docwriter = HTMLWriter(self)
+        with warnings.catch_warnings():
+            warnings.filterwarnings('ignore', category=DeprecationWarning)
+            # DeprecationWarning: The frontend.OptionParser class will be replaced
+            # by a subclass of argparse.ArgumentParser in Docutils 0.21 or later.
+            self.docsettings: Any = OptionParser(
+                defaults=self.env.settings,
+                components=(self.docwriter,),
+                read_config_files=True).get_default_values()
+        self.docsettings.compact_lists = bool(self.config.html_compact_lists)
+
+        # determine the additional indices to include
+        self.domain_indices = []
+        # html_domain_indices can be False/True or a list of index names
+        indices_config = self.config.html_domain_indices
+        if indices_config:
+            for domain_name in sorted(self.env.domains):
+                domain: Domain = self.env.domains[domain_name]
+                for indexcls in domain.indices:
+                    indexname = '%s-%s' % (domain.name, indexcls.name)
+                    if isinstance(indices_config, list):
+                        if indexname not in indices_config:
+                            continue
+                    content, collapse = indexcls(domain).generate()
+                    if content:
+                        self.domain_indices.append(
+                            (indexname, indexcls, content, collapse))
+
+        # format the "last updated on" string, only once is enough since it
+        # typically doesn't include the time of day
+        lufmt = self.config.html_last_updated_fmt
+        if lufmt is not None:
+            self.last_updated = format_date(lufmt or _('%b %d, %Y'),
+                                            language=self.config.language)
+        else:
+            self.last_updated = None
+
+        # If the logo or favicon are urls, keep them as-is, otherwise
+        # strip the relative path as the files will be copied into _static.
+        logo = self.config.html_logo or ''
+        favicon = self.config.html_favicon or ''
+
+        if not isurl(logo):
+            logo = path.basename(logo)
+        if not isurl(favicon):
+            favicon = path.basename(favicon)
+
+        self.relations = self.env.collect_relations()
+
+        rellinks: List[Tuple[str, str, str, str]] = []
+        if self.use_index:
+            rellinks.append(('genindex', _('General Index'), 'I', _('index')))
+        for indexname, indexcls, _content, _collapse in self.domain_indices:
+            # if it has a short name
+            if indexcls.shortname:
+                rellinks.append((indexname, indexcls.localname,
+                                 '', indexcls.shortname))
+
+        # back up script_files and css_files to allow adding JS/CSS files to a specific page.
+        self._script_files = list(self.script_files)
+        self._css_files = list(self.css_files)
+        styles = list(self._get_style_filenames())
+
+        self.globalcontext = {
+            'embedded': self.embedded,
+            'project': self.config.project,
+            'release': return_codes_re.sub('', self.config.release),
+            'version': self.config.version,
+            'last_updated': self.last_updated,
+            'copyright': self.config.copyright,
+            'master_doc': self.config.root_doc,
+            'root_doc': self.config.root_doc,
+            'use_opensearch': self.config.html_use_opensearch,
+            'docstitle': self.config.html_title,
+            'shorttitle': self.config.html_short_title,
+            'show_copyright': self.config.html_show_copyright,
+            'show_search_summary': self.config.html_show_search_summary,
+            'show_sphinx': self.config.html_show_sphinx,
+            'has_source': self.config.html_copy_source,
+            'show_source': self.config.html_show_sourcelink,
+            'sourcelink_suffix': self.config.html_sourcelink_suffix,
+            'file_suffix': self.out_suffix,
+            'link_suffix': self.link_suffix,
+            'script_files': self.script_files,
+            'language': convert_locale_to_language_tag(self.config.language),
+            'css_files': self.css_files,
+            'sphinx_version': __display_version__,
+            'sphinx_version_tuple': sphinx_version,
+            'docutils_version_info': docutils.__version_info__[:5],
+            'styles': styles,
+            'style': styles[-1],  # xref RemovedInSphinx70Warning
+            'rellinks': rellinks,
+            'builder': self.name,
+            'parents': [],
+            'logo': logo,
+            'favicon': favicon,
+            'html5_doctype': not self.config.html4_writer,
+        }
+        if self.theme:
+            self.globalcontext.update(
+                ('theme_' + key, val) for (key, val) in
+                self.theme.get_options(self.theme_options).items())
+        self.globalcontext.update(self.config.html_context)
+
+    def get_doc_context(self, docname: str, body: str, metatags: str) -> Dict[str, Any]:
+        """Collect items for the template context of a page."""
+        # find out relations
+        prev = next = None
+        parents = []
+        rellinks = self.globalcontext['rellinks'][:]
+        related = self.relations.get(docname)
+        titles = self.env.titles
+        if related and related[2]:
+            try:
+                next = {
+                    'link': self.get_relative_uri(docname, related[2]),
+                    'title': self.render_partial(titles[related[2]])['title']
+                }
+                rellinks.append((related[2], next['title'], 'N', _('next')))
+            except KeyError:
+                next = None
+        if related and related[1]:
+            try:
+                prev = {
+                    'link': self.get_relative_uri(docname, related[1]),
+                    'title': self.render_partial(titles[related[1]])['title']
+                }
+                rellinks.append((related[1], prev['title'], 'P', _('previous')))
+            except KeyError:
+                # the relation is (somehow) not in the TOC tree, handle
+                # that gracefully
+                prev = None
+        while related and related[0]:
+            try:
+                parents.append(
+                    {'link': self.get_relative_uri(docname, related[0]),
+                     'title': self.render_partial(titles[related[0]])['title']})
+            except KeyError:
+                pass
+            related = self.relations.get(related[0])
+        if parents:
+            # remove link to the master file; we have a generic
+            # "back to index" link already
+            parents.pop()
+        parents.reverse()
+
+        # title rendered as HTML
+        title_node = self.env.longtitles.get(docname)
+        title = self.render_partial(title_node)['title'] if title_node else ''
+
+        # Suffix for the document
+        source_suffix = self.env.doc2path(docname, False)[len(docname):]
+
+        # the name for the copied source
+        if self.config.html_copy_source:
+            sourcename = docname + source_suffix
+            if source_suffix != self.config.html_sourcelink_suffix:
+                sourcename += self.config.html_sourcelink_suffix
+        else:
+            sourcename = ''
+
+        # metadata for the document
+        meta = self.env.metadata.get(docname)
+
+        # local TOC and global TOC tree
+        self_toc = TocTree(self.env).get_toc_for(docname, self)
+        toc = self.render_partial(self_toc)['fragment']
+
+        return {
+            'parents': parents,
+            'prev': prev,
+            'next': next,
+            'title': title,
+            'meta': meta,
+            'body': body,
+            'metatags': metatags,
+            'rellinks': rellinks,
+            'sourcename': sourcename,
+            'toc': toc,
+            # only display a TOC if there's more than one item to show
+            'display_toc': (self.env.toc_num_entries[docname] > 1),
+            'page_source_suffix': source_suffix,
+        }
+
+    def write_doc(self, docname: str, doctree: nodes.document) -> None:
+        destination = StringOutput(encoding='utf-8')
+        doctree.settings = self.docsettings
+
+        self.secnumbers = self.env.toc_secnumbers.get(docname, {})
+        self.fignumbers = self.env.toc_fignumbers.get(docname, {})
+        self.imgpath = relative_uri(self.get_target_uri(docname), '_images')
+        self.dlpath = relative_uri(self.get_target_uri(docname), '_downloads')
+        self.current_docname = docname
+        self.docwriter.write(doctree, destination)
+        self.docwriter.assemble_parts()
+        body = self.docwriter.parts['fragment']
+        metatags = self.docwriter.clean_meta
+
+        ctx = self.get_doc_context(docname, body, metatags)
+        self.handle_page(docname, ctx, event_arg=doctree)
+
+    def write_doc_serialized(self, docname: str, doctree: nodes.document) -> None:
+        self.imgpath = relative_uri(self.get_target_uri(docname), self.imagedir)
+        self.post_process_images(doctree)
+        title_node = self.env.longtitles.get(docname)
+        title = self.render_partial(title_node)['title'] if title_node else ''
+        self.index_page(docname, doctree, title)
+
+    def finish(self) -> None:
+        self.finish_tasks.add_task(self.gen_indices)
+        self.finish_tasks.add_task(self.gen_pages_from_extensions)
+        self.finish_tasks.add_task(self.gen_additional_pages)
+        self.finish_tasks.add_task(self.copy_image_files)
+        self.finish_tasks.add_task(self.copy_download_files)
+        self.finish_tasks.add_task(self.copy_static_files)
+        self.finish_tasks.add_task(self.copy_extra_files)
+        self.finish_tasks.add_task(self.write_buildinfo)
+
+        # dump the search index
+        self.handle_finish()
+
+    @progress_message(__('generating indices'))
+    def gen_indices(self) -> None:
+        # the global general index
+        if self.use_index:
+            self.write_genindex()
+
+        # the global domain-specific indices
+        self.write_domain_indices()
+
+    def gen_pages_from_extensions(self) -> None:
+        # pages from extensions
+        for pagelist in self.events.emit('html-collect-pages'):
+            for pagename, context, template in pagelist:
+                self.handle_page(pagename, context, template)
+
+    @progress_message(__('writing additional pages'))
+    def gen_additional_pages(self) -> None:
+        # additional pages from conf.py
+        for pagename, template in self.config.html_additional_pages.items():
+            logger.info(pagename + ' ', nonl=True)
+            self.handle_page(pagename, {}, template)
+
+        # the search page
+        if self.search:
+            logger.info('search ', nonl=True)
+            self.handle_page('search', {}, 'search.html')
+
+        # the opensearch xml file
+        if self.config.html_use_opensearch and self.search:
+            logger.info('opensearch ', nonl=True)
+            fn = path.join(self.outdir, '_static', 'opensearch.xml')
+            self.handle_page('opensearch', {}, 'opensearch.xml', outfilename=fn)
+
+    def write_genindex(self) -> None:
+        # the total count of lines for each index letter, used to distribute
+        # the entries into two columns
+        genindex = IndexEntries(self.env).create_index(self)
+        indexcounts = []
+        for _k, entries in genindex:
+            indexcounts.append(sum(1 + len(subitems)
+                                   for _, (_, subitems, _) in entries))
+
+        genindexcontext = {
+            'genindexentries': genindex,
+            'genindexcounts': indexcounts,
+            'split_index': self.config.html_split_index,
+        }
+        logger.info('genindex ', nonl=True)
+
+        if self.config.html_split_index:
+            self.handle_page('genindex', genindexcontext,
+                             'genindex-split.html')
+            self.handle_page('genindex-all', genindexcontext,
+                             'genindex.html')
+            for (key, entries), count in zip(genindex, indexcounts):
+                ctx = {'key': key, 'entries': entries, 'count': count,
+                       'genindexentries': genindex}
+                self.handle_page('genindex-' + key, ctx,
+                                 'genindex-single.html')
+        else:
+            self.handle_page('genindex', genindexcontext, 'genindex.html')
+
+    def write_domain_indices(self) -> None:
+        for indexname, indexcls, content, collapse in self.domain_indices:
+            indexcontext = {
+                'indextitle': indexcls.localname,
+                'content': content,
+                'collapse_index': collapse,
+            }
+            logger.info(indexname + ' ', nonl=True)
+            self.handle_page(indexname, indexcontext, 'domainindex.html')
+
+    def copy_image_files(self) -> None:
+        if self.images:
+            stringify_func = ImageAdapter(self.app.env).get_original_image_uri
+            ensuredir(path.join(self.outdir, self.imagedir))
+            for src in status_iterator(self.images, __('copying images... '), "brown",
+                                       len(self.images), self.app.verbosity,
+                                       stringify_func=stringify_func):
+                dest = self.images[src]
+                try:
+                    copyfile(path.join(self.srcdir, src),
+                             path.join(self.outdir, self.imagedir, dest))
+                except Exception as err:
+                    logger.warning(__('cannot copy image file %r: %s'),
+                                   path.join(self.srcdir, src), err)
+
+    def copy_download_files(self) -> None:
+        def to_relpath(f: str) -> str:
+            return relative_path(self.srcdir, f)
+
+        # copy downloadable files
+        if self.env.dlfiles:
+            ensuredir(path.join(self.outdir, '_downloads'))
+            for src in status_iterator(self.env.dlfiles, __('copying downloadable files... '),
+                                       "brown", len(self.env.dlfiles), self.app.verbosity,
+                                       stringify_func=to_relpath):
+                try:
+                    dest = path.join(self.outdir, '_downloads', self.env.dlfiles[src][1])
+                    ensuredir(path.dirname(dest))
+                    copyfile(path.join(self.srcdir, src), dest)
+                except OSError as err:
+                    logger.warning(__('cannot copy downloadable file %r: %s'),
+                                   path.join(self.srcdir, src), err)
+
+    def create_pygments_style_file(self) -> None:
+        """create a style file for pygments."""
+        with open(path.join(self.outdir, '_static', 'pygments.css'), 'w',
+                  encoding="utf-8") as f:
+            f.write(self.highlighter.get_stylesheet())
+
+        if self.dark_highlighter:
+            with open(path.join(self.outdir, '_static', 'pygments_dark.css'), 'w',
+                      encoding="utf-8") as f:
+                f.write(self.dark_highlighter.get_stylesheet())
+
+    def copy_translation_js(self) -> None:
+        """Copy a JavaScript file for translations."""
+        jsfile = self._get_translations_js()
+        if jsfile:
+            copyfile(jsfile, path.join(self.outdir, '_static', 'translations.js'))
+
+    def copy_stemmer_js(self) -> None:
+        """Copy a JavaScript file for stemmer."""
+        if self.indexer is not None:
+            if hasattr(self.indexer, 'get_js_stemmer_rawcodes'):
+                for jsfile in self.indexer.get_js_stemmer_rawcodes():
+                    copyfile(jsfile, path.join(self.outdir, '_static', path.basename(jsfile)))
+            else:
+                jsfile = self.indexer.get_js_stemmer_rawcode()
+                if jsfile:
+                    copyfile(jsfile, path.join(self.outdir, '_static', '_stemmer.js'))
+
+    def copy_theme_static_files(self, context: Dict[str, Any]) -> None:
+        def onerror(filename: str, error: Exception) -> None:
+            logger.warning(__('Failed to copy a file in html_static_file: %s: %r'),
+                           filename, error)
+
+        if self.theme:
+            for entry in self.theme.get_theme_dirs()[::-1]:
+                copy_asset(path.join(entry, 'static'),
+                           path.join(self.outdir, '_static'),
+                           excluded=DOTFILES, context=context,
+                           renderer=self.templates, onerror=onerror)
+
+    def copy_html_static_files(self, context: Dict) -> None:
+        def onerror(filename: str, error: Exception) -> None:
+            logger.warning(__('Failed to copy a file in html_static_file: %s: %r'),
+                           filename, error)
+
+        excluded = Matcher(self.config.exclude_patterns + ["**/.*"])
+        for entry in self.config.html_static_path:
+            copy_asset(path.join(self.confdir, entry),
+                       path.join(self.outdir, '_static'),
+                       excluded, context=context, renderer=self.templates, onerror=onerror)
+
+    def copy_html_logo(self) -> None:
+        if self.config.html_logo and not isurl(self.config.html_logo):
+            copy_asset(path.join(self.confdir, self.config.html_logo),
+                       path.join(self.outdir, '_static'))
+
+    def copy_html_favicon(self) -> None:
+        if self.config.html_favicon and not isurl(self.config.html_favicon):
+            copy_asset(path.join(self.confdir, self.config.html_favicon),
+                       path.join(self.outdir, '_static'))
+
+    def copy_static_files(self) -> None:
+        try:
+            with progress_message(__('copying static files')):
+                ensuredir(path.join(self.outdir, '_static'))
+
+                # prepare context for templates
+                context = self.globalcontext.copy()
+                if self.indexer is not None:
+                    context.update(self.indexer.context_for_searchtool())
+
+                self.create_pygments_style_file()
+                self.copy_translation_js()
+                self.copy_stemmer_js()
+                self.copy_theme_static_files(context)
+                self.copy_html_static_files(context)
+                self.copy_html_logo()
+                self.copy_html_favicon()
+        except OSError as err:
+            logger.warning(__('cannot copy static file %r'), err)
+
+    def copy_extra_files(self) -> None:
+        """copy html_extra_path files."""
+        try:
+            with progress_message(__('copying extra files')):
+                excluded = Matcher(self.config.exclude_patterns)
+                for extra_path in self.config.html_extra_path:
+                    entry = path.join(self.confdir, extra_path)
+                    copy_asset(entry, self.outdir, excluded)
+        except OSError as err:
+            logger.warning(__('cannot copy extra file %r'), err)
+
+    def write_buildinfo(self) -> None:
+        try:
+            with open(path.join(self.outdir, '.buildinfo'), 'w', encoding="utf-8") as fp:
+                self.build_info.dump(fp)
+        except OSError as exc:
+            logger.warning(__('Failed to write build info file: %r'), exc)
+
+    def cleanup(self) -> None:
+        # clean up theme stuff
+        if self.theme:
+            self.theme.cleanup()
+
+    def post_process_images(self, doctree: Node) -> None:
+        """Pick the best candidate for an image and link down-scaled images to
+        their high res version.
+        """
+        Builder.post_process_images(self, doctree)
+
+        if self.config.html_scaled_image_link and self.html_scaled_image_link:
+            for node in doctree.findall(nodes.image):
+                if not any((key in node) for key in ['scale', 'width', 'height']):
+                    # resizing options are not given. scaled image link is available
+                    # only for resized images.
+                    continue
+                elif isinstance(node.parent, nodes.reference):
+                    # A image having hyperlink target
+                    continue
+                elif 'no-scaled-link' in node['classes']:
+                    # scaled image link is disabled for this node
+                    continue
+
+                uri = node['uri']
+                reference = nodes.reference('', '', internal=True)
+                if uri in self.images:
+                    reference['refuri'] = posixpath.join(self.imgpath,
+                                                         self.images[uri])
+                else:
+                    reference['refuri'] = uri
+                node.replace_self(reference)
+                reference.append(node)
+
+    def load_indexer(self, docnames: Iterable[str]) -> None:
+        keep = set(self.env.all_docs) - set(docnames)
+        try:
+            searchindexfn = path.join(self.outdir, self.searchindex_filename)
+            if self.indexer_dumps_unicode:
+                with open(searchindexfn, encoding='utf-8') as ft:
+                    self.indexer.load(ft, self.indexer_format)
+            else:
+                with open(searchindexfn, 'rb') as fb:
+                    self.indexer.load(fb, self.indexer_format)
+        except (OSError, ValueError):
+            if keep:
+                logger.warning(__('search index couldn\'t be loaded, but not all '
+                                  'documents will be built: the index will be '
+                                  'incomplete.'))
+        # delete all entries for files that will be rebuilt
+        self.indexer.prune(keep)
+
+    def index_page(self, pagename: str, doctree: nodes.document, title: str) -> None:
+        # only index pages with title
+        if self.indexer is not None and title:
+            filename = self.env.doc2path(pagename, base=None)
+            metadata = self.env.metadata.get(pagename, {})
+            if 'nosearch' in metadata:
+                self.indexer.feed(pagename, filename, '', new_document(''))
+            else:
+                self.indexer.feed(pagename, filename, title, doctree)
+
+    def _get_local_toctree(self, docname: str, collapse: bool = True, **kwargs: Any) -> str:
+        if 'includehidden' not in kwargs:
+            kwargs['includehidden'] = False
+        if kwargs.get('maxdepth') == '':
+            kwargs.pop('maxdepth')
+        return self.render_partial(TocTree(self.env).get_toctree_for(
+            docname, self, collapse, **kwargs))['fragment']
+
+    def get_outfilename(self, pagename: str) -> str:
+        return path.join(self.outdir, os_path(pagename) + self.out_suffix)
+
+    def add_sidebars(self, pagename: str, ctx: Dict) -> None:
+        def has_wildcard(pattern: str) -> bool:
+            return any(char in pattern for char in '*?[')
+
+        sidebars = None
+        matched = None
+        customsidebar = None
+
+        # default sidebars settings for selected theme
+        if self.theme.name == 'alabaster':
+            # provide default settings for alabaster (for compatibility)
+            # Note: this will be removed before Sphinx-2.0
+            try:
+                # get default sidebars settings from alabaster (if defined)
+                theme_default_sidebars = self.theme.config.get('theme', 'sidebars')
+                if theme_default_sidebars:
+                    sidebars = [name.strip() for name in theme_default_sidebars.split(',')]
+            except Exception:
+                # fallback to better default settings
+                sidebars = ['about.html', 'navigation.html', 'relations.html',
+                            'searchbox.html', 'donate.html']
+        else:
+            theme_default_sidebars = self.theme.get_config('theme', 'sidebars', None)
+            if theme_default_sidebars:
+                sidebars = [name.strip() for name in theme_default_sidebars.split(',')]
+
+        # user sidebar settings
+        html_sidebars = self.get_builder_config('sidebars', 'html')
+        for pattern, patsidebars in html_sidebars.items():
+            if patmatch(pagename, pattern):
+                if matched:
+                    if has_wildcard(pattern):
+                        # warn if both patterns contain wildcards
+                        if has_wildcard(matched):
+                            logger.warning(__('page %s matches two patterns in '
+                                              'html_sidebars: %r and %r'),
+                                           pagename, matched, pattern)
+                        # else the already matched pattern is more specific
+                        # than the present one, because it contains no wildcard
+                        continue
+                matched = pattern
+                sidebars = patsidebars
+
+        if sidebars is None:
+            # keep defaults
+            pass
+
+        ctx['sidebars'] = sidebars
+        ctx['customsidebar'] = customsidebar
+
+    # --------- these are overwritten by the serialization builder
+
+    def get_target_uri(self, docname: str, typ: str = None) -> str:
+        return quote(docname) + self.link_suffix
+
+    def handle_page(self, pagename: str, addctx: Dict, templatename: str = 'page.html',
+                    outfilename: Optional[str] = None, event_arg: Any = None) -> None:
+        ctx = self.globalcontext.copy()
+        # current_page_name is backwards compatibility
+        ctx['pagename'] = ctx['current_page_name'] = pagename
+        ctx['encoding'] = self.config.html_output_encoding
+        default_baseuri = self.get_target_uri(pagename)
+        # in the singlehtml builder, default_baseuri still contains an #anchor
+        # part, which relative_uri doesn't really like...
+        default_baseuri = default_baseuri.rsplit('#', 1)[0]
+
+        if self.config.html_baseurl:
+            ctx['pageurl'] = posixpath.join(self.config.html_baseurl,
+                                            pagename + self.out_suffix)
+        else:
+            ctx['pageurl'] = None
+
+        def pathto(otheruri: str, resource: bool = False, baseuri: str = default_baseuri) -> str:  # NOQA
+            if resource and '://' in otheruri:
+                # allow non-local resources given by scheme
+                return otheruri
+            elif not resource:
+                otheruri = self.get_target_uri(otheruri)
+            uri = relative_uri(baseuri, otheruri) or '#'
+            if uri == '#' and not self.allow_sharp_as_current_path:
+                uri = baseuri
+            return uri
+        ctx['pathto'] = pathto
+
+        def hasdoc(name: str) -> bool:
+            if name in self.env.all_docs:
+                return True
+            elif name == 'search' and self.search:
+                return True
+            elif name == 'genindex' and self.get_builder_config('use_index', 'html'):
+                return True
+            return False
+        ctx['hasdoc'] = hasdoc
+
+        ctx['toctree'] = lambda **kwargs: self._get_local_toctree(pagename, **kwargs)
+        self.add_sidebars(pagename, ctx)
+        ctx.update(addctx)
+
+        # revert script_files and css_files
+        self.script_files[:] = self._script_files
+        self.css_files[:] = self._css_files
+
+        self.update_page_context(pagename, templatename, ctx, event_arg)
+        newtmpl = self.app.emit_firstresult('html-page-context', pagename,
+                                            templatename, ctx, event_arg)
+        if newtmpl:
+            templatename = newtmpl
+
+        # sort JS/CSS before rendering HTML
+        try:
+            # Convert script_files to list to support non-list script_files (refs: #8889)
+            ctx['script_files'] = sorted(ctx['script_files'], key=lambda js: js.priority)
+        except AttributeError:
+            # Skip sorting if users modifies script_files directly (maybe via `html_context`).
+            # refs: #8885
+            #
+            # Note: priority sorting feature will not work in this case.
+            pass
+
+        try:
+            ctx['css_files'] = sorted(ctx['css_files'], key=lambda css: css.priority)
+        except AttributeError:
+            pass
+
+        try:
+            output = self.templates.render(templatename, ctx)
+        except UnicodeError:
+            logger.warning(__("a Unicode error occurred when rendering the page %s. "
+                              "Please make sure all config values that contain "
+                              "non-ASCII content are Unicode strings."), pagename)
+            return
+        except Exception as exc:
+            raise ThemeError(__("An error happened in rendering the page %s.\nReason: %r") %
+                             (pagename, exc)) from exc
+
+        if not outfilename:
+            outfilename = self.get_outfilename(pagename)
+        # outfilename's path is in general different from self.outdir
+        ensuredir(path.dirname(outfilename))
+        try:
+            with open(outfilename, 'w', encoding=ctx['encoding'],
+                      errors='xmlcharrefreplace') as f:
+                f.write(output)
+        except OSError as err:
+            logger.warning(__("error writing file %s: %s"), outfilename, err)
+        if self.copysource and ctx.get('sourcename'):
+            # copy the source file for the "show source" link
+            source_name = path.join(self.outdir, '_sources',
+                                    os_path(ctx['sourcename']))
+            ensuredir(path.dirname(source_name))
+            copyfile(self.env.doc2path(pagename), source_name)
+
+    def update_page_context(self, pagename: str, templatename: str,
+                            ctx: Dict, event_arg: Any) -> None:
+        pass
+
+    def handle_finish(self) -> None:
+        if self.indexer:
+            self.finish_tasks.add_task(self.dump_search_index)
+        self.finish_tasks.add_task(self.dump_inventory)
+
+    @progress_message(__('dumping object inventory'))
+    def dump_inventory(self) -> None:
+        InventoryFile.dump(path.join(self.outdir, INVENTORY_FILENAME), self.env, self)
+
+    def dump_search_index(self) -> None:
+        with progress_message(__('dumping search index in %s') % self.indexer.label()):
+            self.indexer.prune(self.env.all_docs)
+            searchindexfn = path.join(self.outdir, self.searchindex_filename)
+            # first write to a temporary file, so that if dumping fails,
+            # the existing index won't be overwritten
+            if self.indexer_dumps_unicode:
+                with open(searchindexfn + '.tmp', 'w', encoding='utf-8') as ft:
+                    self.indexer.dump(ft, self.indexer_format)
+            else:
+                with open(searchindexfn + '.tmp', 'wb') as fb:
+                    self.indexer.dump(fb, self.indexer_format)
+            os.replace(searchindexfn + '.tmp', searchindexfn)
+
+
+def convert_html_css_files(app: Sphinx, config: Config) -> None:
+    """This converts string styled html_css_files to tuple styled one."""
+    html_css_files: List[Tuple[str, Dict]] = []
+    for entry in config.html_css_files:
+        if isinstance(entry, str):
+            html_css_files.append((entry, {}))
+        else:
+            try:
+                filename, attrs = entry
+                html_css_files.append((filename, attrs))
+            except Exception:
+                logger.warning(__('invalid css_file: %r, ignored'), entry)
+                continue
+
+    config.html_css_files = html_css_files  # type: ignore
+
+
+def convert_html_js_files(app: Sphinx, config: Config) -> None:
+    """This converts string styled html_js_files to tuple styled one."""
+    html_js_files: List[Tuple[str, Dict]] = []
+    for entry in config.html_js_files:
+        if isinstance(entry, str):
+            html_js_files.append((entry, {}))
+        else:
+            try:
+                filename, attrs = entry
+                html_js_files.append((filename, attrs))
+            except Exception:
+                logger.warning(__('invalid js_file: %r, ignored'), entry)
+                continue
+
+    config.html_js_files = html_js_files  # type: ignore
+
+
+def setup_css_tag_helper(app: Sphinx, pagename: str, templatename: str,
+                         context: Dict, doctree: Node) -> None:
+    """Set up css_tag() template helper.
+
+    .. note:: This set up function is added to keep compatibility with webhelper.
+    """
+    pathto = context.get('pathto')
+
+    def css_tag(css: Stylesheet) -> str:
+        attrs = []
+        for key in sorted(css.attributes):
+            value = css.attributes[key]
+            if value is not None:
+                attrs.append('%s="%s"' % (key, html.escape(value, True)))
+        attrs.append('href="%s"' % pathto(css.filename, resource=True))
+        return '<link %s />' % ' '.join(attrs)
+
+    context['css_tag'] = css_tag
+
+
+def setup_js_tag_helper(app: Sphinx, pagename: str, templatename: str,
+                        context: Dict, doctree: Node) -> None:
+    """Set up js_tag() template helper.
+
+    .. note:: This set up function is added to keep compatibility with webhelper.
+    """
+    pathto = context.get('pathto')
+
+    def js_tag(js: JavaScript) -> str:
+        attrs = []
+        body = ''
+        if isinstance(js, JavaScript):
+            for key in sorted(js.attributes):
+                value = js.attributes[key]
+                if value is not None:
+                    if key == 'body':
+                        body = value
+                    elif key == 'data_url_root':
+                        attrs.append('data-url_root="%s"' % pathto('', resource=True))
+                    else:
+                        attrs.append('%s="%s"' % (key, html.escape(value, True)))
+            if js.filename:
+                attrs.append('src="%s"' % pathto(js.filename, resource=True))
+        else:
+            # str value (old styled)
+            attrs.append('src="%s"' % pathto(js, resource=True))
+
+        if attrs:
+            return '<script %s>%s</script>' % (' '.join(attrs), body)
+        else:
+            return '<script>%s</script>' % body
+
+    context['js_tag'] = js_tag
+
+
+def setup_resource_paths(app: Sphinx, pagename: str, templatename: str,
+                         context: Dict, doctree: Node) -> None:
+    """Set up relative resource paths."""
+    pathto = context.get('pathto')
+
+    # favicon_url
+    favicon = context.get('favicon')
+    if favicon and not isurl(favicon):
+        context['favicon_url'] = pathto('_static/' + favicon, resource=True)
+    else:
+        context['favicon_url'] = favicon
+
+    # logo_url
+    logo = context.get('logo')
+    if logo and not isurl(logo):
+        context['logo_url'] = pathto('_static/' + logo, resource=True)
+    else:
+        context['logo_url'] = logo
+
+
+def validate_math_renderer(app: Sphinx) -> None:
+    if app.builder.format != 'html':
+        return
+
+    name = app.builder.math_renderer_name  # type: ignore
+    if name is None:
+        raise ConfigError(__('Many math_renderers are registered. '
+                             'But no math_renderer is selected.'))
+    elif name not in app.registry.html_inline_math_renderers:
+        raise ConfigError(__('Unknown math_renderer %r is given.') % name)
+
+
+def validate_html_extra_path(app: Sphinx, config: Config) -> None:
+    """Check html_extra_paths setting."""
+    for entry in config.html_extra_path[:]:
+        extra_path = path.normpath(path.join(app.confdir, entry))
+        if not path.exists(extra_path):
+            logger.warning(__('html_extra_path entry %r does not exist'), entry)
+            config.html_extra_path.remove(entry)
+        elif (path.splitdrive(app.outdir)[0] == path.splitdrive(extra_path)[0] and
+              path.commonpath([app.outdir, extra_path]) == app.outdir):
+            logger.warning(__('html_extra_path entry %r is placed inside outdir'), entry)
+            config.html_extra_path.remove(entry)
+
+
+def validate_html_static_path(app: Sphinx, config: Config) -> None:
+    """Check html_static_paths setting."""
+    for entry in config.html_static_path[:]:
+        static_path = path.normpath(path.join(app.confdir, entry))
+        if not path.exists(static_path):
+            logger.warning(__('html_static_path entry %r does not exist'), entry)
+            config.html_static_path.remove(entry)
+        elif (path.splitdrive(app.outdir)[0] == path.splitdrive(static_path)[0] and
+              path.commonpath([app.outdir, static_path]) == app.outdir):
+            logger.warning(__('html_static_path entry %r is placed inside outdir'), entry)
+            config.html_static_path.remove(entry)
+
+
+def validate_html_logo(app: Sphinx, config: Config) -> None:
+    """Check html_logo setting."""
+    if (config.html_logo and
+            not path.isfile(path.join(app.confdir, config.html_logo)) and
+            not isurl(config.html_logo)):
+        logger.warning(__('logo file %r does not exist'), config.html_logo)
+        config.html_logo = None  # type: ignore
+
+
+def validate_html_favicon(app: Sphinx, config: Config) -> None:
+    """Check html_favicon setting."""
+    if (config.html_favicon and
+            not path.isfile(path.join(app.confdir, config.html_favicon)) and
+            not isurl(config.html_favicon)):
+        logger.warning(__('favicon file %r does not exist'), config.html_favicon)
+        config.html_favicon = None  # type: ignore
+
+
+class _stable_repr_object():
+
+    def __repr__(self):
+        return '<object>'
+
+
+UNSET = _stable_repr_object()
+
+
+def migrate_html_add_permalinks(app: Sphinx, config: Config) -> None:
+    """Migrate html_add_permalinks to html_permalinks*."""
+    html_add_permalinks = config.html_add_permalinks
+    if html_add_permalinks is UNSET:
+        return
+
+    # RemovedInSphinx60Warning
+    logger.warning(__('html_add_permalinks has been deprecated since v3.5.0. '
+                      'Please use html_permalinks and html_permalinks_icon instead.'))
+    if not html_add_permalinks:
+        config.html_permalinks = False  # type: ignore[attr-defined]
+        return
+
+    config.html_permalinks_icon = html.escape(  # type: ignore[attr-defined]
+        html_add_permalinks
+    )
+
+# for compatibility
+import sphinxcontrib.serializinghtml  # NOQA
+
+import sphinx.builders.dirhtml  # NOQA
+import sphinx.builders.singlehtml  # NOQA
+
+deprecated_alias('sphinx.builders.html',
+                 {
+                     'html5_ready': True,
+                 },
+                 RemovedInSphinx70Warning)
+
+
+def setup(app: Sphinx) -> Dict[str, Any]:
+    # builders
+    app.add_builder(StandaloneHTMLBuilder)
+
+    # config values
+    app.add_config_value('html_theme', 'alabaster', 'html')
+    app.add_config_value('html_theme_path', [], 'html')
+    app.add_config_value('html_theme_options', {}, 'html')
+    app.add_config_value('html_title',
+                         lambda self: _('%s %s documentation') % (self.project, self.release),
+                         'html', [str])
+    app.add_config_value('html_short_title', lambda self: self.html_title, 'html')
+    app.add_config_value('html_style', None, 'html', [list, str])
+    app.add_config_value('html_logo', None, 'html', [str])
+    app.add_config_value('html_favicon', None, 'html', [str])
+    app.add_config_value('html_css_files', [], 'html')
+    app.add_config_value('html_js_files', [], 'html')
+    app.add_config_value('html_static_path', [], 'html')
+    app.add_config_value('html_extra_path', [], 'html')
+    app.add_config_value('html_last_updated_fmt', None, 'html', [str])
+    app.add_config_value('html_sidebars', {}, 'html')
+    app.add_config_value('html_additional_pages', {}, 'html')
+    app.add_config_value('html_domain_indices', True, 'html', [list])
+    app.add_config_value('html_add_permalinks', UNSET, 'html')
+    app.add_config_value('html_permalinks', True, 'html')
+    app.add_config_value('html_permalinks_icon', '¶', 'html')
+    app.add_config_value('html_use_index', True, 'html')
+    app.add_config_value('html_split_index', False, 'html')
+    app.add_config_value('html_copy_source', True, 'html')
+    app.add_config_value('html_show_sourcelink', True, 'html')
+    app.add_config_value('html_sourcelink_suffix', '.txt', 'html')
+    app.add_config_value('html_use_opensearch', '', 'html')
+    app.add_config_value('html_file_suffix', None, 'html', [str])
+    app.add_config_value('html_link_suffix', None, 'html', [str])
+    app.add_config_value('html_show_copyright', True, 'html')
+    app.add_config_value('html_show_search_summary', True, 'html')
+    app.add_config_value('html_show_sphinx', True, 'html')
+    app.add_config_value('html_context', {}, 'html')
+    app.add_config_value('html_output_encoding', 'utf-8', 'html')
+    app.add_config_value('html_compact_lists', True, 'html')
+    app.add_config_value('html_secnumber_suffix', '. ', 'html')
+    app.add_config_value('html_search_language', None, 'html', [str])
+    app.add_config_value('html_search_options', {}, 'html')
+    app.add_config_value('html_search_scorer', '', None)
+    app.add_config_value('html_scaled_image_link', True, 'html')
+    app.add_config_value('html_baseurl', '', 'html')
+    app.add_config_value('html_codeblock_linenos_style', 'inline', 'html',  # RemovedInSphinx60Warning  # NOQA
+                         ENUM('table', 'inline'))
+    app.add_config_value('html_math_renderer', None, 'env')
+    app.add_config_value('html4_writer', False, 'html')
+
+    # events
+    app.add_event('html-collect-pages')
+    app.add_event('html-page-context')
+
+    # event handlers
+    app.connect('config-inited', convert_html_css_files, priority=800)
+    app.connect('config-inited', convert_html_js_files, priority=800)
+    app.connect('config-inited', migrate_html_add_permalinks, priority=800)
+    app.connect('config-inited', validate_html_extra_path, priority=800)
+    app.connect('config-inited', validate_html_static_path, priority=800)
+    app.connect('config-inited', validate_html_logo, priority=800)
+    app.connect('config-inited', validate_html_favicon, priority=800)
+    app.connect('builder-inited', validate_math_renderer)
+    app.connect('html-page-context', setup_css_tag_helper)
+    app.connect('html-page-context', setup_js_tag_helper)
+    app.connect('html-page-context', setup_resource_paths)
+
+    # load default math renderer
+    app.setup_extension('sphinx.ext.mathjax')
+
+    # load transforms for HTML builder
+    app.setup_extension('sphinx.builders.html.transforms')
+
+    return {
+        'version': 'builtin',
+        'parallel_read_safe': True,
+        'parallel_write_safe': True,
+    }
+
+=== END OF sphinx/builders/html/__init__.py ===
+
+=== CURRENT CONTENTS OF sphinx/builders/dirhtml.py ===
+"""Directory HTML builders."""
+
+from os import path
+from typing import Any, Dict, Optional
+
+from sphinx.application import Sphinx
+from sphinx.builders.html import StandaloneHTMLBuilder
+from sphinx.util import logging
+from sphinx.util.osutil import SEP, os_path
+
+logger = logging.getLogger(__name__)
+
+
+class DirectoryHTMLBuilder(StandaloneHTMLBuilder):
+    """
+    A StandaloneHTMLBuilder that creates all HTML pages as "index.html" in
+    a directory given by their pagename, so that generated URLs don't have
+    ``.html`` in them.
+    """
+    name = 'dirhtml'
+
+    def get_target_uri(self, docname: str, typ: Optional[str] = None) -> str:
+        if docname == 'index':
+            return ''
+        if docname.endswith(SEP + 'index'):
+            return docname[:-5]  # up to sep
+        return docname + SEP
+
+    def get_outfilename(self, pagename: str) -> str:
+        if pagename == 'index' or pagename.endswith(SEP + 'index'):
+            outfilename = path.join(self.outdir, os_path(pagename) +
+                                    self.out_suffix)
+        else:
+            outfilename = path.join(self.outdir, os_path(pagename),
+                                    'index' + self.out_suffix)
+
+        return outfilename
+
+
+def setup(app: Sphinx) -> Dict[str, Any]:
+    app.setup_extension('sphinx.builders.html')
+
+    app.add_builder(DirectoryHTMLBuilder)
+
+    return {
+        'version': 'builtin',
+        'parallel_read_safe': True,
+        'parallel_write_safe': True,
+    }
+
+=== END OF sphinx/builders/dirhtml.py ===
+
+=== CURRENT CONTENTS OF sphinx/builders/singlehtml.py ===
+"""Single HTML builders."""
+
+from os import path
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+from docutils import nodes
+from docutils.nodes import Node
+
+from sphinx.application import Sphinx
+from sphinx.builders.html import StandaloneHTMLBuilder
+from sphinx.environment.adapters.toctree import TocTree
+from sphinx.locale import __
+from sphinx.util import logging, progress_message
+from sphinx.util.console import darkgreen  # type: ignore
+from sphinx.util.nodes import inline_all_toctrees
+
+logger = logging.getLogger(__name__)
+
+
+class SingleFileHTMLBuilder(StandaloneHTMLBuilder):
+    """
+    A StandaloneHTMLBuilder subclass that puts the whole document tree on one
+    HTML page.
+    """
+    name = 'singlehtml'
+    epilog = __('The HTML page is in %(outdir)s.')
+
+    copysource = False
+
+    def get_outdated_docs(self) -> Union[str, List[str]]:  # type: ignore[override]
+        return 'all documents'
+
+    def get_target_uri(self, docname: str, typ: Optional[str] = None) -> str:
+        if docname in self.env.all_docs:
+            # all references are on the same page...
+            return self.config.root_doc + self.out_suffix + \
+                '#document-' + docname
+        else:
+            # chances are this is a html_additional_page
+            return docname + self.out_suffix
+
+    def get_relative_uri(self, from_: str, to: str, typ: Optional[str] = None) -> str:
+        # ignore source
+        return self.get_target_uri(to, typ)
+
+    def fix_refuris(self, tree: Node) -> None:
+        # fix refuris with double anchor
+        fname = self.config.root_doc + self.out_suffix
+        for refnode in tree.findall(nodes.reference):
+            if 'refuri' not in refnode:
+                continue
+            refuri = refnode['refuri']
+            hashindex = refuri.find('#')
+            if hashindex < 0:
+                continue
+            hashindex = refuri.find('#', hashindex + 1)
+            if hashindex >= 0:
+                refnode['refuri'] = fname + refuri[hashindex:]
+
+    def _get_local_toctree(self, docname: str, collapse: bool = True, **kwargs: Any) -> str:
+        if 'includehidden' not in kwargs:
+            kwargs['includehidden'] = False
+        toctree = TocTree(self.env).get_toctree_for(docname, self, collapse, **kwargs)
+        if toctree is not None:
+            self.fix_refuris(toctree)
+        return self.render_partial(toctree)['fragment']
+
+    def assemble_doctree(self) -> nodes.document:
+        master = self.config.root_doc
+        tree = self.env.get_doctree(master)
+        tree = inline_all_toctrees(self, set(), master, tree, darkgreen, [master])
+        tree['docname'] = master
+        self.env.resolve_references(tree, master, self)
+        self.fix_refuris(tree)
+        return tree
+
+    def assemble_toc_secnumbers(self) -> Dict[str, Dict[str, Tuple[int, ...]]]:
+        # Assemble toc_secnumbers to resolve section numbers on SingleHTML.
+        # Merge all secnumbers to single secnumber.
+        #
+        # Note: current Sphinx has refid confliction in singlehtml mode.
+        #       To avoid the problem, it replaces key of secnumbers to
+        #       tuple of docname and refid.
+        #
+        #       There are related codes in inline_all_toctres() and
+        #       HTMLTranslter#add_secnumber().
+        new_secnumbers: Dict[str, Tuple[int, ...]] = {}
+        for docname, secnums in self.env.toc_secnumbers.items():
+            for id, secnum in secnums.items():
+                alias = "%s/%s" % (docname, id)
+                new_secnumbers[alias] = secnum
+
+        return {self.config.root_doc: new_secnumbers}
+
+    def assemble_toc_fignumbers(self) -> Dict[str, Dict[str, Dict[str, Tuple[int, ...]]]]:
+        # Assemble toc_fignumbers to resolve figure numbers on SingleHTML.
+        # Merge all fignumbers to single fignumber.
+        #
+        # Note: current Sphinx has refid confliction in singlehtml mode.
+        #       To avoid the problem, it replaces key of secnumbers to
+        #       tuple of docname and refid.
+        #
+        #       There are related codes in inline_all_toctres() and
+        #       HTMLTranslter#add_fignumber().
+        new_fignumbers: Dict[str, Dict[str, Tuple[int, ...]]] = {}
+        # {'foo': {'figure': {'id2': (2,), 'id1': (1,)}}, 'bar': {'figure': {'id1': (3,)}}}
+        for docname, fignumlist in self.env.toc_fignumbers.items():
+            for figtype, fignums in fignumlist.items():
+                alias = "%s/%s" % (docname, figtype)
+                new_fignumbers.setdefault(alias, {})
+                for id, fignum in fignums.items():
+                    new_fignumbers[alias][id] = fignum
+
+        return {self.config.root_doc: new_fignumbers}
+
+    def get_doc_context(self, docname: str, body: str, metatags: str) -> Dict[str, Any]:
+        # no relation links...
+        toctree = TocTree(self.env).get_toctree_for(self.config.root_doc, self, False)
+        # if there is no toctree, toc is None
+        if toctree:
+            self.fix_refuris(toctree)
+            toc = self.render_partial(toctree)['fragment']
+            display_toc = True
+        else:
+            toc = ''
+            display_toc = False
+        return {
+            'parents': [],
+            'prev': None,
+            'next': None,
+            'docstitle': None,
+            'title': self.config.html_title,
+            'meta': None,
+            'body': body,
+            'metatags': metatags,
+            'rellinks': [],
+            'sourcename': '',
+            'toc': toc,
+            'display_toc': display_toc,
+        }
+
+    def write(self, *ignored: Any) -> None:
+        docnames = self.env.all_docs
+
+        with progress_message(__('preparing documents')):
+            self.prepare_writing(docnames)  # type: ignore
+
+        with progress_message(__('assembling single document')):
+            doctree = self.assemble_doctree()
+            self.env.toc_secnumbers = self.assemble_toc_secnumbers()
+            self.env.toc_fignumbers = self.assemble_toc_fignumbers()
+
+        with progress_message(__('writing')):
+            self.write_doc_serialized(self.config.root_doc, doctree)
+            self.write_doc(self.config.root_doc, doctree)
+
+    def finish(self) -> None:
+        self.write_additional_files()
+        self.copy_image_files()
+        self.copy_download_files()
+        self.copy_static_files()
+        self.copy_extra_files()
+        self.write_buildinfo()
+        self.dump_inventory()
+
+    @progress_message(__('writing additional files'))
+    def write_additional_files(self) -> None:
+        # no indices or search pages are supported
+
+        # additional pages from conf.py
+        for pagename, template in self.config.html_additional_pages.items():
+            logger.info(' ' + pagename, nonl=True)
+            self.handle_page(pagename, {}, template)
+
+        if self.config.html_use_opensearch:
+            logger.info(' opensearch', nonl=True)
+            fn = path.join(self.outdir, '_static', 'opensearch.xml')
+            self.handle_page('opensearch', {}, 'opensearch.xml', outfilename=fn)
+
+
+def setup(app: Sphinx) -> Dict[str, Any]:
+    app.setup_extension('sphinx.builders.html')
+
+    app.add_builder(SingleFileHTMLBuilder)
+    app.add_config_value('singlehtml_sidebars', lambda self: self.html_sidebars, 'html')
+
+    return {
+        'version': 'builtin',
+        'parallel_read_safe': True,
+        'parallel_write_safe': True,
+    }
+
+=== END OF sphinx/builders/singlehtml.py ===
+
+=== CURRENT CONTENTS OF sphinx/environment/adapters/toctree.py ===
+"""Toctree adapter for sphinx.environment."""
+
+from typing import TYPE_CHECKING, Any, Iterable, List, Optional, cast
+
+from docutils import nodes
+from docutils.nodes import Element, Node
+
+from sphinx import addnodes
+from sphinx.locale import _, __
+from sphinx.util import logging, url_re
+from sphinx.util.matching import Matcher
+from sphinx.util.nodes import (
+    SPECIAL_TOCTREE_NAMES,
+    clean_astext,
+    process_only_nodes,
+)
+
+if TYPE_CHECKING:
+    from sphinx.builders import Builder
+    from sphinx.environment import BuildEnvironment
+
+
+logger = logging.getLogger(__name__)
+
+
+def _has_doc(builder: "Builder", docname: str) -> bool:
+    """Return whether *builder* can generate *docname*."""
+    has_doc = getattr(builder, 'has_doc', None)
+    if has_doc is not None:
+        return bool(has_doc(docname))
+
+    env = getattr(builder, 'env', None)
+    if env is not None and docname in env.all_docs:
+        return True
+
+    if (getattr(builder, 'format', None) == 'html' and
+            getattr(builder, 'name', None) != 'singlehtml'):
+        if docname == 'genindex':
+            return bool(getattr(builder, 'use_index', False))
+        elif docname == 'search':
+            return bool(getattr(builder, 'search', False))
+        elif docname == 'py-modindex':
+            return any(index[0] == 'py-modindex'
+                       for index in getattr(builder, 'domain_indices', []))
+    return False
+
+
+class TocTree:
+    def __init__(self, env: "BuildEnvironment") -> None:
+        self.env = env
+
+    def note(self, docname: str, toctreenode: addnodes.toctree) -> None:
+        """Note a TOC tree directive in a document and gather information about
+        file relations from it.
+        """
+        if toctreenode['glob']:
+            self.env.glob_toctrees.add(docname)
+        if toctreenode.get('numbered'):
+            self.env.numbered_toctrees.add(docname)
+        includefiles = toctreenode['includefiles']
+        for includefile in includefiles:
+            # note that if the included file is rebuilt, this one must be
+            # too (since the TOC of the included file could have changed)
+            self.env.files_to_rebuild.setdefault(includefile, set()).add(docname)
+        self.env.toctree_includes.setdefault(docname, []).extend(includefiles)
+
+    def resolve(self, docname: str, builder: "Builder", toctree: addnodes.toctree,
+                prune: bool = True, maxdepth: int = 0, titles_only: bool = False,
+                collapse: bool = False, includehidden: bool = False) -> Optional[Element]:
+        """Resolve a *toctree* node into individual bullet lists with titles
+        as items, returning None (if no containing titles are found) or
+        a new node.
+
+        If *prune* is True, the tree is pruned to *maxdepth*, or if that is 0,
+        to the value of the *maxdepth* option on the *toctree* node.
+        If *titles_only* is True, only toplevel document titles will be in the
+        resulting tree.
+        If *collapse* is True, all branches not containing docname will
+        be collapsed.
+        """
+        if toctree.get('hidden', False) and not includehidden:
+            return None
+
+        # For reading the following two helper function, it is useful to keep
+        # in mind the node structure of a toctree (using HTML-like node names
+        # for brevity):
+        #
+        # <ul>
+        #   <li>
+        #     <p><a></p>
+        #     <p><a></p>
+        #     ...
+        #     <ul>
+        #       ...
+        #     </ul>
+        #   </li>
+        # </ul>
+        #
+        # The transformation is made in two passes in order to avoid
+        # interactions between marking and pruning the tree (see bug #1046).
+
+        toctree_ancestors = self.get_toctree_ancestors(docname)
+        included = Matcher(self.env.config.include_patterns)
+        excluded = Matcher(self.env.config.exclude_patterns)
+
+        def _toctree_add_classes(node: Element, depth: int) -> None:
+            """Add 'toctree-l%d' and 'current' classes to the toctree."""
+            for subnode in node.children:
+                if isinstance(subnode, (addnodes.compact_paragraph,
+                                        nodes.list_item)):
+                    # for <p> and <li>, indicate the depth level and recurse
+                    subnode['classes'].append('toctree-l%d' % (depth - 1))
+                    _toctree_add_classes(subnode, depth)
+                elif isinstance(subnode, nodes.bullet_list):
+                    # for <ul>, just recurse
+                    _toctree_add_classes(subnode, depth + 1)
+                elif isinstance(subnode, nodes.reference):
+                    # for <a>, identify which entries point to the current
+                    # document and therefore may not be collapsed
+                    if subnode['refuri'] == docname:
+                        if not subnode['anchorname']:
+                            # give the whole branch a 'current' class
+                            # (useful for styling it differently)
+                            branchnode: Element = subnode
+                            while branchnode:
+                                branchnode['classes'].append('current')
+                                branchnode = branchnode.parent
+                        # mark the list_item as "on current page"
+                        if subnode.parent.parent.get('iscurrent'):
+                            # but only if it's not already done
+                            return
+                        while subnode:
+                            subnode['iscurrent'] = True
+                            subnode = subnode.parent
+
+        def _entries_from_toctree(toctreenode: addnodes.toctree, parents: List[str],
+                                  separate: bool = False, subtree: bool = False
+                                  ) -> List[Element]:
+            """Return TOC entries for a toctree node."""
+            refs = [(e[0], e[1]) for e in toctreenode['entries']]
+            entries: List[Element] = []
+            for (title, ref) in refs:
+                try:
+                    refdoc = None
+                    if url_re.match(ref):
+                        if title is None:
+                            title = ref
+                        reference = nodes.reference('', '', internal=False,
+                                                    refuri=ref, anchorname='',
+                                                    *[nodes.Text(title)])
+                        para = addnodes.compact_paragraph('', '', reference)
+                        item = nodes.list_item('', para)
+                        toc = nodes.bullet_list('', item)
+                    elif ref == 'self':
+                        # 'self' refers to the document from which this
+                        # toctree originates
+                        ref = toctreenode['parent']
+                        if not title:
+                            title = clean_astext(self.env.titles[ref])
+                        reference = nodes.reference('', '', internal=True,
+                                                    refuri=ref,
+                                                    anchorname='',
+                                                    *[nodes.Text(title)])
+                        para = addnodes.compact_paragraph('', '', reference)
+                        item = nodes.list_item('', para)
+                        # don't show subitems
+                        toc = nodes.bullet_list('', item)
+                    elif ref in SPECIAL_TOCTREE_NAMES and ref not in self.env.tocs:
+                        if ref == 'genindex':
+                            target, default_title = 'genindex', _('Index')
+                        elif ref == 'modindex':
+                            target, default_title = 'py-modindex', _('Module Index')
+                        else:
+                            target, default_title = 'search', _('Search Page')
+
+                        if not _has_doc(builder, target):
+                            continue
+
+                        if title is None:
+                            title = default_title
+                        reference = nodes.reference('', '', internal=True,
+                                                    refuri=target, anchorname='',
+                                                    *[nodes.Text(title)])
+                        para = addnodes.compact_paragraph('', '', reference)
+                        item = nodes.list_item('', para)
+                        # don't show subitems
+                        toc = nodes.bullet_list('', item)
+                    else:
+                        if ref in parents:
+                            logger.warning(__('circular toctree references '
+                                              'detected, ignoring: %s <- %s'),
+                                           ref, ' <- '.join(parents),
+                                           location=ref, type='toc', subtype='circular')
+                            continue
+                        refdoc = ref
+                        toc = self.env.tocs[ref].deepcopy()
+                        maxdepth = self.env.metadata[ref].get('tocdepth', 0)
+                        if ref not in toctree_ancestors or (prune and maxdepth > 0):
+                            self._toctree_prune(toc, 2, maxdepth, collapse)
+                        process_only_nodes(toc, builder.tags)
+                        if title and toc.children and len(toc.children) == 1:
+                            child = toc.children[0]
+                            for refnode in child.findall(nodes.reference):
+                                if refnode['refuri'] == ref and \
+                                   not refnode['anchorname']:
+                                    refnode.children = [nodes.Text(title)]
+                    if not toc.children:
+                        # empty toc means: no titles will show up in the toctree
+                        logger.warning(__('toctree contains reference to document %r that '
+                                          'doesn\'t have a title: no link will be generated'),
+                                       ref, location=toctreenode)
+                except KeyError:
+                    # this is raised if the included file does not exist
+                    if excluded(self.env.doc2path(ref, False)):
+                        message = __('toctree contains reference to excluded document %r')
+                    elif not included(self.env.doc2path(ref, False)):
+                        message = __('toctree contains reference to non-included document %r')
+                    else:
+                        message = __('toctree contains reference to nonexisting document %r')
+
+                    logger.warning(message, ref, location=toctreenode)
+                else:
+                    # if titles_only is given, only keep the main title and
+                    # sub-toctrees
+                    if titles_only:
+                        # children of toc are:
+                        # - list_item + compact_paragraph + (reference and subtoc)
+                        # - only + subtoc
+                        # - toctree
+                        children = cast(Iterable[nodes.Element], toc)
+
+                        # delete everything but the toplevel title(s)
+                        # and toctrees
+                        for toplevel in children:
+                            # nodes with length 1 don't have any children anyway
+                            if len(toplevel) > 1:
+                                subtrees = list(toplevel.findall(addnodes.toctree))
+                                if subtrees:
+                                    toplevel[1][:] = subtrees  # type: ignore
+                                else:
+                                    toplevel.pop(1)
+                    # resolve all sub-toctrees
+                    for subtocnode in list(toc.findall(addnodes.toctree)):
+                        if not (subtocnode.get('hidden', False) and
+                                not includehidden):
+                            i = subtocnode.parent.index(subtocnode) + 1
+                            for entry in _entries_from_toctree(
+                                    subtocnode, [refdoc] + parents,
+                                    subtree=True):
+                                subtocnode.parent.insert(i, entry)
+                                i += 1
+                            subtocnode.parent.remove(subtocnode)
+                    if separate:
+                        entries.append(toc)
+                    else:
+                        children = cast(Iterable[nodes.Element], toc)
+                        entries.extend(children)
+            if not subtree and not separate:
+                ret = nodes.bullet_list()
+                ret += entries
+                return [ret]
+            return entries
+
+        maxdepth = maxdepth or toctree.get('maxdepth', -1)
+        if not titles_only and toctree.get('titlesonly', False):
+            titles_only = True
+        if not includehidden and toctree.get('includehidden', False):
+            includehidden = True
+
+        # NOTE: previously, this was separate=True, but that leads to artificial
+        # separation when two or more toctree entries form a logical unit, so
+        # separating mode is no longer used -- it's kept here for history's sake
+        tocentries = _entries_from_toctree(toctree, [], separate=False)
+        if not tocentries:
+            return None
+
+        newnode = addnodes.compact_paragraph('', '')
+        caption = toctree.attributes.get('caption')
+        if caption:
+            caption_node = nodes.title(caption, '', *[nodes.Text(caption)])
+            caption_node.line = toctree.line
+            caption_node.source = toctree.source
+            caption_node.rawsource = toctree['rawcaption']
+            if hasattr(toctree, 'uid'):
+                # move uid to caption_node to translate it
+                caption_node.uid = toctree.uid  # type: ignore
+                del toctree.uid  # type: ignore
+            newnode += caption_node
+        newnode.extend(tocentries)
+        newnode['toctree'] = True
+
+        # prune the tree to maxdepth, also set toc depth and current classes
+        _toctree_add_classes(newnode, 1)
+        self._toctree_prune(newnode, 1, maxdepth if prune else 0, collapse)
+
+        if isinstance(newnode[-1], nodes.Element) and len(newnode[-1]) == 0:  # No titles found
+            return None
+
+        # set the target paths in the toctrees (they are not known at TOC
+        # generation time)
+        for refnode in newnode.findall(nodes.reference):
+            if not url_re.match(refnode['refuri']):
+                refnode['refuri'] = builder.get_relative_uri(
+                    docname, refnode['refuri']) + refnode['anchorname']
+        return newnode
+
+    def get_toctree_ancestors(self, docname: str) -> List[str]:
+        parent = {}
+        for p, children in self.env.toctree_includes.items():
+            for child in children:
+                parent[child] = p
+        ancestors: List[str] = []
+        d = docname
+        while d in parent and d not in ancestors:
+            ancestors.append(d)
+            d = parent[d]
+        return ancestors
+
+    def _toctree_prune(self, node: Element, depth: int, maxdepth: int, collapse: bool = False
+                       ) -> None:
+        """Utility: Cut a TOC at a specified depth."""
+        for subnode in node.children[:]:
+            if isinstance(subnode, (addnodes.compact_paragraph,
+                                    nodes.list_item)):
+                # for <p> and <li>, just recurse
+                self._toctree_prune(subnode, depth, maxdepth, collapse)
+            elif isinstance(subnode, nodes.bullet_list):
+                # for <ul>, determine if the depth is too large or if the
+                # entry is to be collapsed
+                if maxdepth > 0 and depth > maxdepth:
+                    subnode.parent.replace(subnode, [])
+                else:
+                    # cull sub-entries whose parents aren't 'current'
+                    if (collapse and depth > 1 and
+                            'iscurrent' not in subnode.parent):
+                        subnode.parent.remove(subnode)
+                    else:
+                        # recurse on visible children
+                        self._toctree_prune(subnode, depth + 1, maxdepth,  collapse)
+
+    def get_toc_for(self, docname: str, builder: "Builder") -> Node:
+        """Return a TOC nodetree -- for use on the same page only!"""
+        tocdepth = self.env.metadata[docname].get('tocdepth', 0)
+        try:
+            toc = self.env.tocs[docname].deepcopy()
+            self._toctree_prune(toc, 2, tocdepth)
+        except KeyError:
+            # the document does not exist anymore: return a dummy node that
+            # renders to nothing
+            return nodes.paragraph()
+        process_only_nodes(toc, builder.tags)
+        for node in toc.findall(nodes.reference):
+            node['refuri'] = node['anchorname'] or '#'
+        return toc
+
+    def get_toctree_for(self, docname: str, builder: "Builder", collapse: bool,
+                        **kwargs: Any) -> Optional[Element]:
+        """Return the global TOC nodetree."""
+        doctree = self.env.get_doctree(self.env.config.root_doc)
+        toctrees: List[Element] = []
+        if 'includehidden' not in kwargs:
+            kwargs['includehidden'] = True
+        if 'maxdepth' not in kwargs or not kwargs['maxdepth']:
+            kwargs['maxdepth'] = 0
+        else:
+            kwargs['maxdepth'] = int(kwargs['maxdepth'])
+        kwargs['collapse'] = collapse
+        for toctreenode in doctree.findall(addnodes.toctree):
+            toctree = self.resolve(docname, builder, toctreenode, prune=True, **kwargs)
+            if toctree:
+                toctrees.append(toctree)
+        if not toctrees:
+            return None
+        result = toctrees[0]
+        for toctree in toctrees[1:]:
+            result.extend(toctree.children)
+        return result
+
+=== END OF sphinx/environment/adapters/toctree.py ===
+
+=== CURRENT CONTENTS OF sphinx/environment/collectors/toctree.py ===
+"""Toctree collector for sphinx.environment."""
+
+from typing import Any, Dict, List, Optional, Set, Tuple, Type, TypeVar, cast
+
+from docutils import nodes
+from docutils.nodes import Element, Node
+
+from sphinx import addnodes
+from sphinx.application import Sphinx
+from sphinx.environment import BuildEnvironment
+from sphinx.environment.adapters.toctree import TocTree
+from sphinx.environment.collectors import EnvironmentCollector
+from sphinx.locale import __
+from sphinx.transforms import SphinxContentsFilter
+from sphinx.util import logging, url_re
+from sphinx.util.nodes import SPECIAL_TOCTREE_NAMES
+
+N = TypeVar('N')
+
+logger = logging.getLogger(__name__)
+
+
+class TocTreeCollector(EnvironmentCollector):
+    def clear_doc(self, app: Sphinx, env: BuildEnvironment, docname: str) -> None:
+        env.tocs.pop(docname, None)
+        env.toc_secnumbers.pop(docname, None)
+        env.toc_fignumbers.pop(docname, None)
+        env.toc_num_entries.pop(docname, None)
+        env.toctree_includes.pop(docname, None)
+        env.glob_toctrees.discard(docname)
+        env.numbered_toctrees.discard(docname)
+
+        for subfn, fnset in list(env.files_to_rebuild.items()):
+            fnset.discard(docname)
+            if not fnset:
+                del env.files_to_rebuild[subfn]
+
+    def merge_other(self, app: Sphinx, env: BuildEnvironment, docnames: Set[str],
+                    other: BuildEnvironment) -> None:
+        for docname in docnames:
+            env.tocs[docname] = other.tocs[docname]
+            env.toc_num_entries[docname] = other.toc_num_entries[docname]
+            if docname in other.toctree_includes:
+                env.toctree_includes[docname] = other.toctree_includes[docname]
+            if docname in other.glob_toctrees:
+                env.glob_toctrees.add(docname)
+            if docname in other.numbered_toctrees:
+                env.numbered_toctrees.add(docname)
+
+        for subfn, fnset in other.files_to_rebuild.items():
+            env.files_to_rebuild.setdefault(subfn, set()).update(fnset & set(docnames))
+
+    def process_doc(self, app: Sphinx, doctree: nodes.document) -> None:
+        """Build a TOC from the doctree and store it in the inventory."""
+        docname = app.env.docname
+        numentries = [0]  # nonlocal again...
+
+        def traverse_in_section(node: Element, cls: Type[N]) -> List[N]:
+            """Like traverse(), but stay within the same section."""
+            result: List[N] = []
+            if isinstance(node, cls):
+                result.append(node)
+            for child in node.children:
+                if isinstance(child, nodes.section):
+                    continue
+                elif isinstance(child, nodes.Element):
+                    result.extend(traverse_in_section(child, cls))
+            return result
+
+        def build_toc(node: Element, depth: int = 1) -> Optional[nodes.bullet_list]:
+            entries: List[Element] = []
+            for sectionnode in node:
+                # find all toctree nodes in this section and add them
+                # to the toc (just copying the toctree node which is then
+                # resolved in self.get_and_resolve_doctree)
+                if isinstance(sectionnode, nodes.section):
+                    title = sectionnode[0]
+                    # copy the contents of the section title, but without references
+                    # and unnecessary stuff
+                    visitor = SphinxContentsFilter(doctree)
+                    title.walkabout(visitor)
+                    nodetext = visitor.get_entry_text()
+                    if not numentries[0]:
+                        # for the very first toc entry, don't add an anchor
+                        # as it is the file's title anyway
+                        anchorname = ''
+                    else:
+                        anchorname = '#' + sectionnode['ids'][0]
+                    numentries[0] += 1
+                    # make these nodes:
+                    # list_item -> compact_paragraph -> reference
+                    reference = nodes.reference(
+                        '', '', internal=True, refuri=docname,
+                        anchorname=anchorname, *nodetext)
+                    para = addnodes.compact_paragraph('', '', reference)
+                    item: Element = nodes.list_item('', para)
+                    sub_item = build_toc(sectionnode, depth + 1)
+                    if sub_item:
+                        item += sub_item
+                    entries.append(item)
+                elif isinstance(sectionnode, addnodes.only):
+                    onlynode = addnodes.only(expr=sectionnode['expr'])
+                    blist = build_toc(sectionnode, depth)
+                    if blist:
+                        onlynode += blist.children
+                        entries.append(onlynode)
+                elif isinstance(sectionnode, nodes.Element):
+                    for toctreenode in traverse_in_section(sectionnode,
+                                                           addnodes.toctree):
+                        item = toctreenode.copy()
+                        entries.append(item)
+                        # important: do the inventory stuff
+                        TocTree(app.env).note(docname, toctreenode)
+            if entries:
+                return nodes.bullet_list('', *entries)
+            return None
+        toc = build_toc(doctree)
+        if toc:
+            app.env.tocs[docname] = toc
+        else:
+            app.env.tocs[docname] = nodes.bullet_list('')
+        app.env.toc_num_entries[docname] = numentries[0]
+
+    def get_updated_docs(self, app: Sphinx, env: BuildEnvironment) -> List[str]:
+        return self.assign_section_numbers(env) + self.assign_figure_numbers(env)
+
+    def assign_section_numbers(self, env: BuildEnvironment) -> List[str]:
+        """Assign a section number to each heading under a numbered toctree."""
+        # a list of all docnames whose section numbers changed
+        rewrite_needed = []
+
+        assigned: Set[str] = set()
+        old_secnumbers = env.toc_secnumbers
+        env.toc_secnumbers = {}
+
+        def _walk_toc(
+            node: Element, secnums: Dict, depth: int, titlenode: Optional[nodes.title] = None
+        ) -> None:
+            # titlenode is the title of the document, it will get assigned a
+            # secnumber too, so that it shows up in next/prev/parent rellinks
+            for subnode in node.children:
+                if isinstance(subnode, nodes.bullet_list):
+                    numstack.append(0)
+                    _walk_toc(subnode, secnums, depth - 1, titlenode)
+                    numstack.pop()
+                    titlenode = None
+                elif isinstance(subnode, nodes.list_item):
+                    _walk_toc(subnode, secnums, depth, titlenode)
+                    titlenode = None
+                elif isinstance(subnode, addnodes.only):
+                    # at this stage we don't know yet which sections are going
+                    # to be included; just include all of them, even if it leads
+                    # to gaps in the numbering
+                    _walk_toc(subnode, secnums, depth, titlenode)
+                    titlenode = None
+                elif isinstance(subnode, addnodes.compact_paragraph):
+                    numstack[-1] += 1
+                    reference = cast(nodes.reference, subnode[0])
+                    if depth > 0:
+                        number = list(numstack)
+                        secnums[reference['anchorname']] = tuple(numstack)
+                    else:
+                        number = None
+                        secnums[reference['anchorname']] = None
+                    reference['secnumber'] = number
+                    if titlenode:
+                        titlenode['secnumber'] = number
+                        titlenode = None
+                elif isinstance(subnode, addnodes.toctree):
+                    _walk_toctree(subnode, depth)
+
+        def _walk_toctree(toctreenode: addnodes.toctree, depth: int) -> None:
+            if depth == 0:
+                return
+            for (_title, ref) in toctreenode['entries']:
+                if (url_re.match(ref) or ref == 'self' or
+                        (ref in SPECIAL_TOCTREE_NAMES and ref not in env.tocs)):
+                    # don't mess with those
+                    continue
+                elif ref in assigned:
+                    logger.warning(__('%s is already assigned section numbers '
+                                      '(nested numbered toctree?)'), ref,
+                                   location=toctreenode, type='toc', subtype='secnum')
+                elif ref in env.tocs:
+                    secnums: Dict[str, Tuple[int, ...]] = {}
+                    env.toc_secnumbers[ref] = secnums
+                    assigned.add(ref)
+                    _walk_toc(env.tocs[ref], secnums, depth, env.titles.get(ref))
+                    if secnums != old_secnumbers.get(ref):
+                        rewrite_needed.append(ref)
+
+        for docname in env.numbered_toctrees:
+            assigned.add(docname)
+            doctree = env.get_doctree(docname)
+            for toctreenode in doctree.findall(addnodes.toctree):
+                depth = toctreenode.get('numbered', 0)
+                if depth:
+                    # every numbered toctree gets new numbering
+                    numstack = [0]
+                    _walk_toctree(toctreenode, depth)
+
+        return rewrite_needed
+
+    def assign_figure_numbers(self, env: BuildEnvironment) -> List[str]:
+        """Assign a figure number to each figure under a numbered toctree."""
+
+        rewrite_needed = []
+
+        assigned: Set[str] = set()
+        old_fignumbers = env.toc_fignumbers
+        env.toc_fignumbers = {}
+        fignum_counter: Dict[str, Dict[Tuple[int, ...], int]] = {}
+
+        def get_figtype(node: Node) -> Optional[str]:
+            for domain in env.domains.values():
+                figtype = domain.get_enumerable_node_type(node)
+                if domain.name == 'std' and not domain.get_numfig_title(node):  # type: ignore
+                    # Skip if uncaptioned node
+                    continue
+
+                if figtype:
+                    return figtype
+
+            return None
+
+        def get_section_number(docname: str, section: nodes.section) -> Tuple[int, ...]:
+            anchorname = '#' + section['ids'][0]
+            secnumbers = env.toc_secnumbers.get(docname, {})
+            if anchorname in secnumbers:
+                secnum = secnumbers.get(anchorname)
+            else:
+                secnum = secnumbers.get('')
+
+            return secnum or ()
+
+        def get_next_fignumber(figtype: str, secnum: Tuple[int, ...]) -> Tuple[int, ...]:
+            counter = fignum_counter.setdefault(figtype, {})
+
+            secnum = secnum[:env.config.numfig_secnum_depth]
+            counter[secnum] = counter.get(secnum, 0) + 1
+            return secnum + (counter[secnum],)
+
+        def register_fignumber(docname: str, secnum: Tuple[int, ...],
+                               figtype: str, fignode: Element) -> None:
+            env.toc_fignumbers.setdefault(docname, {})
+            fignumbers = env.toc_fignumbers[docname].setdefault(figtype, {})
+            figure_id = fignode['ids'][0]
+
+            fignumbers[figure_id] = get_next_fignumber(figtype, secnum)
+
+        def _walk_doctree(docname: str, doctree: Element, secnum: Tuple[int, ...]) -> None:
+            for subnode in doctree.children:
+                if isinstance(subnode, nodes.section):
+                    next_secnum = get_section_number(docname, subnode)
+                    if next_secnum:
+                        _walk_doctree(docname, subnode, next_secnum)
+                    else:
+                        _walk_doctree(docname, subnode, secnum)
+                elif isinstance(subnode, addnodes.toctree):
+                    for _title, subdocname in subnode['entries']:
+                        if (url_re.match(subdocname) or subdocname == 'self' or
+                                subdocname in SPECIAL_TOCTREE_NAMES and
+                                subdocname not in env.tocs):
+                            # don't mess with those
+                            continue
+
+                        _walk_doc(subdocname, secnum)
+                elif isinstance(subnode, nodes.Element):
+                    figtype = get_figtype(subnode)
+                    if figtype and subnode['ids']:
+                        register_fignumber(docname, secnum, figtype, subnode)
+
+                    _walk_doctree(docname, subnode, secnum)
+
+        def _walk_doc(docname: str, secnum: Tuple[int, ...]) -> None:
+            if docname not in assigned:
+                assigned.add(docname)
+                doctree = env.get_doctree(docname)
+                _walk_doctree(docname, doctree, secnum)
+
+        if env.config.numfig:
+            _walk_doc(env.config.root_doc, ())
+            for docname, fignums in env.toc_fignumbers.items():
+                if fignums != old_fignumbers.get(docname):
+                    rewrite_needed.append(docname)
+
+        return rewrite_needed
+
+
+def setup(app: Sphinx) -> Dict[str, Any]:
+    app.add_env_collector(TocTreeCollector)
+
+    return {
+        'version': 'builtin',
+        'parallel_read_safe': True,
+        'parallel_write_safe': True,
+    }
+
+=== END OF sphinx/environment/collectors/toctree.py ===
+
+=== OUTPUT OF UPSTREAM NODE analyze_toctree_special_pages ===
+IMPLEMENTATION MEMO: generated index/search pages in toctrees
+
+1. Current flow and failure points
+
+`TocTree.parse_content()` in sphinx/directives/other.py validates every non-URL, non-`self` entry against `env.found_docs`. Since `genindex`, `modindex`, and `search` are not source documents, it emits `toctree contains reference to nonexisting document ...` and does not put them into `toctree['entries']`.
+
+If parsing were bypassed and the names stored as entries, later stages would still fail or corrupt the document graph:
+
+- `TocTree.resolve()` in sphinx/environment/adapters/toctree.py assumes every non-URL/non-`self` entry is in `env.tocs`; lookup raises `KeyError`, producing the second resolution warning.
+- `TocTreeCollector.assign_figure_numbers()` walks `toctree['entries']` and calls `env.get_doctree(subdocname)`, which would try to read `genindex`, `modindex`, or `search` as documents.
+- `assign_section_numbers()` also sees entries but ignores names not in `env.tocs`; it should still skip special names explicitly.
+- `TocTree.note()`, `inline_all_toctrees()`, `collect_relations()`, `files_to_rebuild`, and `get_toctree_ancestors()` operate on `includefiles` / `toctree_includes`. Therefore the special entries must never be placed in `includefiles`.
+
+The generated pages are builder products, not documents. The correct design is:
+
+- accept the three literal names during toctree parsing;
+- store them only in `toctree['entries']`, never in `includefiles`, `found_docs`, `all_docs`, or `env.tocs`;
+- resolve them as leaf references using a builder capability query;
+- map `modindex` to the actual Python module-index page name `py-modindex`;
+- let the existing final URI pass convert target names through `builder.get_relative_uri()` exactly once.
+
+2. Shared special-name set
+
+Introduce one shared constant, for example in a neutral module already imported by both sides such as sphinx/util/nodes.py:
+
+    SPECIAL_TOCTREE_NAMES = frozenset(('genindex', 'modindex', 'search'))
+
+Use the logical names in parser state and collector state. Do not store the mapped name `py-modindex` in the parsed toctree entry for `modindex`; map it only at resolution time.
+
+3. Parsing: sphinx/directives/other.py, TocTree.parse_content()
+
+Process each literal entry in this order:
+
+1. Strip configured source suffixes and call `docname_join()` as today.
+2. Handle URL/external and `self` exactly as today.
+3. If `docname in self.env.found_docs`, treat it as a real document exactly as today. This preserves backward compatibility if a real source document is named `genindex`, `modindex`, or `search`.
+4. Otherwise, if `docname in SPECIAL_TOCTREE_NAMES`:
+   - append `(title, docname)` to `toctree['entries']`;
+   - do not append to `toctree['includefiles']`;
+   - do not remove it from `all_docnames`;
+   - do not call `env.note_reread()`;
+   - do not emit an excluded/nonexisting warning.
+5. Otherwise perform the existing excluded/nonexisting validation and warning.
+
+Consequences:
+
+- Glob expansion is unchanged. The glob branch uses `patfilter(all_docnames, patname)` and special names are not in `all_docnames`, so globs such as `gen*` do not synthesize special entries. Only literal entries are accepted.
+- Matching happens after suffix stripping and docname joining. Thus a root entry resolves to `genindex`; from a nested document, `../genindex` can resolve to the root name. Arbitrary `foo/genindex` is not silently accepted.
+- Explicit titles are preserved in the `(title, ref)` tuple. Localization is deferred until resolution: `title is None` means “use localized default”; an explicitly supplied title must not be replaced.
+- Real documents named like one of the special names take precedence because the `found_docs` check is before the special check.
+- Duplicate checking remains unchanged because these entries are not real documents.
+
+4. Preventing graph traversal: sphinx/environment/collectors/toctree.py
+
+In `TocTreeCollector.assign_section_numbers()`, inside `_walk_toctree()`, add explicit skipping for `ref in SPECIAL_TOCTREE_NAMES` alongside `url_re.match(ref) or ref == 'self'`. It will already not be in `env.tocs`, but the skip documents and enforces the invariant that special names never receive section numbers.
+
+In `TocTreeCollector.assign_figure_numbers()`, inside `_walk_doctree()` when iterating `subnode['entries']`, skip `subdocname in SPECIAL_TOCTREE_NAMES` in addition to external URLs and `self`. This is mandatory: otherwise `_walk_doc()` calls `env.get_doctree('genindex')` and fails when `numfig` is enabled.
+
+No changes are needed in `TocTree.note()`, `inline_all_toctrees()`, relation collection, or dependency handling, provided the parser does not add the names to `includefiles`. They then never become `toctree_includes`, `files_to_rebuild`, relations, inline source files, or search-indexed documents.
+
+5. Builder capability and URI contract
+
+The toctree resolver must not hard-code HTML class names or assume every builder can link to these pages. Add one small capability method to the builder API.
+
+In sphinx/builders/__init__.py, add to Builder:
+
+    def has_doc(self, docname: str) -> bool:
+        """Return whether this builder can produce/render this docname."""
+        return self.env is not None and docname in self.env.all_docs
+
+This default is correct for non-HTML builders: real documents are true; generated HTML pseudo-pages are false.
+
+The contract between TocTree.resolve() and builders is:
+
+- `builder.has_doc(target)` must return true only when the builder will actually emit a page for `target` and `builder.get_relative_uri(fromdoc, target)` will return a valid URI.
+- For special toctree entries, the target passed to this contract is the canonical generated page name: `genindex`, `py-modindex`, or `search`. In particular, `modindex` is mapped to `py-modindex` before checking or resolving.
+- `builder.get_relative_uri(fromdoc, target)` retains its existing contract and is called only for a target for which `has_doc(target)` is true. No new URI method is needed.
+- Builders that do not produce these pages need not override anything.
+- Builders that do produce them may override `has_doc()` and must ensure their existing `get_target_uri()` / `get_relative_uri()` returns the correct output-relative URI for those names.
+
+6. HTML-family behavior
+
+In sphinx/builders/html/__init__.py, add an override on StandaloneHTMLBuilder:
+
+    def has_doc(self, name: str) -> bool:
+        if super().has_doc(name):
+            return True
+        if name == 'genindex':
+            return bool(self.use_index)
+        if name == 'search':
+            return bool(self.search)
+        if name in ('modindex', 'py-modindex'):
+            return any(indexname == 'py-modindex'
+                       for indexname, _cls, _content, _collapse in self.domain_indices)
+        return False
+
+Notes:
+
+- `genindex` is available only when `html_use_index` is enabled; `self.use_index` is initialized from that setting.
+- `search` is available only when the builder's `search` capability is true.
+- `py-modindex` is available only when `prepare_writing()` actually added the Python module index to `self.domain_indices`; this correctly respects `html_domain_indices`, a list-valued exclusion, and the absence of module-index content.
+- The check accepts logical `modindex` as well as `py-modindex`, which also makes the existing template `hasdoc()` helper consistent.
+- Delegate the local `hasdoc()` helper in `StandaloneHTMLBuilder.handle_page()` to `self.has_doc(name)` so template behavior and toctree behavior cannot diverge. Preserve the existing real-document behavior via `super().has_doc()`.
+
+DirectoryHTMLBuilder needs no code change. It inherits `has_doc()`, and its existing `get_target_uri()` already maps target names to directory URLs such as `genindex/`, `py-modindex/`, and `search/`, matching `get_outfilename()` / `handle_page()` output locations.
+
+SingleFileHTMLBuilder must override `has_doc()` in sphinx/builders/singlehtml.py to return only real documents:
+
+    def has_doc(self, name: str) -> bool:
+        return name in self.env.all_docs
+
+`singlehtml` deliberately writes no search page, general index, or domain-index pages (`write_additional_files()` says indices/search are unsupported). Its inherited `get_target_uri()` would otherwise manufacture dead `genindex.html`-style links. With this override, special entries are omitted from the single-file page and from its generated toctree, without warnings.
+
+Non-HTML builders inherit the base `Builder.has_doc()` and therefore skip special entries silently. This is appropriate because there is no generated HTML page to link to. If a future non-HTML builder actually generates an equivalent target page, it can override `has_doc()` and satisfy the same URI contract.
+
+7. Resolution: sphinx/environment/adapters/toctree.py, TocTree.resolve()
+
+In the nested `_entries_from_toctree()` function, add a branch after the external-URL branch and the `self` branch, and before the normal `self.env.tocs[ref]` lookup:
+
+    elif ref in SPECIAL_TOCTREE_NAMES:
+        target, default_title = map_special_name(ref)
+        # genindex -> ('genindex', _('Index'))
+        # modindex -> ('py-modindex', _('Module Index'))
+        # search   -> ('search', _('Search Page'))
+
+        if not builder.has_doc(target):
+            continue
+
+        if title is None:
+            title = default_title
+
+        reference = nodes.reference('', '', internal=True,
+                                    refuri=target, anchorname='',
+                                    *[nodes.Text(title)])
+        para = addnodes.compact_paragraph('', '', reference)
+        item = nodes.list_item('', para)
+        toc = nodes.bullet_list('', item)
+
+Use the same three message IDs already used by StandardDomain for these generated pages: `_('Index')`, `_('Module Index')`, and `_('Search Page')`. Evaluate/retrieve the localized strings at resolution time so the active Sphinx language is honored. Do not derive them from `env.titles` or metadata, because these are not documents. Do not depend on mutable `StandardDomain.labels` entries, since a user-defined label could override them.
+
+Explicit-title behavior: if `title is not None`, use it unchanged; only substitute the localized default for `title is None`.
+
+Important URI detail: set the new reference's `refuri` to the target name (`genindex`, `py-modindex`, or `search`), not to an already-relative URI. The existing final pass in `resolve()`:
+
+    for refnode in newnode.findall(nodes.reference):
+        if not url_re.match(refnode['refuri']):
+            refnode['refuri'] = builder.get_relative_uri(
+                docname, refnode['refuri']) + refnode['anchorname']
+
+will then convert the target name exactly once. This works uniformly for `html`, `dirhtml`, and any other HTML-derived builder, and respects custom `html_link_suffix`. It also produces nested-document-relative URLs correctly because `get_relative_uri(docname, target)` computes them from both source and target URIs.
+
+The special entry is a leaf: create a one-item `bullet_list` with no subtoc, exactly like an external URL or `self` entry. Do not try to deep-copy `env.tocs[target]`, read metadata, or number it. If `builder.has_doc(target)` is false, `continue` before creating the item so no empty-toc warning is emitted for a skipped entry.
+
+The special branch must occur before the circular-reference test and before `ref in parents`. These names are never ancestors.
+
+8. Resulting behavior matrix
+
+- html: `genindex` links to genindex.html when `use_index`; `search` links to search.html when `search` is enabled; `modindex` links to py-modindex.html only when the Python module index page is generated. Explicit titles override localization. Relative links work from nested documents.
+- dirhtml: same availability rules; inherited `get_target_uri()` produces genindex/, py-modindex/, and search/ directories, matching generated directory-index output.
+- singlehtml: all three special entries are suppressed, because those pages are not generated. No warning and no dead links.
+- non-HTML (latex, text, manpage, texinfo, xml, dummy, etc.): entries are accepted at parse time without warnings but suppressed at resolution time because the builder cannot produce the page. No pseudo-documents enter the environment graph.
+
+9. Invariants to preserve
+
+- `env.found_docs`, `env.all_docs`, `env.tocs`, `env.titles`, and `env.metadata` never contain special names solely because of a toctree entry.
+- `toctree['includefiles']`, `env.toctree_includes`, `env.files_to_rebuild`, and builder relations never contain them.
+- No reread is requested.
+- Glob expansion remains strictly over real documents.
+- Real documents with these names continue to behave as real documents.
+- A builder's `has_doc(target)` is the single source of truth for whether a pseudo-page can be linked; `get_relative_uri()` is called only when it is true.
+- Tests should cover: HTML links with default and explicit titles; `modindex -> py-modindex`; dirhtml directory URIs; suppression when `html_use_index`, search, or module-index output is disabled; singlehtml suppression; non-HTML suppression without warnings; and absence of special names from `toctree_includes` / `files_to_rebuild` and from section/figure numbering walks.
+=== END OF analyze_toctree_special_pages ===
+
+=== OUTPUT OF UPSTREAM NODE implement_toctree_pipeline ===
+--- a/sphinx/util/nodes.py
++++ b/sphinx/util/nodes.py
+@@ -27,6 +27,8 @@
+ # \x00 means the "<" was backslash-escaped
+ explicit_title_re = re.compile(r'^(.+?)\s*(?<!\x00)<([^<]*?)>$', re.DOTALL)
+ caption_ref_re = explicit_title_re  # b/w compat alias
+ 
++SPECIAL_TOCTREE_NAMES = frozenset(('genindex', 'modindex', 'search'))
++
+ 
+ class NodeMatcher:
+--- a/sphinx/directives/other.py
++++ b/sphinx/directives/other.py
+@@ -13,6 +13,6 @@
+ from sphinx.locale import _, __
+ from sphinx.util import docname_join, logging, url_re
+ from sphinx.util.docutils import SphinxDirective
+ from sphinx.util.matching import Matcher, patfilter
+-from sphinx.util.nodes import explicit_title_re
++from sphinx.util.nodes import SPECIAL_TOCTREE_NAMES, explicit_title_re
+ from sphinx.util.typing import OptionSpec
+@@ -139,7 +139,10 @@ class TocTree(SphinxDirective):
+                 # absolutize filenames
+                 docname = docname_join(self.env.docname, docname)
+                 if url_re.match(ref) or ref == 'self':
+                     toctree['entries'].append((title, ref))
++                elif (docname in SPECIAL_TOCTREE_NAMES and
++                        docname not in self.env.found_docs):
++                    toctree['entries'].append((title, docname))
+                 elif docname not in self.env.found_docs:
+                     if excluded(self.env.doc2path(docname, False)):
+                         message = __('toctree contains reference to excluded document %r')
+                         subtype = 'excluded'
+--- a/sphinx/environment/collectors/toctree.py
++++ b/sphinx/environment/collectors/toctree.py
+@@ -12,6 +12,7 @@
+ from sphinx.environment.collectors import EnvironmentCollector
+ from sphinx.locale import __
+ from sphinx.transforms import SphinxContentsFilter
+ from sphinx.util import logging, url_re
++from sphinx.util.nodes import SPECIAL_TOCTREE_NAMES
+ 
+ N = TypeVar('N')
+@@ -171,7 +172,8 @@ class TocTreeCollector(EnvironmentCollector):
+             if depth == 0:
+                 return
+             for (_title, ref) in toctreenode['entries']:
+-                if url_re.match(ref) or ref == 'self':
++                if (url_re.match(ref) or ref == 'self' or
++                        (ref in SPECIAL_TOCTREE_NAMES and ref not in env.tocs)):
+                     # don't mess with those
+                     continue
+                 elif ref in assigned:
+@@ -279,9 +281,11 @@ class TocTreeCollector(EnvironmentCollector):
+                     else:
+                         _walk_doctree(docname, subnode, secnum)
+                 elif isinstance(subnode, addnodes.toctree):
+                     for _title, subdocname in subnode['entries']:
+-                        if url_re.match(subdocname) or subdocname == 'self':
++                        if (url_re.match(subdocname) or subdocname == 'self' or
++                                subdocname in SPECIAL_TOCTREE_NAMES and
++                                subdocname not in env.tocs):
+                             # don't mess with those
+                             continue
+ 
+                         _walk_doc(subdocname, secnum)
+--- a/sphinx/environment/adapters/toctree.py
++++ b/sphinx/environment/adapters/toctree.py
+@@ -5,10 +5,14 @@
+ from docutils import nodes
+ from docutils.nodes import Element, Node
+ 
+ from sphinx import addnodes
+-from sphinx.locale import __
++from sphinx.locale import _, __
+ from sphinx.util import logging, url_re
+ from sphinx.util.matching import Matcher
+-from sphinx.util.nodes import clean_astext, process_only_nodes
++from sphinx.util.nodes import (
++    SPECIAL_TOCTREE_NAMES,
++    clean_astext,
++    process_only_nodes,
++)
+ 
+ if TYPE_CHECKING:
+@@ -19,6 +23,28 @@
+ logger = logging.getLogger(__name__)
+ 
+ 
++def _has_doc(builder: "Builder", docname: str) -> bool:
++    """Return whether *builder* can generate *docname*."""
++    has_doc = getattr(builder, 'has_doc', None)
++    if has_doc is not None:
++        return bool(has_doc(docname))
++
++    env = getattr(builder, 'env', None)
++    if env is not None and docname in env.all_docs:
++        return True
++
++    if (getattr(builder, 'format', None) == 'html' and
++            getattr(builder, 'name', None) != 'singlehtml'):
++        if docname == 'genindex':
++            return bool(getattr(builder, 'use_index', False))
++        elif docname == 'search':
++            return bool(getattr(builder, 'search', False))
++        elif docname == 'py-modindex':
++            return any(index[0] == 'py-modindex'
++                       for index in getattr(builder, 'domain_indices', []))
++    return False
++
++
+ class TocTree:
+     def __init__(self, env: "BuildEnvironment") -> None:
+         self.env = env
+@@ -158,6 +184,27 @@ class TocTree:
+                         item = nodes.list_item('', para)
+                         # don't show subitems
+                         toc = nodes.bullet_list('', item)
++                    elif ref in SPECIAL_TOCTREE_NAMES and ref not in self.env.tocs:
++                        if ref == 'genindex':
++                            target, default_title = 'genindex', _('Index')
++                        elif ref == 'modindex':
++                            target, default_title = 'py-modindex', _('Module Index')
++                        else:
++                            target, default_title = 'search', _('Search Page')
++
++                        if not _has_doc(builder, target):
++                            continue
++
++                        if title is None:
++                            title = default_title
++                        reference = nodes.reference('', '', internal=True,
++                                                    refuri=target, anchorname='',
++                                                    *[nodes.Text(title)])
++                        para = addnodes.compact_paragraph('', '', reference)
++                        item = nodes.list_item('', para)
++                        # don't show subitems
++                        toc = nodes.bullet_list('', item)
+                     else:
+                         if ref in parents:
+                             logger.warning(__('circular toctree references '
+                                              'detected, ignoring: %s <- %s'),
+                                            ref, ' <- '.join(parents),
+                                            location=ref, type='toc', subtype='circular')
+                             continue
+=== END OF implement_toctree_pipeline ===
+
+YOUR INSTRUCTION:
+Implement the builder-side portion of the design memo and keep it compatible with the diff from implement_toctree_pipeline. For builders that generate genindex/modindex/search output, ensure target and relative URI computation works for these virtual names even though they are not in env.all_docs, including directory-HTML behavior; for builders that do not support these generated pages, preserve the behavior specified in the memo rather than fabricating invalid links. Reuse existing builder methods where possible and make only minimal edits from the writes list. Do not reintroduce toctree warnings or register virtual documents in env.all_docs.
+
+OUTPUT CONTRACT: output your changes as a unified diff against the repository root, with a header for EVERY file you modify or create:
+--- a/<repo/relative/path>
++++ b/<repo/relative/path>
+@@ -<old line>,<old count> +<new line>,<new count> @@
+ <unchanged context line>
+-<removed line>
++<added line>
+Copy context and removed lines exactly from the current contents above, indentation included, with 3 unchanged context lines around each change. Hunks are located by those lines, so line numbers may be approximate. For a new file, use --- /dev/null. Do not output whole files. You may add brief analysis text outside the diff.

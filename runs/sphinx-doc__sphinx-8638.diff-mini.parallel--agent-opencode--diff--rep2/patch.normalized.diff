@@ -1,0 +1,187 @@
+--- a/sphinx/domains/python.py
++++ b/sphinx/domains/python.py
+@@ -681,48 +681,86 @@
+         if not name:
+             return []
+ 
+-        matches = []  # type: List[Tuple[str, ObjectEntry]]
++        # Determine which object types are compatible with the requested role.
++        # ``None`` means that no filtering is required (generic object
++        # references such as ``obj``, as well as legacy role names without a
++        # registered object type).
++        objtypes = None
++        if type is not None:
++            objtypes = self.objtypes_for_role(type)
+ 
+-        newname = None
+-        if searchmode == 1:
+-            if type is None:
+-                objtypes = list(self.object_types)
+-            else:
+-                objtypes = self.objtypes_for_role(type)
+-            if objtypes is not None:
+-                if modname and classname:
+-                    fullname = modname + '.' + classname + '.' + name
+-                    if fullname in self.objects and self.objects[fullname].objtype in objtypes:
+-                        newname = fullname
+-                if not newname:
+-                    if modname and modname + '.' + name in self.objects and \
+-                       self.objects[modname + '.' + name].objtype in objtypes:
+-                        newname = modname + '.' + name
+-                    elif name in self.objects and self.objects[name].objtype in objtypes:
+-                        newname = name
+-                    else:
+-                        # "fuzzy" searching mode
+-                        searchname = '.' + name
+-                        matches = [(oname, self.objects[oname]) for oname in self.objects
+-                                   if oname.endswith(searchname) and
+-                                   self.objects[oname].objtype in objtypes]
++        def is_compatible(fullname: str) -> bool:
++            if fullname not in self.objects:
++                return False
++            if objtypes is None:
++                return True
++            return self.objects[fullname].objtype in objtypes
++
++        # Check exact candidates from the most specific context to the least
++        # specific one.  The class-only form matters when the current class is
++        # already fully qualified and therefore has no separate module context.
++        if searchmode == 0 and type == 'mod':
++            # only exact matches allowed for modules
++            candidates = [name]
+         else:
+-            # NOTE: searching for exact match, object type is not considered
+-            if name in self.objects:
+-                newname = name
+-            elif type == 'mod':
+-                # only exact matches allowed for modules
+-                return []
+-            elif classname and classname + '.' + name in self.objects:
+-                newname = classname + '.' + name
+-            elif modname and modname + '.' + name in self.objects:
+-                newname = modname + '.' + name
+-            elif modname and classname and \
+-                    modname + '.' + classname + '.' + name in self.objects:
+-                newname = modname + '.' + classname + '.' + name
+-        if newname is not None:
+-            matches.append((newname, self.objects[newname]))
+-        return matches
++            candidates = []  # type: List[str]
++            if modname and classname:
++                candidates.append(modname + '.' + classname + '.' + name)
++            if classname:
++                candidates.append(classname + '.' + name)
++            if modname:
++                candidates.append(modname + '.' + name)
++            candidates.append(name)
++
++        for fullname in candidates:
++            if is_compatible(fullname):
++                return [(fullname, self.objects[fullname])]
++
++        if searchmode == 0:
++            return []
++
++        # "fuzzy" searching mode, used only after all exact context-qualified
++        # candidates failed.
++        searchname = '.' + name
++        matches = [(oname, self.objects[oname]) for oname in self.objects
++                   if oname.endswith(searchname) and
++                   (objtypes is None or self.objects[oname].objtype in objtypes)]
++
++        if matches and (modname or classname):
++            # Do not select an unrelated object from another class or package
++            # merely because its name ends with the requested one.
++            if classname:
++                if modname and not classname.startswith(modname + '.'):
++                    classprefix = modname + '.' + classname + '.'
++                else:
++                    classprefix = classname + '.'
++                prefixes = [classprefix]
++            else:
++                prefixes = [modname + '.']
++
++            matches = [(oname, obj) for oname, obj in matches
++                       if any(oname.startswith(prefix) for prefix in prefixes)]
++
++        return matches
+ 
+     def resolve_xref(self, env: BuildEnvironment, fromdocname: str, builder: Builder,
+                      type: str, target: str, node: pending_xref, contnode: Element
+@@ -746,6 +784,7 @@
+             logger.warning(__('more than one target found for cross-reference %r: %s'),
+                            target, ', '.join(match[0] for match in matches),
+                            type='ref', subtype='python', location=node)
++            return None
+         name, obj = matches[0]
+ 
+         if obj[2] == 'module':
+--- a/tests/test_domain_py.py
++++ b/tests/test_domain_py.py
+@@ -205,8 +205,65 @@
+     assert (find_obj(None, 'NestedParentA.NestedChildA', 'subchild_1', 'meth') ==
+             [('NestedParentA.NestedChildA.subchild_1',
+               ('roles', 'NestedParentA.NestedChildA.subchild_1', 'method', False))])
+ 
+ 
++def test_find_obj_with_module_and_class_context(app):
++    domain = app.env.get_domain('py')
++    text = (".. py:module:: pkg.mod\n"
++            "\n"
++            ".. py:data:: limit\n"
++            "\n"
++            ".. py:class:: C\n"
++            "\n"
++            "   .. py:attribute:: limit\n"
++            "\n"
++            ".. py:module:: pkg.other\n"
++            "\n"
++            ".. py:class:: Other\n"
++            "\n"
++            "   .. py:attribute:: limit\n")
++    restructuredtext.parse(app, text)
++
++    assert 'pkg.mod.limit' in domain.objects
++    assert 'pkg.mod.C.limit' in domain.objects
++    assert 'pkg.other.Other.limit' in domain.objects
++
++    # A plain :obj: reference uses searchmode=0 and retains the module and
++    # class context.  The in-context class attribute must take precedence over
++    # the module-level data object with the same short name.
++    matches = domain.find_obj(app.env, 'pkg.mod', 'C', 'limit', 'obj', 0)
++    assert [name for name, _ in matches] == ['pkg.mod.C.limit']
++
++    # The same holds for the more specific attribute role.
++    matches = domain.find_obj(app.env, 'pkg.mod', 'C', 'limit', 'attr', 0)
++    assert [name for name, _ in matches] == ['pkg.mod.C.limit']
++
++
++def test_find_obj_with_full_class_context(app):
++    domain = app.env.get_domain('py')
++    text = (".. py:data:: limit\n"
++            "\n"
++            ".. py:class:: pkg.mod.C\n"
++            "\n"
++            "   .. py:attribute:: limit\n"
++            "\n"
++            ".. py:class:: pkg.other.Other\n"
++            "\n"
++            "   .. py:attribute:: limit\n")
++    restructuredtext.parse(app, text)
++
++    assert 'limit' in domain.objects
++    assert 'pkg.mod.C.limit' in domain.objects
++    assert 'pkg.other.Other.limit' in domain.objects
++
++    # A refspecific reference (for example, an autodoc variable field or an
++    # explicit leading-dot :obj: target) uses searchmode=1.  When the class
++    # context is already fully qualified, it must still be checked before the
++    # bare global object and unrelated suffix matches.
++    matches = domain.find_obj(app.env, None, 'pkg.mod.C', 'limit', 'obj', 1)
++    assert [name for name, _ in matches] == ['pkg.mod.C.limit']
++
++
+ def test_get_full_qualified_name():
+     env = Mock(domaindata={})
+     domain = PythonDomain(env)
+*** End Patch

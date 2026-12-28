@@ -1,0 +1,229 @@
+```diff
+--- a/sphinx/builders/linkcheck.py
++++ b/sphinx/builders/linkcheck.py
+@@
+ import json
++import posixpath
+ import queue
+ import re
+ import socket
+ import threading
+ from html.parser import HTMLParser
+ from os import path
+-from typing import Any, Dict, List, Set, Tuple
++from typing import Any, Dict, List, Optional, Set, Tuple
+ from urllib.parse import unquote, urlparse
+@@
+ class CheckExternalLinksBuilder(Builder):
+@@
+     def init(self) -> None:
+@@
+             self.workers.append(thread)
+ 
++    def _is_path_inside_srcdir(self, relpath: str) -> bool:
++        """Return True if *relpath* stays within the source directory."""
++        srcdir = path.abspath(self.srcdir)
++        filename = path.abspath(path.join(srcdir, relpath))
++
++        try:
++            if path.commonpath([srcdir, filename]) != srcdir:
++                return False
++        except (AttributeError, ValueError):
++            if filename != srcdir and not filename.startswith(srcdir + path.sep):
++                return False
++
++        try:
++            real_srcdir = path.realpath(srcdir)
++            real_filename = path.realpath(filename)
++            if path.commonpath([real_srcdir, real_filename]) != real_srcdir:
++                return False
++        except (AttributeError, OSError, ValueError):
++            pass
++
++        return True
++
++    def _get_source_suffixes(self) -> List[str]:
++        suffix = self.env.config.source_suffix
++        if isinstance(suffix, str):
++            suffixes = [suffix]
++        elif isinstance(suffix, dict):
++            suffixes = list(suffix.keys())
++        else:
++            suffixes = list(suffix)
++        return sorted(suffixes, key=len, reverse=True)
++
++    def _get_local_anchors(self, docname: str) -> Optional[Set[str]]:
++        """Return all anchor IDs defined in *docname*, or None if unavailable."""
++        anchors = set()  # type: Set[str]
++        loaded = False
++
++        try:
++            doctree = self.env.get_doctree(docname)
++            loaded = True
++            for node in doctree.traverse(nodes.Element):
++                ids = node.get('ids')
++                if ids:
++                    anchors.update(ids)
++        except Exception:
++            pass
++
++        try:
++            std_domain = self.env.domains.get('std')
++            if std_domain:
++                labels = std_domain.data.get('labels', {})
++                for label, value in labels.items():
++                    if value and value[0] == docname:
++                        if len(value) > 1 and value[1]:
++                            anchors.add(value[1])
++                        anchors.add(label)
++        except Exception:
++            pass
++
++        if not loaded and not anchors:
++            return None
++        return anchors
++
++    def check_local_link(self, uri: str, docname: str) -> Tuple[str, str, int]:
++        """Check a local link, returning its linkcheck status."""
++        if '#' in uri:
++            uri_path, raw_anchor = uri.split('#', 1)
++        else:
++            uri_path, raw_anchor = uri, None
++
++        # Query strings do not affect the target document.
++        uri_path = uri_path.split('?', 1)[0]
++        decoded_path = unquote(uri_path)
++        anchor = unquote(raw_anchor) if raw_anchor is not None else None
++
++        if anchor:
++            for rex in self.anchors_ignore:
++                if rex.match(anchor):
++                    anchor = None
++                    raw_anchor = None
++                    break
++        elif anchor == '':
++            anchor = None
++
++        trailing_slash = decoded_path.endswith('/')
++
++        if decoded_path:
++            if decoded_path.startswith('/'):
++                relpath = posixpath.normpath(decoded_path).lstrip('/')
++            else:
++                base = posixpath.dirname(docname)
++                relpath = posixpath.normpath(posixpath.join(base, decoded_path))
++
++            if relpath == '.':
++                relpath = ''
++
++            if relpath == '..' or relpath.startswith('../') or relpath.startswith('/'):
++                return ('broken',
++                        __('local link is outside the source directory: %s') % uri,
++                        0)
++        else:
++            relpath = ''
++
++        target_doc = None  # type: Optional[str]
++
++        if not decoded_path:
++            # Fragment-only or query-only link: the target is this document.
++            target_doc = docname
++        elif not relpath:
++            # A link to the source root directory (e.g. ``/`` or ``./``).
++            if not trailing_slash:
++                return 'broken', __('local link not found: %s') % uri, 0
++        else:
++            if not self._is_path_inside_srcdir(relpath):
++                return ('broken',
++                        __('local link is outside the source directory: %s') % uri,
++                        0)
++
++            doc_candidates = []  # type: List[str]
++            if trailing_slash:
++                doc_candidates.append(posixpath.join(relpath, 'index'))
++
++            if relpath.endswith('.html'):
++                doc_candidates.append(relpath[:-5])
++            elif relpath.endswith('.htm'):
++                doc_candidates.append(relpath[:-4])
++            else:
++                for suffix in self._get_source_suffixes():
++                    if suffix and relpath.endswith(suffix):
++                        doc_candidates.append(relpath[:-len(suffix)])
++                        break
++
++            doc_candidates.append(relpath)
++
++            found_docs = self.env.found_docs
++            for candidate in doc_candidates:
++                if candidate in found_docs:
++                    target_doc = candidate
++                    break
++
++            if target_doc is None:
++                filename = path.abspath(path.join(self.srcdir, relpath))
++                exists = False
++                try:
++                    if trailing_slash:
++                        exists = path.isdir(filename)
++                    else:
++                        exists = path.isfile(filename) or path.isdir(filename)
++                except OSError:
++                    exists = False
++
++                if not exists:
++                    return 'broken', __('local link not found: %s') % uri, 0
++
++        if target_doc is not None and anchor and self.app.config.linkcheck_anchors:
++            anchors = self._get_local_anchors(target_doc)
++            if anchors is not None and anchor not in anchors:
++                return ('broken',
++                        __('Anchor \'%s\' not found') % (raw_anchor or anchor),
++                        0)
++
++        return 'local', '', 0
++
+     def check_thread(self) -> None:
+@@
+         def check() -> Tuple[str, str, int]:
+             # check for various conditions without bothering the network
+-            if len(uri) == 0 or uri.startswith(('#', 'mailto:', 'ftp:')):
++            if len(uri) == 0 or uri.startswith('//'):
+                 return 'unchecked', '', 0
+-            elif not uri.startswith(('http:', 'https:')):
+-                return 'local', '', 0
+-            elif uri in self.good:
++            elif uri.startswith(('http:', 'https:')):
++                pass
++            elif re.match(r'^[a-zA-Z][a-zA-Z0-9+.-]*:', uri):
++                return 'unchecked', '', 0
++            else:
++                status, info, code = self.check_local_link(uri, docname)
++                if status == 'broken':
++                    self.broken[uri] = info
++                return status, info, code
++
++            if uri in self.good:
+                 return 'working', 'old', 0
+             elif uri in self.broken:
+                 return 'broken', self.broken[uri], 0
+@@
+     def get_target_uri(self, docname: str, typ: str = None) -> str:
+-        return ''
++        return docname + '.html'
+@@
+         # reference nodes
+         for refnode in doctree.traverse(nodes.reference):
+-            if 'refuri' not in refnode:
++            if 'refuri' in refnode:
++                uri = refnode['refuri']
++            elif 'refid' in refnode:
++                uri = '#' + refnode['refid']
++            else:
+                 continue
+-            uri = refnode['refuri']
+             lineno = get_node_line(refnode)
+             self.wqueue.put((uri, docname, lineno), False)
+             n += 1
+*** End Patch
+```

@@ -1,0 +1,42 @@
+Design for adding the core ``include-read`` event:
+
+1. Core-event registration
+   - Register it in ``sphinx/events.py`` in the ``core_events`` mapping, alongside ``source-read``, for example:
+     ``'include-read': 'relative_path, parent_docname, source text'``.
+   - This is the correct location because ``EventManager.__init__`` copies ``core_events``. It makes the event available to all builds/workers and to direct ``EventManager`` tests without requiring ``app.add_event('include-read')`` or any setup-extension change.
+
+2. Wrapping ``docutils.parsers.rst.directives.misc.include_file``
+   - In ``sphinx/directives/other.py``, import the docutils module (e.g. ``from docutils.parsers.rst.directives import misc``) and patch the module attribute ``misc.include_file``, not a locally imported name, because ``BaseInclude.run`` looks it up as a module global.
+   - Keep the existing path resolution and ``self.env.note_included(filename)`` logic. Save ``original_include_file = misc.include_file``, install a small wrapper accepting ``*args, **kwargs`` for compatibility with docutils’ signature, and delegate to ``original_include_file(*args, **kwargs)`` so docutils still handles encoding, options, ``:literal:``/``:code:``, etc.
+   - Capture the returned content, place it in a mutable one-element list ``source = [content]``, emit ``app.emit('include-read', rel_filename, env.docname, source)``, and return ``source[0]``. ``rel_filename`` is the path returned by ``relfn2path`` relative to the source directory; ``env.docname`` is the parent document. This mirrors ``source-read`` in ``sphinx/io.py``, where handlers mutate ``source[0]`` in place.
+
+3. Environment access
+   - Obtain the Sphinx environment inside ``Include.run`` via
+     ``env = self.state_machine.document.settings.env``
+     rather than relying on a directive-local ``self.env`` attribute. Obtain the application from that environment (e.g. ``env.app``) for ``app.emit(...)``, and use ``env.docname`` for the parent document name.
+   - The ``<...>`` docutils-standard include branch can keep its existing early return; there is no source-relative path for it, so it need not install the wrapper.
+
+4. Restoration
+   - Put ``return super().run()`` inside a ``try`` block and restore
+     ``misc.include_file = original_include_file`` in a ``finally`` block. This guarantees the process-global docutils function is restored even if parsing or an event handler raises, and nested includes naturally save/restore the previous wrapper.
+
+Sketch:
+
+    env = self.state_machine.document.settings.env
+    original_include_file = misc.include_file
+
+    def include_file_with_event(*args, **kwargs):
+        content = original_include_file(*args, **kwargs)
+        source = [content]
+        env.app.emit('include-read', rel_filename, env.docname, source)
+        return source[0]
+
+    misc.include_file = include_file_with_event
+    try:
+        return super().run()
+    finally:
+        misc.include_file = original_include_file
+
+Test conventions:
+- ``tests/test_events.py`` unit-tests ``EventManager`` directly with a dummy app (``EventManager(object())`` or ``FakeApp``), using ``events.connect(event, callback, priority=...)`` and ``events.emit(...)``; it checks priority ordering, conversion of handler exceptions to ``ExtensionError``, ``allowed_exceptions`` pass-through, and ``pdb`` behavior. Event names come straight from ``core_events``, so registering ``include-read`` there makes it usable in the same style.
+- Directive/integration tests live in files such as ``tests/test_directive_other.py`` and use the ``@pytest.mark.sphinx(testroot=...)`` fixture plus helpers such as ``sphinx.testing.restructuredtext.parse(app, text, docname)`` and ``assert_node``. An integration test should connect an ``include-read`` callback, mutate ``source[0]``, build/parse a document containing an included file, and assert the modified text appears in the resulting doctree/output.

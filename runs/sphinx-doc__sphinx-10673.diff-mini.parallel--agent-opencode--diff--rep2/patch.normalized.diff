@@ -1,0 +1,330 @@
+--- a/sphinx/util/nodes.py
++++ b/sphinx/util/nodes.py
+@@ -27,6 +27,8 @@
+ # \x00 means the "<" was backslash-escaped
+ explicit_title_re = re.compile(r'^(.+?)\s*(?<!\x00)<([^<]*?)>$', re.DOTALL)
+ caption_ref_re = explicit_title_re  # b/w compat alias
+ 
++SPECIAL_TOCTREE_NAMES = frozenset(('genindex', 'modindex', 'search'))
++
+ 
+ class NodeMatcher:
+--- a/sphinx/directives/other.py
++++ b/sphinx/directives/other.py
+@@ -13,6 +13,6 @@
+ from sphinx.locale import _, __
+ from sphinx.util import docname_join, logging, url_re
+ from sphinx.util.docutils import SphinxDirective
+ from sphinx.util.matching import Matcher, patfilter
+-from sphinx.util.nodes import explicit_title_re
++from sphinx.util.nodes import SPECIAL_TOCTREE_NAMES, explicit_title_re
+ from sphinx.util.typing import OptionSpec
+@@ -117,8 +117,11 @@ class TocTree(SphinxDirective):
+                 # absolutize filenames
+                 docname = docname_join(self.env.docname, docname)
+                 if url_re.match(ref) or ref == 'self':
+                     toctree['entries'].append((title, ref))
++                elif (docname in SPECIAL_TOCTREE_NAMES and
++                        docname not in self.env.found_docs):
++                    toctree['entries'].append((title, docname))
+                 elif docname not in self.env.found_docs:
+                     if excluded(self.env.doc2path(docname, False)):
+                         message = __('toctree contains reference to excluded document %r')
+                         subtype = 'excluded'
+--- a/sphinx/environment/collectors/toctree.py
++++ b/sphinx/environment/collectors/toctree.py
+@@ -12,6 +12,7 @@
+ from sphinx.environment.collectors import EnvironmentCollector
+ from sphinx.locale import __
+ from sphinx.transforms import SphinxContentsFilter
+ from sphinx.util import logging, url_re
++from sphinx.util.nodes import SPECIAL_TOCTREE_NAMES
+ 
+ N = TypeVar('N')
+@@ -171,7 +172,8 @@ class TocTreeCollector(EnvironmentCollector):
+             if depth == 0:
+                 return
+             for (_title, ref) in toctreenode['entries']:
+-                if url_re.match(ref) or ref == 'self':
++                if (url_re.match(ref) or ref == 'self' or
++                        (ref in SPECIAL_TOCTREE_NAMES and ref not in env.tocs)):
+                     # don't mess with those
+                     continue
+                 elif ref in assigned:
+@@ -279,9 +281,11 @@ class TocTreeCollector(EnvironmentCollector):
+                     else:
+                         _walk_doctree(docname, subnode, secnum)
+                 elif isinstance(subnode, addnodes.toctree):
+                     for _title, subdocname in subnode['entries']:
+-                        if url_re.match(subdocname) or subdocname == 'self':
++                        if (url_re.match(subdocname) or subdocname == 'self' or
++                                subdocname in SPECIAL_TOCTREE_NAMES and
++                                subdocname not in env.tocs):
+                             # don't mess with those
+                             continue
+ 
+                         _walk_doc(subdocname, secnum)
+--- a/sphinx/environment/adapters/toctree.py
++++ b/sphinx/environment/adapters/toctree.py
+@@ -5,10 +5,14 @@
+ from docutils import nodes
+ from docutils.nodes import Element, Node
+ 
+ from sphinx import addnodes
+-from sphinx.locale import __
++from sphinx.locale import _, __
+ from sphinx.util import logging, url_re
+ from sphinx.util.matching import Matcher
+-from sphinx.util.nodes import clean_astext, process_only_nodes
++from sphinx.util.nodes import (
++    SPECIAL_TOCTREE_NAMES,
++    clean_astext,
++    process_only_nodes,
++)
+ 
+ if TYPE_CHECKING:
+@@ -19,6 +23,28 @@
+ logger = logging.getLogger(__name__)
+ 
+ 
++def _has_doc(builder: "Builder", docname: str) -> bool:
++    """Return whether *builder* can generate *docname*."""
++    has_doc = getattr(builder, 'has_doc', None)
++    if has_doc is not None:
++        return bool(has_doc(docname))
++
++    env = getattr(builder, 'env', None)
++    if env is not None and docname in env.all_docs:
++        return True
++
++    if (getattr(builder, 'format', None) == 'html' and
++            getattr(builder, 'name', None) != 'singlehtml'):
++        if docname == 'genindex':
++            return bool(getattr(builder, 'use_index', False))
++        elif docname == 'search':
++            return bool(getattr(builder, 'search', False))
++        elif docname == 'py-modindex':
++            return any(index[0] == 'py-modindex'
++                       for index in getattr(builder, 'domain_indices', []))
++    return False
++
++
+ class TocTree:
+     def __init__(self, env: "BuildEnvironment") -> None:
+         self.env = env
+@@ -158,6 +184,26 @@
+                         item = nodes.list_item('', para)
+                         # don't show subitems
+                         toc = nodes.bullet_list('', item)
++                    elif ref in SPECIAL_TOCTREE_NAMES and ref not in self.env.tocs:
++                        if ref == 'genindex':
++                            target, default_title = 'genindex', _('Index')
++                        elif ref == 'modindex':
++                            target, default_title = 'py-modindex', _('Module Index')
++                        else:
++                            target, default_title = 'search', _('Search Page')
++
++                        if not _has_doc(builder, target):
++                            continue
++
++                        if title is None:
++                            title = default_title
++                        reference = nodes.reference('', '', internal=True,
++                                                    refuri=target, anchorname='',
++                                                    *[nodes.Text(title)])
++                        para = addnodes.compact_paragraph('', '', reference)
++                        item = nodes.list_item('', para)
++                        # don't show subitems
++                        toc = nodes.bullet_list('', item)
+                     else:
+                         if ref in parents:
+                             logger.warning(__('circular toctree references '
+--- a/sphinx/builders/__init__.py
++++ b/sphinx/builders/__init__.py
+@@ -165,6 +165,10 @@
+         """
+         return relative_uri(self.get_target_uri(from_),
+                             self.get_target_uri(to, typ))
++
++    def has_doc(self, docname: str) -> bool:
++        """Return whether this builder can produce/render this docname."""
++        return self.env is not None and docname in self.env.all_docs
+ 
+     def get_outdated_docs(self) -> Union[str, Iterable[str]]:
+         """Return an iterable of output files that are outdated, or a string
+--- a/sphinx/builders/html/__init__.py
++++ b/sphinx/builders/html/__init__.py
+@@ -1018,7 +1018,19 @@
+         ctx['customsidebar'] = customsidebar
+ 
+     # --------- these are overwritten by the serialization builder
+ 
++    def has_doc(self, name: str) -> bool:
++        if super().has_doc(name):
++            return True
++        if name == 'genindex':
++            return bool(self.use_index)
++        if name == 'search':
++            return bool(self.search)
++        if name in ('modindex', 'py-modindex'):
++            return any(indexname == 'py-modindex'
++                       for indexname, _cls, _content, _collapse in self.domain_indices)
++        return False
++
+     def get_target_uri(self, docname: str, typ: str = None) -> str:
+         return quote(docname) + self.link_suffix
+ 
+@@ -1053,13 +1065,7 @@
+         ctx['pathto'] = pathto
+ 
+         def hasdoc(name: str) -> bool:
+-            if name in self.env.all_docs:
+-                return True
+-            elif name == 'search' and self.search:
+-                return True
+-            elif name == 'genindex' and self.get_builder_config('use_index', 'html'):
+-                return True
+-            return False
++            return self.has_doc(name)
+         ctx['hasdoc'] = hasdoc
+ 
+         ctx['toctree'] = lambda **kwargs: self._get_local_toctree(pagename, **kwargs)
+--- a/sphinx/builders/singlehtml.py
++++ b/sphinx/builders/singlehtml.py
+@@ -39,6 +39,9 @@
+             # chances are this is a html_additional_page
+             return docname + self.out_suffix
+ 
++    def has_doc(self, name: str) -> bool:
++        return name in self.env.all_docs
++
+     def get_relative_uri(self, from_: str, to: str, typ: Optional[str] = None) -> str:
+         # ignore source
+         return self.get_target_uri(to, typ)
+--- a/tests/test_toctree.py
++++ b/tests/test_toctree.py
+@@ -1,4 +1,5 @@
+ """Test the HTML builder and check output against XPath."""
+ import re
+ 
+ import pytest
++from lxml import etree
+@@ -38,6 +39,98 @@
+ def test_numbered_toctree(app, status, warning):
+     # give argument to :numbered: option
+     index = (app.srcdir / 'index.rst').read_text(encoding='utf8')
+     index = re.sub(':numbered:.*', ':numbered: 1', index)
+     (app.srcdir / 'index.rst').write_text(index, encoding='utf8')
+     app.builder.build_all()
++
++
++@pytest.mark.sphinx('html', testroot='toctree-special-pages')
++def test_toctree_special_pages(app, status, warning):
++    app.builder.build_all()
++
++    for name in ('genindex', 'modindex', 'search'):
++        assert (f"toctree contains reference to nonexisting document '{name}'"
++                not in warning.getvalue())
++
++    content = (app.outdir / 'index.html').read_text(encoding='utf8')
++    tree = etree.HTML(content)
++    hrefs = tree.xpath('//div[contains(@class, "toctree-wrapper")]//a/@href')
++    assert hrefs == ['genindex.html', 'py-modindex.html', 'search.html']
++
++    for filename in ('genindex.html', 'py-modindex.html', 'search.html'):
++        assert (app.outdir / filename).exists()
++
++    for name in ('genindex', 'modindex', 'py-modindex', 'search'):
++        assert name not in app.env.toctree_includes.get('index', [])
++        assert name not in app.env.files_to_rebuild
++
++
++@pytest.mark.sphinx('html', testroot='toctree-special-pages')
++def test_toctree_special_page_with_explicit_title(app, status, warning):
++    index = (app.srcdir / 'index.rst').read_text(encoding='utf8')
++    index = index.replace('   modindex', '   Python Modules <modindex>')
++    (app.srcdir / 'index.rst').write_text(index, encoding='utf8')
++
++    app.builder.build_all()
++
++    for name in ('genindex', 'modindex', 'search'):
++        assert (f"toctree contains reference to nonexisting document '{name}'"
++                not in warning.getvalue())
++
++    content = (app.outdir / 'index.html').read_text(encoding='utf8')
++    tree = etree.HTML(content)
++    link = tree.xpath('//div[contains(@class, "toctree-wrapper")]'
++                      '//a[@href="py-modindex.html"]')[0]
++    assert link.text == 'Python Modules'
++
++
++@pytest.mark.sphinx(
++    'html',
++    testroot='toctree-special-pages',
++    confoverrides={
++        'html_use_index': False,
++        'html_domain_indices': False,
++        'html_search_options': None,
++    },
++)
++def test_toctree_special_pages_disabled(app, status, warning):
++    app.builder.build_all()
++
++    for name in ('genindex', 'modindex', 'search'):
++        assert (f"toctree contains reference to nonexisting document '{name}'"
++                not in warning.getvalue())
++
++    content = (app.outdir / 'index.html').read_text(encoding='utf8')
++    tree = etree.HTML(content)
++    hrefs = tree.xpath('//div[contains(@class, "toctree-wrapper")]//a/@href')
++    assert hrefs == []
++
++
++@pytest.mark.sphinx('dirhtml', testroot='toctree-special-pages')
++def test_toctree_special_pages_dirhtml(app, status, warning):
++    app.builder.build_all()
++
++    content = (app.outdir / 'index.html').read_text(encoding='utf8')
++    tree = etree.HTML(content)
++    hrefs = tree.xpath('//div[contains(@class, "toctree-wrapper")]//a/@href')
++    assert hrefs == ['genindex/', 'py-modindex/', 'search/']
++
++
++@pytest.mark.sphinx('singlehtml', testroot='toctree-special-pages')
++def test_toctree_special_pages_singlehtml(app, status, warning):
++    app.builder.build_all()
++
++    content = (app.outdir / 'index.html').read_text(encoding='utf8')
++    tree = etree.HTML(content)
++    hrefs = tree.xpath('//div[contains(@class, "toctree-wrapper")]//a/@href')
++    assert hrefs == []
++
++
++@pytest.mark.sphinx('xml', testroot='toctree-special-pages')
++def test_toctree_special_pages_non_html(app, status, warning):
++    app.builder.build_all()
++
++    for name in ('genindex', 'modindex', 'search'):
++        assert (f"toctree contains reference to nonexisting document '{name}'"
++                not in warning.getvalue())
++        assert name not in app.env.toctree_includes.get('index', [])
+--- /dev/null
++++ b/tests/roots/test-toctree-special-pages/conf.py
+@@ -0,0 +1,3 @@
++project = 'Sphinx Tests'
++html_theme = 'basic'
++numfig = True
+--- /dev/null
++++ b/tests/roots/test-toctree-special-pages/index.rst
+@@ -0,0 +1,11 @@
++Sphinx Test
++===========
++
++.. py:module:: example
++
++.. toctree::
++   :maxdepth: 1
++
++   genindex
++   modindex
++   search

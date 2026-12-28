@@ -1,0 +1,40 @@
+Finding
+The regression is the forced-INSERT block in `Model._save_table()`:
+
+    if (
+        not force_insert and
+        self._state.adding and
+        self._meta.pk.default and
+        self._meta.pk.default is not NOT_PROVIDED
+    ):
+        force_insert = True
+
+For a newly constructed instance, `_state.adding` is True. If the primary key field has a default (for example `UUIDField(default=uuid4)`), this block sets `force_insert = True` even when the instance already has a primary key value, whether that value was supplied explicitly (`pk=...`) or produced by the default. Consequently the normal `UPDATE`-then-`INSERT` path at `if pk_set and not force_insert:` is skipped and `_do_insert()` is called directly.
+
+Recommendation
+Remove that forced-INSERT block entirely (and drop `NOT_PROVIDED` from the imports if it is no longer used). Rely on the existing guard:
+
+    if pk_set and not force_insert:
+        ... _do_update(...) ...
+
+This restores the pre-3.0 behavior:
+- When `pk_set` is True and `force_insert` is False, an `UPDATE` is attempted first, regardless of `_state.adding` or whether the PK came from a default; if no row is updated, `_do_insert()` runs.
+- When a new instance has no PK yet (`pk_set` is False, such as an unset `AutoField`), the update branch is still skipped and only the insert is performed, so the unnecessary existence check is not reintroduced.
+- An explicit `force_insert=True` still bypasses the update.
+
+Interaction checks
+- `force_insert=True`: unchanged; no UPDATE is attempted.
+- `force_update=True`: after removal, an update is attempted and, if no row exists, `DatabaseError("Forced update did not affect any rows.")` is raised. The old forced-insert path incorrectly bypassed this check.
+- `update_fields`: similarly attempts the update and raises if no row is affected, rather than being silently converted to an insert.
+- `raw=True` / `loaddata`: deserialized instances have `_state.adding=True` and an explicit PK; removing the block makes them attempt an UPDATE using raw values and fall back to INSERT only when absent. Reloading an existing fixture therefore updates instead of attempting a duplicate INSERT.
+
+Test plan
+Use the existing `PrimaryKeyUUIDModel` in `tests/model_fields/models.py`, which already has `id = UUIDField(primary_key=True, default=uuid.uuid4)`, and add a regression test to `TestAsPrimaryKey` in `tests/model_fields/test_uuid.py`:
+
+    def test_save_with_explicit_pk(self):
+        instance = PrimaryKeyUUIDModel.objects.create()
+        duplicate = PrimaryKeyUUIDModel(pk=instance.pk)
+        duplicate.save()
+        self.assertEqual(PrimaryKeyUUIDModel.objects.count(), 1)
+
+Before the fix this fails with `IntegrityError` because a second INSERT is attempted; after the fix the UPDATE finds the existing row and no INSERT occurs. Existing tests `test_creation` and `test_uuid_pk_on_save` cover fresh/default and `id=None` PK generation. Also run `model_fields`, `force_insert_update`, and `fixtures_regress`; optionally add a fixture-reload test for `raw=True`/`loaddata` if broader coverage is desired.

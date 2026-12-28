@@ -1,0 +1,165 @@
+EXACT CAUSE
+
+The wrong link is produced by `PythonDomain.find_obj()` when it is called in exact-search mode (`searchmode == 0`, used when a `pending_xref` has no `refspecific` attribute). In `sphinx/domains/python.py`:
+
+```python
+        else:
+            # NOTE: searching for exact match, object type is not considered
+            if name in self.objects:
+                newname = name
+            elif type == 'mod':
+                # only exact matches allowed for modules
+                return []
+            elif classname and classname + '.' + name in self.objects:
+                newname = classname + '.' + name
+            elif modname and modname + '.' + name in self.objects:
+                newname = modname + '.' + name
+            elif modname and classname and \
+                    modname + '.' + classname + '.' + name in self.objects:
+                newname = modname + '.' + classname + '.' + name
+```
+
+That branch is ordered backwards for contextual lookup. It tries:
+
+1. the bare/unqualified name,
+2. the class-only name,
+3. the module-qualified global,
+4. only last the fully qualified module + class + member.
+
+Consequently, if the document is inside module `pkg.mod`, class `Widget`, and both of these objects exist:
+
+```text
+pkg.mod.limit          # module/global variable
+pkg.mod.Widget.limit   # in-context class/instance variable
+```
+
+then a reference to `limit` in the class context is resolved as follows:
+
+- `limit` is not a key,
+- `Widget.limit` is not a key because the stored name is module-qualified,
+- `pkg.mod.limit` is a key and is selected immediately,
+- `pkg.mod.Widget.limit` is never reached.
+
+The `type == 'mod'` check is also placed after the first bare-name exception, so module references are not handled by the same ordering rule as other references.
+
+This affects generic `:obj:` references in particular. `PyXRefRole.process_link()` sets `py:module` and `py:class` from the current `env.ref_context`, but it only sets `refspecific` when the target starts with `.`. Thus `:obj:`limit`` uses `searchmode == 0` and takes the bad exact-match branch. The same is true for `type_to_xref()` results, which set `py:module`/`py:class` but do not set `refspecific`.
+
+Also note that the exact-mode branch says object type is not considered. A role such as `:func:` or `:attr:` can therefore select an object of a different kind if it has the same short name. A naive change such as:
+
+```python
+self.objects[candidate].objtype == type
+```
+
+would be wrong for generic `obj` references because `'obj'` is a role name, not an object type. Generic `obj` must use `self.objtypes_for_role('obj')`, which expands to all Python object types because every `ObjType` lists `'obj'` in its roles.
+
+SECONDARY/RELATED BEHAVIOR
+
+`searchmode == 1` already checks `module + class + name` first, then `module + name`, then bare `name`, and only then falls back to suffix matching:
+
+```python
+searchname = '.' + name
+matches = [... if oname.endswith(searchname) and objtype in objtypes]
+```
+
+That suffix fallback can still produce unrelated links when no in-context object exists, especially for auto-generated doc-field references. Python variable fields use:
+
+```python
+PyTypedField('variable', ..., rolename='obj', ...)
+```
+
+and `PyXrefMixin.make_xref()` marks those xrefs `refspecific`, so `searchmode` becomes 1. If a documented `:ivar limit:` has no corresponding `pkg.mod.Widget.limit` object, the fallback can select:
+
+- `pkg.mod.limit` (module/global fallback), or
+- any object ending in `.limit` (suffix/fuzzy fallback), including `other.pkg.OtherClass.limit`.
+
+`resolve_xref()` does not choose a shortest or nearest suffix match. It either returns the single suffix match or, when several suffix matches exist, logs the “more than one target found” warning and still uses `matches[0]`. Thus the cross-package/other-class behavior is unpredictable and depends on which objects happen to end with `.<name>`.
+
+This secondary fallback is not what makes an already-documented in-context object lose to a same-named global; that is the reversed exact-mode ordering above. But it is the reason a doc-field reference with no matching in-context object can still acquire an unrelated link.
+
+MINIMAL BEHAVIOR-PRESERVING FIX
+
+The minimal fix is to make `find_obj()` use most-specific-first candidate order in exact mode, while retaining the role-to-object-type filtering and the special handling for modules and properties.
+
+Conceptually:
+
+1. Compute allowed object types once:
+
+```python
+if type is None:
+    objtypes = list(self.object_types)
+else:
+    objtypes = self.objtypes_for_role(type)
+```
+
+For `type == 'obj'`, this yields all object types, not the literal `'obj'`.
+
+2. In `searchmode == 0`, test candidates in this order:
+
+```text
+modname + "." + classname + "." + name
+classname + "." + name
+modname + "." + name
+name
+```
+
+Each candidate should be accepted only if its stored `objtype` is in `objtypes` (and for `type == 'mod'`, only an exact module name should be accepted).
+
+3. Preserve the existing `resolve_xref()` fallback from `attr` to `meth` for properties.
+
+4. Do not introduce a literal-object-type comparison against `type`; that would break generic `obj` and also mismatch role names such as `attr`/`meth` against stored object types such as `attribute`/`method`.
+
+The important ordering requirement is that `pkg.mod.Widget.limit` be considered before `pkg.mod.limit` and before bare `limit`. This is the behavior already present in the `searchmode == 1` path and must also be applied to the exact-search path.
+
+A stronger fix for the doc-field manifestation is to avoid the unconditional project-wide suffix fallback for automatic variable-field xrefs, or to suppress fuzzy suffix matching for generic field-object xrefs once no in-context or module-local object is found. That prevents `:ivar limit:` from linking to an unrelated `...limit` when no such object is documented in the class. It should not remove suffix lookup from explicitly scoped/`refspecific` role targets such as those produced by a leading dot.
+
+CONCRETE REGRESSION SCENARIO
+
+A minimal RST regression case is:
+
+```rst
+.. py:module:: pkg.mod
+
+.. py:data:: limit
+
+.. py:class:: Widget
+
+   .. py:attribute:: limit
+
+   See :obj:`limit`.
+```
+
+With the current exact-mode branch:
+
+- the module-level `pkg.mod.limit` is found before `pkg.mod.Widget.limit`,
+- the `:obj:`limit`` pending xref resolves to the global `pkg.mod.limit`,
+- expected resolution is `pkg.mod.Widget.limit`.
+
+The same test can be expressed directly through `PythonDomain.find_obj()`:
+
+```python
+domain.find_obj(
+    env,
+    modname='pkg.mod',
+    classname='Widget',
+    name='limit',
+    type='obj',
+    searchmode=0,
+)
+```
+
+It must return the entry for `pkg.mod.Widget.limit`, not `pkg.mod.limit`.
+
+For the cross-package symptom, add:
+
+```text
+other.pkg.OtherClass.limit
+```
+
+with no `pkg.mod.Widget.limit` documented, and document `:ivar limit:` in `Widget`. The auto-generated variable field xref uses the `searchmode == 1` suffix fallback and can resolve to `other.pkg.OtherClass.limit`. The correct behavior is no cross-reference for that field name unless the user writes an explicit reference.
+
+SUMMARY
+
+- Primary wrong branch: the `searchmode == 0` exact-match chain in `PythonDomain.find_obj()`, especially `elif modname and modname + '.' + name ...` before the combined `modname + '.' + classname + '.' + name` check, with bare `name` checked first.
+- Generic `obj` is affected because explicit `:obj:` targets have no `refspecific`; any type filtering must use `objtypes_for_role(type)`, not compare `objtype` literally with `'obj'`.
+- Related fuzzy-link source: the `searchmode == 1` `searchname = '.' + name` suffix fallback, reached for `:ivar:`/`:var:`/`:cvar:` doc fields when no matching in-context object exists. It can select module globals or an arbitrary other-class/package object, and ambiguity handling merely warns and takes the first match rather than refusing the link.
+- Fix direction: check fully qualified in-context names before module/bare names in exact mode, preserve type-role filtering including generic `obj`, keep the attr-to-method property fallback, and prevent automatic variable-field xrefs from using project-wide fuzzy suffix fallback unless an explicit scoped reference was requested.

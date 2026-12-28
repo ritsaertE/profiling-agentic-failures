@@ -1,0 +1,67 @@
+Root cause verification
+
+The reported behavior matches the source.
+
+Explicit Python xrefs get scope in PyXRefRole.process_link():
+
+    refnode['py:module'] = env.ref_context.get('py:module')
+    refnode['py:class'] = env.ref_context.get('py:class')
+
+They only gain refspecific when the target has a leading dot.
+
+Implicit field xrefs are created by Field.make_xref() in sphinx/util/docfields.py. That method calls:
+
+    env.get_domain(domain).process_field_xref(refnode)
+
+but PythonDomain has no process_field_xref() override, so implicit Python field xrefs receive no py:module or py:class attributes. PyXrefMixin.make_xref() then sets result['refspecific'] = True unconditionally.
+
+Consequently, PythonDomain.resolve_xref() sees searchmode == 1 (because refspecific is present) but modname == None and clsname == None. In find_obj(), the current-module branches are skipped, and the fallback suffix search matches both mod.A and mod.submod.A for target "A". That produces the ambiguity warning and selects the first registered match, mod.A. Qualified targets such as mod.A and mod.submod.A match exactly in self.objects and do not warn.
+
+Candidate fix comparison
+
+1. Implementing PythonDomain.process_field_xref() is the correct minimal fix. It uses the hook already called by Field.make_xref(), so all valid :param: type expressions, :type: fields, and :rtype: fields receive the current Python scope while retaining the existing refspecific behavior.
+
+2. Setting py:module and py:class directly in PyXrefMixin.make_xref() would be behaviorally similar for Python fields, but it duplicates the purpose of process_field_xref() and bypasses the domain-level hook mechanism. It is not preferred.
+
+3. Removing or changing refspecific in PyXrefMixin is not sufficient and should not be done. Without scope, it would still fail to resolve against the current module and would remove the intended fuzzy fallback. With scope, keeping refspecific preserves current-module/class lookup and fuzzy fallback.
+
+4. sphinx/util/docfields.py should not be changed. It already calls process_field_xref().
+
+5. Changing find_obj() alone cannot fix the primary problem because the implicit xref node has no current-module information to rank candidates.
+
+Exact minimal patch specification
+
+Production file to change:
+
+    sphinx/domains/python.py
+
+Class to change:
+
+    PythonDomain
+
+Exact method to add to PythonDomain, with no existing lines changed:
+
+    def process_field_xref(self, pnode: pending_xref) -> None:
+        """Process a pending xref created in a doc field."""
+        pnode.attributes.update(self.env.ref_context)
+
+This should be placed as a method of PythonDomain, for example immediately after note_module() or after merge_domaindata(). pending_xref is already imported in this module.
+
+Effect of the added method:
+
+- It copies the current Python ref_context onto pending xrefs created by doc fields, including py:module and py:class.
+- The existing PyXrefMixin.make_xref() already sets result['refspecific'] = True. That marker is confirmed to be present and must remain unchanged.
+- With both scope and refspecific present, find_obj() in searchmode 1 first checks the current module/class scope, then the current module, then an exact globally qualified object name, and only then falls back to the suffix/fuzzy search.
+- Thus unqualified "A" under currentmodule mod resolves to mod.A, and under currentmodule mod.submod resolves to mod.submod.A, without the false ambiguity warning.
+- Fully qualified mod.A and mod.submod.A still resolve by exact global match regardless of currentmodule.
+- Explicit xref behavior is untouched because PyXRefRole.process_link(), PyXrefMixin, and resolve_xref() are not modified.
+
+Files that must not be changed for this fix
+
+- sphinx/util/docfields.py: Field.make_xref() already invokes process_field_xref() and passes env for the relevant field paths.
+- sphinx/domains/__init__.py: the domain hook interface already exists; no change needed.
+- sphinx/roles.py: explicit role creation already works.
+- sphinx/util/typing.py: it does not create the problematic info-field pending_xref nodes.
+- Other parts of sphinx/domains/python.py: do not change PyXrefRole, PyXrefMixin, PyField, PyTypedField, type_to_xref(), find_obj(), or resolve_xref(). The existing refspecific marker and annotation-scope handling are correct.
+
+Only the single PythonDomain.process_field_xref() method addition in sphinx/domains/python.py is required.

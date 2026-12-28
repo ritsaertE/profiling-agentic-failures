@@ -1,0 +1,61 @@
+Exact current logic:
+- `sphinx/builders/linkcheck.py` imports only `HTTPError` from `requests.exceptions`.
+- In `check_uri()`, the non-anchor path first sends `requests.head(..., allow_redirects=True)`, then calls `raise_for_status()`.
+- The fallback GET retry is inside `except HTTPError:`.
+- `requests.exceptions.TooManyRedirects` is not a subclass of `HTTPError`, so an infinite HEAD redirect loop escapes that inner handler and is caught by the outer `except Exception`, producing a broken link instead of retrying with GET.
+
+Minimal source change:
+
+```diff
+--- a/sphinx/builders/linkcheck.py
++++ b/sphinx/builders/linkcheck.py
+@@
+-from requests.exceptions import HTTPError
++from requests.exceptions import HTTPError, TooManyRedirects
+@@
+-                    except HTTPError:
++                    except (HTTPError, TooManyRedirects):
+                         # retry with GET request if that fails, some servers
+                         # don't like HEAD requests.
+                         response = requests.get(req_url, stream=True, config=self.app.config,
+                                                 auth=auth_info, **kwargs)
+                         response.raise_for_status()
+```
+
+This is sufficient: a `TooManyRedirects` raised by the HEAD request now enters the existing GET retry path. If the subsequent GET also raises `TooManyRedirects`, the existing outer `except Exception` still reports the link as broken.
+
+Focused regression test, using only the local HTTP server test helpers and no external network:
+
+```python
+class TooManyRedirectsOnHeadHandler(http.server.BaseHTTPRequestHandler):
+    def do_HEAD(self):
+        self.send_response(302, "Found")
+        self.send_header("Location", "http://localhost:7777/")
+        self.end_headers()
+
+    def do_GET(self):
+        self.send_response(204, "No Content")
+        self.end_headers()
+
+
+@pytest.mark.sphinx('linkcheck', testroot='linkcheck-localserver', freshenv=True)
+def test_fallback_to_get_on_too_many_redirects(app):
+    with http_server(TooManyRedirectsOnHeadHandler):
+        app.builder.build_all()
+
+    assert (app.outdir / 'output.txt').read_text() == ''
+    rows = [
+        json.loads(line)
+        for line in (app.outdir / 'output.json').read_text().splitlines()
+    ]
+    assert rows == [{
+        'filename': 'index.rst',
+        'lineno': 1,
+        'status': 'working',
+        'code': 0,
+        'uri': 'http://localhost:7777/',
+        'info': '',
+    }]
+```
+
+The handler always returns a redirect for HEAD, causing `requests` to raise `TooManyRedirects`, while GET immediately returns `204 No Content`. Before the fix, linkcheck reports the link as broken due to exhausted redirects; after the fix, it falls back to GET and records the link as working. This fits the existing local-server redirect test pattern in `tests/test_build_linkcheck.py`.

@@ -1,0 +1,59 @@
+Implementation notes:
+
+1. Reference/image visitation
+- CheckExternalLinksBuilder.write_doc() is the only collection point. It runs on each already-resolved doctree and traverses `nodes.reference`, taking `refnode['refuri']` and `get_node_line(refnode)`.
+- References without `refuri` are skipped, so `refid` / same-document internal references are not currently examined.
+- `nodes.image` is also traversed, but only queued when `imgnode['candidates'].get('?')` exists and contains `://`; local images are ignored.
+- Each item is queued as `(uri, docname, lineno)` on `self.wqueue`; one result per item returns as `(uri, docname, lineno, status, info, code)`.
+- write_doc() waits until all queued results for that document are processed, then sets `self.app.statuscode = 1` whenever `self.broken` is non-empty.
+
+2. Result classification, caching, and emission
+- Worker check() classifies:
+  - empty URI or URI starting `#`, `mailto:`, `ftp:` -> `unchecked`
+  - any non-`http:`/`https:` URI -> `local`
+  - HTTP checks -> `working`, `broken`, `redirected`, or `ignored`
+- Current local handling never verifies existence; it only logs `-local-` and writes an output.txt entry.
+- Cache state:
+  - `self.good` is a set of working URIs
+  - `self.broken` maps URI -> error text
+  - `self.redirected` maps URI -> `(new_url, code)`
+  - `unchecked`, `local`, and `ignored` are not cached
+- HTTP results are cached only after retries; 401 is treated as working/unauthorized, 503 and SSL errors as ignored, and other errors as broken. Missing anchors become broken via an exception.
+- process_result() builds `linkstat` with `filename = env.doc2path(docname, None)` (source-relative filename), `lineno`, `status`, `code`, `uri`, and `info`.
+- Every processed result is appended as JSON to `output.json`; cached “working/old” results still write a JSON row but do not log again.
+- `output.txt` is written only for `local`, `broken`, and redirected results, in the form `filename:line: [what] uri`.
+  - Broken network entries include `uri + ': ' + info`.
+  - Ignored, working, and unchecked entries do not appear in output.txt.
+  - Broken links log a warning with `location=(filename, lineno)` when quiet/warningiserror; otherwise a red informational message.
+- `write_entry()` is the common output.txt writer. `write_linkstat()` appends one JSON object per line to output.json.
+
+3. linkcheck_ignore matching
+- `linkcheck_ignore` is compiled at init into `self.to_ignore` using `re.compile`.
+- check() uses `rex.match(uri)` against the URI string exactly as queued. It is therefore a prefix match, not a search.
+- Ignore matching occurs after `unchecked`/`local` classification and after the good/broken/redirected caches, but before network access. Consequently:
+  - local URIs are classified as `local` before linkcheck_ignore is consulted
+  - already-cached working/broken URIs bypass ignore matching
+  - ignored results are logged but not cached
+- `linkcheck_anchors_ignore` similarly applies `rex.match()` to the fragment after splitting at `#`; matching fragments are removed before requesting/checking the anchor.
+
+4. Builder.get_target_uri and internal references
+- CheckExternalLinksBuilder.get_target_uri() returns `''` for every document.
+- Builder.get_relative_uri() delegates to `relative_uri(self.get_target_uri(from_), self.get_target_uri(to, typ))`. Therefore internal document references resolved through the builder generally lose their document target and may produce an empty refuri or only a fragment such as `#label`.
+- As a result, resolved internal document links are either empty/unchecked or fragment-only/unchecked under the current logic. Raw unresolved/local URIs (for example `doesntexist`) survive as `refuri` and are classified as `local`.
+- To validate internal links, the original source-relative target or target docname/fragment must be recovered before or independently of these blank builder target URIs; checking only the resolved `refuri` is insufficient for resolved cross-document links.
+
+5. Environment APIs useful for resolving internal targets
+- `env.doc2path(docname, base=True/None)` maps a docname to an absolute or source-relative source path; already used by process_result() with `None`.
+- `env.path2doc(filename)` maps an absolute/source-relative filename back to a docname, or None.
+- `env.relfn2path(filename, docname=None)` resolves a source-relative/root-relative reference against the current document directory and returns `(rel_fn, abs_fn)`; it does not split fragments or map an output extension automatically.
+- `env.found_docs` is the set of all existing docnames.
+- `env.get_doctree(docname)` loads a pickled doctree and attaches the environment/reporter; useful for inspecting target IDs/targets/anchors without a full write.
+- `env.get_and_resolve_doctree(docname, builder, ...)` loads and applies post-transforms/toctree resolution.
+- `env.project` exposes the underlying docname/source-path mapping; `env.srcdir` and `env.doctreedir` provide base directories.
+- Domain inventories via `env.domains` / `env.get_domain()` can resolve labels and other targets when checking fragment-style internal references.
+
+6. Practical constraints for adding local checking
+- Local checking needs the current `docname` plus the raw URI, because relative paths depend on the containing document’s directory.
+- Fragment-only or same-document `refid` links currently bypass collection and would require extending write_doc() visitation.
+- Any local result emitted through process_result() should distinguish working, broken, ignored, and unchecked consistently with existing JSON/output.txt behavior; currently `local` is always informational and never sets the failure status.
+- Since linkcheck_ignore currently runs after the non-HTTP/local branch, matching behavior for local links would need to be considered explicitly if ignored local targets are expected to suppress output.

@@ -1,0 +1,48 @@
+TOKENIZATION AND PARSE PATH
+
+- `sphinx/util/cfamily.py` defines the numeric token regexes used by the C++ domain:
+  - `float_literal_re` (decimal and hexadecimal floating literals, including exponent `e/E` and `p/P` with optional `[+-]` exponent sign)
+  - `binary_literal_re`, `hex_literal_re`, `integer_literal_re`, `octal_literal_re`
+  - `identifier_re` is also present, but it must not be reused blindly for a suffix immediately after digits: its ordinary-identifier branch starts with `\b`, and there is no word boundary between a digit and an immediately following suffix letter (`1q_s`). It also allows Sphinx-specific `~`/`@` forms.
+- `sphinx/domains/cpp.py`, `DefinitionParser._parse_literal`, is the only numeric-literal parser. Its numeric branch tries the regexes in this order:
+  `float_literal_re`, `binary_literal_re`, `hex_literal_re`, `integer_literal_re`, `octal_literal_re`.
+  After a match it currently consumes only standard suffix characters with `while self.current_char in 'uUlLfF'`, then returns `ASTNumberLiteral(self.definition[pos:self.pos])`.
+  This is why `q_J` / `q_s` remain unconsumed and later cause `parser.assert_end()` to report “Expected end of definition”.
+- Numeric literals enter expressions through `_parse_primary_expression` -> `_parse_literal`. A product such as `6.62607015e-34q_J * 1q_s` becomes an `ASTBinOpExpr` with operator `*`; member/initializer parsing uses `_parse_initializer` -> `_parse_expression_fallback` -> `_parse_assignment_expression` / `_parse_logical_or_expression` -> `_parse_bin_op_expr`.
+- `_parse_operator` and `ASTOperatorLiteral` already support declarations such as `operator""_udl`; that is separate from tokenizing numeric literal expressions and should not be changed for this issue.
+
+AST, STRINGIFICATION, AND RENDERING
+
+- `ASTNumberLiteral` in `sphinx/domains/cpp.py` stores the complete raw spelling in `self.data`.
+  - `_stringify` returns `self.data`.
+  - `get_id` returns `"L%sE" % self.data`.
+  - `describe_signature` emits `nodes.Text(txt, txt)`.
+- Therefore no new AST class or suffix field is required for the minimal numeric-UDL fix. If the parser includes the suffix in the slice passed to `ASTNumberLiteral`, stringification, signature rendering, expression IDs, debugging equality, and `ASTInitializer`/`CPPObject` rendering all preserve it automatically.
+- For the product expression, `ASTBinOpExpr.get_id` uses `_id_operator_v2['*'] == 'ml'` and concatenates the operand IDs, e.g. `mlL6.62607015e-34q_JEL1q_sE`.
+
+MINIMAL PARSER CHANGE
+
+- In `DefinitionParser._parse_literal`, after a numeric regex match, consume the adjacent suffix and include it in `ASTNumberLiteral(self.definition[pos:self.pos])`.
+- Consume the suffix as one maximal identifier-like run immediately after the numeric body, e.g. equivalent to `[A-Za-z_][A-Za-z0-9_]*`, without a leading `\b`. This subsumes the existing `uUlLfF` standard-suffix scan and avoids splitting UDL suffixes that begin with `f/l/u`. If the existing `uUlLfF` loop is retained, a suffix like `f2` or `foo` can be partially consumed before the identifier scan.
+- Do not call `self.skip_ws()` before the suffix; UDL suffixes must be adjacent to the literal.
+- Keep the existing regex order. `float_literal_re` must consume `6.62607015e-34` first; only then is `q_J` scanned as the suffix. This preserves exponent signs and avoids treating `e-34` as anything suffix-related.
+- Integer examples follow naturally: `1q_s` = integer regex matches `1`, suffix scan matches `q_s`; `0q_s`, `075q_s`, `0x2Aq_J`, `0b101q_J` similarly.
+- String/character UDL suffixes (`"..."_s`, `'x'_s`) are a separate gap and are not needed for this numeric-literal issue.
+
+TEST HELPERS AND REGRESSION CASES
+
+- `tests/test_domain_cpp.py`:
+  - `parse(name, string)` sets `allowFallbackExpressionParsing = False`, parses a declaration, and asserts end; useful to ensure a real parse rather than fallback.
+  - `_check` / `check` verify `str(ast)`, signature construction, and v1-v4 IDs; `check` also tests a trailing semicolon.
+  - `test_expressions` has `exprCheck(expr, id, id4=None)`, which parses `template<> C<a[expr]>`, checks the expression ID for v3/v4, and separately parses the expression and requires `str(ast) == expr`. The existing `# TODO: user-defined lit` marker is here.
+  - `test_operators` already covers `void operator""_udl()` (`li4_udlv`); leave that as the declaration-side test.
+  - `test_initializers` / `test_member_definitions` are appropriate for declaration-level initializer coverage.
+- Suggested expression regressions:
+  - `exprCheck('1q_s', 'L1q_sE')`
+  - `exprCheck('6.62607015e-34q_J', 'L6.62607015e-34q_JE')`
+  - `exprCheck('6.62607015e-34q_J * 1q_s', 'mlL6.62607015e-34q_JEL1q_sE')`
+  - `exprCheck('42q_J', 'L42q_JE')`, `exprCheck('0q_s', 'L0q_sE')`, `exprCheck('0x1fq_J', 'L0x1fq_JE')`, `exprCheck('0b101q_J', 'L0b101q_JE')`
+  - exponent/hex-float guards: `5e42q_J` -> `L5e42q_JE`, `1.0e-10q_s` -> `L1.0e-10q_sE`, `0x1p2q_J` -> `L0x1p2q_JE`
+  - identifier-spelling/maximal-munch guards: `1_udl`, and a suffix beginning with a standard-suffix letter such as `1f2_udl` or `1foo` (expected raw spelling unchanged).
+- Suggested declaration regression:
+  - `check('member', 'constexpr auto planck_constant = 6.62607015e-34q_J * 1q_s', ...)`, with the v2 member ID `15planck_constant` (the initializer does not affect member ID). This directly mirrors the reported failing definition.

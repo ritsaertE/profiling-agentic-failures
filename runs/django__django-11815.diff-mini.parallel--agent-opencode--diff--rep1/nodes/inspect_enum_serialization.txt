@@ -1,0 +1,67 @@
+CURRENT BEHAVIOR
+
+In django/db/migrations/serializer.py, EnumSerializer currently serializes an enum member from its value:
+
+    class EnumSerializer(BaseSerializer):
+        def serialize(self):
+            enum_class = self.value.__class__
+            module = enum_class.__module__
+            v_string, v_imports = serializer_factory(self.value.value).serialize()
+            imports = {'import %s' % module, *v_imports}
+            return "%s.%s(%s)" % (module, enum_class.__name__, v_string), imports
+
+Thus TextEnum.A is emitted as migrations.test_writer.TextEnum('a-value'), BinaryEnum.A as migrations.test_writer.BinaryEnum(b'a-value'), and IntEnum.B as migrations.test_writer.IntEnum(2). The imports set contains "import <enum module>" plus any imports required by the serialized value.
+
+This is especially problematic for lazy translated values. serializer_factory() first handles Promise objects with:
+
+    if isinstance(value, Promise):
+        value = str(value)
+
+so a gettext_lazy value is evaluated to a translated string while serializing. The migration then contains Status('translated value') instead of a stable reference to the enum member, and loading the migration under another language can fail with ValueError.
+
+models.Choices is intentionally different. Serializer._registry places models.Choices before enum.Enum, so TextChoices/IntegerChoices/DateChoices members use ChoicesSerializer, which serializes only self.value.value. That is correct for database values and should not be changed. The existing test_serialize_choices expectations must therefore remain unchanged.
+
+No change is required in django/db/models/enums.py for this ticket. ChoicesMeta, Choices, IntegerChoices, and TextChoices are not involved in the plain enum.Enum serialization path.
+
+PRECISE SERIALIZER CHANGE
+
+EnumSerializer should reference the member by its canonical name using subscription syntax, and import only the enum class's module:
+
+    class EnumSerializer(BaseSerializer):
+        def serialize(self):
+            enum_class = self.value.__class__
+            module = enum_class.__module__
+            return (
+                '%s.%s[%r]' % (module, enum_class.__name__, self.value.name),
+                {'import %s' % module},
+            )
+
+Using %r on self.value.name follows Django's existing repr-style quoting convention and normally produces single quotes, so Status.GOOD becomes:
+
+    migrations.test_writer.Status['GOOD']
+
+with imports:
+
+    {'import migrations.test_writer'}
+
+Using self.value.name instead of self.value.value avoids evaluating lazy translation values, and removes the need for the value's imports. ChoicesSerializer and the global Promise handling in serializer_factory should remain untouched.
+
+EXISTING SERIALIZATION TESTS
+
+The appropriate test class is WriterTests(SimpleTestCase) in tests/migrations/test_writer.py. Its helpers are:
+
+- assertSerializedResultEqual(value, target): compares MigrationWriter.serialize(value) directly with an expected (string, imports) tuple. This is the helper used by the current local enum tests.
+- serialize_round_trip(value): serializes, executes the imports and expression through safe_exec, and returns test_value_result.
+- assertSerializedEqual(value): checks that serialize_round_trip(value) equals value.
+
+Existing enum test classes such as TextEnum, BinaryEnum, and IntEnum are defined locally inside test_serialize_enums(). They are checked with assertSerializedResultEqual rather than round-tripped, because a local class cannot be resolved as migrations.test_writer.TextEnum at execution time. A regression test for a locally defined lazy enum should follow the same assertSerializedResultEqual pattern; gettext_lazy is already imported in this module as _.
+
+The existing expectations in test_serialize_enums must change from value constructor calls to name subscriptions. For example:
+
+- TextEnum.A: ("migrations.test_writer.TextEnum['A']", {'import migrations.test_writer'})
+- BinaryEnum.A: ("migrations.test_writer.BinaryEnum['A']", {'import migrations.test_writer'})
+- IntEnum.B: ("migrations.test_writer.IntEnum['B']", {'import migrations.test_writer'})
+
+The CharField/IntegerField expected strings must similarly use names in both choices labels and defaults, for example TextEnum['A'], TextEnum['B'], BinaryEnum['A'], IntEnum['B'], with defaults TextEnum['B'], BinaryEnum['B'], and IntEnum['A'] respectively.
+
+A focused regression test can be added in WriterTests, either inside test_serialize_enums or as a new method such as test_serialize_enums_with_lazy_values. It can define a local enum with a gettext_lazy value, for example GOOD = _('Good'), and assert with assertSerializedResultEqual that the result is ("migrations.test_writer.<EnumName>['GOOD']", {'import migrations.test_writer'}). It can also serialize models.CharField(default=ThatEnum.GOOD, max_length=128) and assert that the generated default is ThatEnum['GOOD'] rather than the translated string. This directly covers the reported failure while matching the existing test convention.

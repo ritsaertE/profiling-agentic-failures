@@ -1,0 +1,183 @@
+Trace of the failing multi-table inheritance save
+======================================================
+
+The child instance in the example is obtained through the reverse side of the automatically generated parent-link OneToOneField:
+
+    class Item(models.Model):
+        uid = models.AutoField(primary_key=True)
+        f = models.BooleanField(default=False)
+
+    class Derived(Item):
+        pass
+
+For Derived, Django generates an auto-created parent-link field, item_ptr, which is a OneToOneField to Item with parent_link=True and primary_key=True. Derived._meta.parents therefore maps Item -> item_ptr. The child table stores item_ptr_id; the parent table stores uid.
+
+ReverseOneToOneDescriptor.__get__ in related_descriptors.py resolves item.derived by querying Derived with the parent-link filter and returns a normal already-saved child instance. It also caches the old Item instance on the child's item_ptr field. The important state of obj1 after obj1.reset() is:
+
+    obj1._state.adding == False
+    obj1.uid == None                 # parent PK explicitly reset
+    obj1.item_ptr_id == 1            # stale, retained from the old row
+    obj1.f == False
+
+The cached item_ptr relation may also still point at the old Item row.
+
+Model.save_base()
+-----------------
+
+save_base() determines the class and metadata:
+
+    cls = Derived
+    meta = Derived._meta       # meta.parents contains {Item: item_ptr}
+
+It then calls, before saving the child table:
+
+    parent_inserted = self._save_parents(cls, using, update_fields)
+
+and afterwards:
+
+    updated = self._save_table(
+        raw, cls, force_insert or parent_inserted,
+        force_update, using, update_fields,
+    )
+
+The return value of _save_parents() is meant to say that at least one parent table row was inserted, in which case the child row must also be inserted.
+
+Model._save_parents()
+---------------------
+
+For Derived, _save_parents() iterates over (parent=Item, field=item_ptr). The first thing it does is:
+
+    if (field and getattr(self, parent._meta.pk.attname) is None and
+            getattr(self, field.attname) is not None):
+        setattr(self, parent._meta.pk.attname, getattr(self, field.attname))
+
+Here:
+
+    parent._meta.pk.attname == "uid"
+    field.attname == "item_ptr_id"
+
+Because obj1.uid is None and obj1.item_ptr_id is still 1, this condition is true and executes:
+
+    setattr(obj1, "uid", 1)
+
+That is the stale parent-link synchronization. It silently restores the old parent primary key, destroying the explicit uid=None reset.
+
+The synchronization exists for genuinely new child instances where only the parent-link value has been populated and the inherited parent PK attribute is still None. It is valid for a to-be-inserted object, but it is not valid for an already-saved child whose parent PK was deliberately reset.
+
+After restoring uid=1, _save_parents() recursively saves Item's parents (none), then calls:
+
+    updated = self._save_table(
+        cls=Item, using=using, update_fields=update_fields,
+        force_insert=parent_inserted,      # False
+    )
+
+Model._save_table() for Item
+----------------------------
+
+Inside _save_table() for Item:
+
+    pk_val = self._get_pk_val(Item._meta)   # now 1, not None
+    pk_set = True
+
+Because pk_set is true and force_insert is false, Django executes the UPDATE path:
+
+    base_qs = Item._base_manager.using(using)
+    ...
+    updated = self._do_update(base_qs, using, pk_val, values, ...)
+
+This updates the existing Item row with uid=1, changing f from True to False. _do_update() finds the row and returns True. Therefore _save_table() returns updated=True, and _save_parents() does not set inserted=True.
+
+After the parent save, _save_parents() copies the parent PK back to the parent link:
+
+    setattr(self, item_ptr.attname, self._get_pk_val(Item._meta))
+
+which is again item_ptr_id=1. It invalidates the cached parent relation, but the damage is done: both parent and child still have the old PK.
+
+The child table save
+--------------------
+
+save_base() then calls _save_table() for Derived with force_insert=False because parent_inserted remained False. Derived._meta.pk is the item_ptr parent-link field, so the child PK value is item_ptr_id=1. _save_table() again sees pk_set and not force_insert, performs an existence/update check on the Derived row with item_ptr_id=1, finds it, and does not insert a new child row. The old Item row has been overwritten, and the old Derived row still points to it.
+
+If the stale copy is suppressed, the expected path is instead:
+
+1. Item's PK remains None.
+2. _save_table() for Item gets pk_val=None. For AutoField, get_pk_value_on_save() leaves it None, so pk_set=False.
+3. _save_table() skips the UPDATE path and executes an INSERT for Item, omitting the auto field. The database generates, for example, uid=2 and _save_table() writes it back onto self.uid.
+4. The INSERT path returns updated=False.
+5. _save_parents() sets inserted=True, copies uid=2 into item_ptr_id, and clears any stale cached parent relation.
+6. save_base() passes force_insert=True (through force_insert or parent_inserted) to the child _save_table().
+7. Derived is inserted with item_ptr_id=2 instead of updating item_ptr_id=1.
+
+Implementation recipe
+=====================
+
+The central change belongs in Model._save_parents() in django/db/models/base.py. Synchronization of a missing parent PK from the child parent-link must only occur for an instance that is actually being added, not for an already-saved instance whose parent PK was reset.
+
+Adjust the synchronization condition to the equivalent of:
+
+    if (
+        field and
+        self._state.adding and
+        getattr(self, parent._meta.pk.attname) is None and
+        getattr(self, field.attname) is not None
+    ):
+        setattr(
+            self,
+            parent._meta.pk.attname,
+            getattr(self, field.attname),
+        )
+
+This has the required effects:
+
+1. For a newly constructed/unsaved child (_state.adding is True), parent-link-to-parent-PK synchronization is preserved. Functions that populate only item_ptr_id before the first save still work as before.
+
+2. For an already-saved child (_state.adding is False), a non-None stale item_ptr_id no longer overwrites an explicitly reset parent PK. The parent PK remains None, so the parent table follows the INSERT path. The existing post-save code then copies the newly generated parent PK into the child's parent-link field and invalidates the cached relation:
+
+       if field:
+           setattr(self, field.attname, self._get_pk_val(parent._meta))
+           if field.is_cached(self):
+               field.delete_cached_value(self)
+
+3. Parent insertion detection must be retained in _save_parents(). For each parent:
+
+       parent_inserted = self._save_parents(
+           cls=parent, using=using, update_fields=update_fields,
+       )
+       updated = self._save_table(
+           cls=parent, using=using, update_fields=update_fields,
+           force_insert=parent_inserted,
+       )
+       if not updated:
+           inserted = True
+
+   _save_table() must continue returning False when it takes the INSERT path and True only when an UPDATE succeeded. _save_parents() must continue returning True if any parent row was inserted, including through recursive parent levels. save_base() must continue using that return value as:
+
+       parent_inserted = self._save_parents(cls, using, update_fields)
+       updated = self._save_table(
+           raw, cls, force_insert or parent_inserted,
+           force_update, using, update_fields,
+       )
+
+   That forces insertion of the child table row rather than attempting an UPDATE on the old child row. The force-insert also prevents an accidental overwrite if a row with the chosen child PK happens to exist.
+
+Methods and call sites to review
+--------------------------------
+
+* Model._save_parents() in django/db/models/base.py
+  - Change the parent-link synchronization condition so it only runs for _state.adding instances.
+  - Keep recursive propagation of parent_inserted.
+  - Keep setting inserted=True whenever the current parent's _save_table() returns False.
+  - Keep copying the saved parent PK back into the parent-link attname and invalidating its cached relation.
+
+* Model.save_base() in django/db/models/base.py
+  - No logic change is required if _save_parents() retains its current boolean contract; it already passes force_insert or parent_inserted into the child _save_table().
+  - If _save_parents()'s return type is refactored, this is the primary call site that must pass the "parent inserted" flag into force_insert.
+
+* Model._save_table() in django/db/models/base.py
+  - No change is required for the basic fix. Its existing boolean return value is the insertion/update signal: _do_update() returning true means updated, while execution of the INSERT path leaves updated=False.
+  - It must continue to skip UPDATE when pk_set is false or force_insert is true.
+
+* django/db/models/fields/related_descriptors.py
+  - No change is required. ReverseOneToOneDescriptor.__get__ explains why item.derived is an already-saved child with _state.adding=False and a retained item_ptr_id/cache. ForwardOneToOneDescriptor.__set__ normally keeps assigned parent links and inherited parent PKs in sync, so the stale-sync path is primarily needed for unsaved instances with a directly populated parent-link value.
+
+With these changes, resetting the inherited parent PK to None on an already-fetched child causes the parent to be inserted with a fresh AutoField value, the child's parent link to be updated to that fresh value, and the child row to be force-inserted, leaving the original parent/child rows untouched.

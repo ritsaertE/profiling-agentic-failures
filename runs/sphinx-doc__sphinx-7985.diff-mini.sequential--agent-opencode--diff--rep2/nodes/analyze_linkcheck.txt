@@ -1,0 +1,61 @@
+IMPLEMENTATION NOTES
+
+Reference traversal
+- `CheckExternalLinksBuilder.write_doc()` is the reference-visiting point.
+- It traverses `doctree.traverse(nodes.reference)` and handles only nodes containing `refuri`. Nodes with only `refid` (same-document/internal anchors without a URI) are skipped.
+- For every `refuri`, it queues `(uri, docname, get_node_line(refnode))` on `self.wqueue`, then waits for exactly that many results from `self.rqueue`.
+- It separately visits `nodes.image`; only image candidates under `?` whose URI contains `://` are queued.
+- Local/relative URIs such as `doesntexist` are therefore queued. `check()` classifies them as `local` because they do not start with `http:` or `https:`. They are currently written as `[local]` output entries, not reported as broken.
+
+Source/line data and result flow
+- `docname` is the document currently being written; `lineno` comes from `get_node_line(node)`.
+- In `process_result()`, metadata is built as:
+  `filename = self.env.doc2path(docname, None)`, plus `lineno`, `status`, `code`, `uri`, `info`.
+- `output.json` is appended one JSON object per processed result via `write_linkstat()`.
+- `output.txt` is appended only for selected statuses via `write_entry(what, docname, filename, line, uri)`:
+  - `local`: `[local] uri`
+  - `broken`: `[broken] uri: info`
+  - `redirected ...`: `[redirected ...] uri to new_url`
+- `ignored` only logs and writes JSON; `working` and `unchecked` log/write JSON as appropriate, not `output.txt`.
+- Logging: worker result status is emitted in `process_result()` with line prefix when `lineno` is truthy; broken links use `logger.warning(...)` when quiet/warningiserror, otherwise informational red text.
+- Worker state:
+  - `self.good` is a set of working URIs.
+  - `self.broken` maps URI -> error info.
+  - `self.redirected` maps URI -> `(new_url, code)`.
+  - These caches are populated inside worker `check()` after `check_uri()` (working/broken/redirected only). `process_result()` itself does not add to `self.broken`.
+- At the end of each `write_doc()`, `if self.broken: self.app.statuscode = 1`. Any new local-broken handling must ensure broken state/status code is recorded consistently, not just logged.
+
+Link checking and ignore matching
+- `check()` short-circuits:
+  - empty URI or URI starting with `#`, `mailto:`, `ftp:` -> `unchecked`
+  - anything not starting `http:`/`https:` -> `local`
+  - then cached `good`/`broken`/`redirected`
+  - then `linkcheck_ignore`
+- `linkcheck_ignore` is compiled in `init()` as `[re.compile(x) ...]` and matched with `rex.match(uri)`.
+- Because the non-http `local` return occurs before ignore matching, local/relative links currently bypass `linkcheck_ignore`.
+- Anchor handling: `check_uri()` splits `#`, ignores anchors matching `linkcheck_anchors_ignore`, and fetches full document when `linkcheck_anchors` is enabled via `check_anchor()`.
+- HTTP checking uses HEAD then GET fallback, auth patterns, request headers, retries, 401 as working/unauthorized, 503 and SSL errors as ignored.
+
+Builder URI handling
+- `Builder.get_target_uri(docname, typ)` is the hook mapping document names to output URIs.
+- `Builder.get_relative_uri(from_, to, typ)` calls `relative_uri(self.get_target_uri(from_), self.get_target_uri(to, typ))`.
+- Linkcheck overrides `get_target_uri()` to always return `''`. Thus internal document reference resolution through the builder cannot produce normal HTML/filesystem-like target URIs; internal references are not reliably represented for path or existence checking. Validating internal links should resolve target docnames/paths through environment APIs rather than relying only on resolved `refuri` values.
+- Existing linkcheck behavior only validates network URIs and anchors; non-HTTP `refuri` values become `local`.
+
+Environment APIs useful for internal validation
+- `env.doc2path(docname, base, suffix)`: maps docname to source path. `base=True` gives absolute under `srcdir`; `None`/`False` gives path relative to source root (current linkstat uses `None`). Suffix override is deprecated.
+- `env.path2doc(filename)`: maps absolute or srcdir-relative filename to docname, or `None` if not a document.
+- `env.relfn2path(filename, docname=None)`: resolves a relative or leading-slash filename against the containing document/source root and returns `(relative_path, absolute_path)`.
+- `env.found_docs` / `env.project.docnames`: all discovered document names.
+- `env.all_docs`: mapping of read docnames to read timestamps.
+- `env.get_doctree(docname)`: loads the pickled doctree.
+- `env.get_and_resolve_doctree(docname, builder, ...)`: loads and resolves cross-references/toctrees; this is the doctree passed into `write_doc()`.
+- `env.apply_post_transforms()` / `env.resolve_references()`: post-transform/reference resolution entry points.
+- `env.srcdir` gives the source root; `env.project` provides project-level document lookup.
+
+Existing tests to account for
+- `tests/test_build_linkcheck.py` uses the `test-linkcheck` root (`master_doc='links'`, `.txt` suffix, `linkcheck_anchors=True`).
+- `test_defaults` asserts output.txt content and exactly 5 lines; `test_defaults_json` asserts exactly 8 JSON rows with all fields and specific rows.
+- `test_anchors_ignored` supplies `linkcheck_ignore` patterns and expects empty output.txt.
+- `test_auth` and `test_linkcheck_request_headers` assert request auth/headers.
+- Adding local-link checking will affect current output counts/content and may require ensuring `linkcheck_ignore` applies to local URIs if configurable suppression is expected.

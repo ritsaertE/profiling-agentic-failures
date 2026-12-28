@@ -1,0 +1,316 @@
+=== CURRENT CONTENTS OF django/db/backends/ddl_references.py ===
+"""
+Helpers to manipulate deferred DDL statements that might need to be adjusted or
+discarded within when executing a migration.
+"""
+
+
+class Reference:
+    """Base class that defines the reference interface."""
+
+    def references_table(self, table):
+        """
+        Return whether or not this instance references the specified table.
+        """
+        return False
+
+    def references_column(self, table, column):
+        """
+        Return whether or not this instance references the specified column.
+        """
+        return False
+
+    def rename_table_references(self, old_table, new_table):
+        """
+        Rename all references to the old_name to the new_table.
+        """
+        pass
+
+    def rename_column_references(self, table, old_column, new_column):
+        """
+        Rename all references to the old_column to the new_column.
+        """
+        pass
+
+    def __repr__(self):
+        return '<%s %r>' % (self.__class__.__name__, str(self))
+
+    def __str__(self):
+        raise NotImplementedError('Subclasses must define how they should be converted to string.')
+
+
+class Table(Reference):
+    """Hold a reference to a table."""
+
+    def __init__(self, table, quote_name):
+        self.table = table
+        self.quote_name = quote_name
+
+    def references_table(self, table):
+        return self.table == table
+
+    def rename_table_references(self, old_table, new_table):
+        if self.table == old_table:
+            self.table = new_table
+
+    def __str__(self):
+        return self.quote_name(self.table)
+
+
+class TableColumns(Table):
+    """Base class for references to multiple columns of a table."""
+
+    def __init__(self, table, columns):
+        self.table = table
+        self.columns = columns
+
+    def references_column(self, table, column):
+        return self.table == table and column in self.columns
+
+    def rename_column_references(self, table, old_column, new_column):
+        if self.table == table:
+            for index, column in enumerate(self.columns):
+                if column == old_column:
+                    self.columns[index] = new_column
+
+
+class Columns(TableColumns):
+    """Hold a reference to one or many columns."""
+
+    def __init__(self, table, columns, quote_name, col_suffixes=()):
+        self.quote_name = quote_name
+        self.col_suffixes = col_suffixes
+        super().__init__(table, columns)
+
+    def __str__(self):
+        def col_str(column, idx):
+            try:
+                return self.quote_name(column) + self.col_suffixes[idx]
+            except IndexError:
+                return self.quote_name(column)
+
+        return ', '.join(col_str(column, idx) for idx, column in enumerate(self.columns))
+
+
+class IndexName(TableColumns):
+    """Hold a reference to an index name."""
+
+    def __init__(self, table, columns, suffix, create_index_name):
+        self.suffix = suffix
+        self.create_index_name = create_index_name
+        super().__init__(table, columns)
+
+    def __str__(self):
+        return self.create_index_name(self.table, self.columns, self.suffix)
+
+
+class IndexColumns(Columns):
+    def __init__(self, table, columns, quote_name, col_suffixes=(), opclasses=()):
+        self.opclasses = opclasses
+        super().__init__(table, columns, quote_name, col_suffixes)
+
+    def __str__(self):
+        def col_str(column, idx):
+            # Index.__init__() guarantees that self.opclasses is the same
+            # length as self.columns.
+            col = '{} {}'.format(self.quote_name(column), self.opclasses[idx])
+            try:
+                col = '{} {}'.format(col, self.col_suffixes[idx])
+            except IndexError:
+                pass
+            return col
+
+        return ', '.join(col_str(column, idx) for idx, column in enumerate(self.columns))
+
+
+class ForeignKeyName(TableColumns):
+    """Hold a reference to a foreign key name."""
+
+    def __init__(self, from_table, from_columns, to_table, to_columns, suffix_template, create_fk_name):
+        self.to_reference = TableColumns(to_table, to_columns)
+        self.suffix_template = suffix_template
+        self.create_fk_name = create_fk_name
+        super().__init__(from_table, from_columns,)
+
+    def references_table(self, table):
+        return super().references_table(table) or self.to_reference.references_table(table)
+
+    def references_column(self, table, column):
+        return (
+            super().references_column(table, column) or
+            self.to_reference.references_column(table, column)
+        )
+
+    def rename_table_references(self, old_table, new_table):
+        super().rename_table_references(old_table, new_table)
+        self.to_reference.rename_table_references(old_table, new_table)
+
+    def rename_column_references(self, table, old_column, new_column):
+        super().rename_column_references(table, old_column, new_column)
+        self.to_reference.rename_column_references(table, old_column, new_column)
+
+    def __str__(self):
+        suffix = self.suffix_template % {
+            'to_table': self.to_reference.table,
+            'to_column': self.to_reference.columns[0],
+        }
+        return self.create_fk_name(self.table, self.columns, suffix)
+
+
+class Statement(Reference):
+    """
+    Statement template and formatting parameters container.
+
+    Allows keeping a reference to a statement without interpolating identifiers
+    that might have to be adjusted if they're referencing a table or column
+    that is removed
+    """
+    def __init__(self, template, **parts):
+        self.template = template
+        self.parts = parts
+
+    def references_table(self, table):
+        return any(
+            hasattr(part, 'references_table') and part.references_table(table)
+            for part in self.parts.values()
+        )
+
+    def references_column(self, table, column):
+        return any(
+            hasattr(part, 'references_column') and part.references_column(table, column)
+            for part in self.parts.values()
+        )
+
+    def rename_table_references(self, old_table, new_table):
+        for part in self.parts.values():
+            if hasattr(part, 'rename_table_references'):
+                part.rename_table_references(old_table, new_table)
+
+    def rename_column_references(self, table, old_column, new_column):
+        for part in self.parts.values():
+            if hasattr(part, 'rename_column_references'):
+                part.rename_column_references(table, old_column, new_column)
+
+    def __str__(self):
+        return self.template % self.parts
+
+=== END OF django/db/backends/ddl_references.py ===
+
+=== OUTPUT OF UPSTREAM NODE diagnose_columns_whitespace ===
+Diagnosis
+
+The whitespace defects occur in two related code paths:
+
+1. django.db.backends.ddl_references.Columns.__str__
+
+Current behavior is:
+
+    return self.quote_name(column) + self.col_suffixes[idx]
+
+When the suffix is non-empty, such as 'DESC', it is concatenated directly to the quoted column. That produces:
+
+    "name"DESC
+
+The suffix must be separated by exactly one space. An empty suffix string must not add a space at all. Also, a missing suffix (IndexError because col_suffixes is shorter than columns) must behave the same as an empty suffix.
+
+2. django.db.backends.ddl_references.IndexColumns.__str__
+
+IndexColumns overrides Columns.__str__. It first unconditionally adds the opclass:
+
+    col = '{} {}'.format(self.quote_name(column), self.opclasses[idx])
+
+It then assumes that if self.col_suffixes[idx] exists, it should also append a space plus that value:
+
+    col = '{} {}'.format(col, self.col_suffixes[idx])
+
+Index.create_sql passes col_suffixes for every indexed field, using '' for ascending order and 'DESC' for descending order. Therefore, for ascending order, the suffix lookup succeeds and returns ''. The try/except catches only IndexError, not an empty value, so the result becomes:
+
+    "name" text_pattern_ops 
+
+with a trailing space. The empty string is falsy; formatting decisions must check its truthiness, not merely whether an element exists at that index.
+
+The correct token order must remain:
+
+    quoted column, optional opclass, optional suffix/order
+
+For example, DESC remains after the opclass; it must not be moved before it.
+
+Minimal robust formatting
+
+For Columns, obtain the suffix by index, defaulting to '' on IndexError, and append ' ' + suffix only when suffix is truthy. Conceptually:
+
+    col = self.quote_name(column)
+    try:
+        suffix = self.col_suffixes[idx]
+    except IndexError:
+        suffix = ''
+    if suffix:
+        col = '{} {}'.format(col, suffix)
+    return col
+
+For IndexColumns, the same conditional rule is needed for the suffix, and defensively for the opclass as well:
+
+    col = self.quote_name(column)
+    try:
+        opclass = self.opclasses[idx]
+    except IndexError:
+        opclass = ''
+    if opclass:
+        col = '{} {}'.format(col, opclass)
+    try:
+        suffix = self.col_suffixes[idx]
+    except IndexError:
+        suffix = ''
+    if suffix:
+        col = '{} {}'.format(col, suffix)
+    return col
+
+The required condition for the reported bugs is checking `if suffix`; checking `if opclass` as well makes the formatter robust against empty or absent opclasses without introducing extra spaces. Do not use stripping after joining, and do not rely on IndexError alone, because Index.create_sql supplies explicit empty strings.
+
+Expected fragments
+
+Using a quoted column such as `"name"`:
+
+(a) No opclasses, col_suffixes=['']:
+    `"name"`
+No trailing space. For descending order with col_suffixes=['DESC'], the result must be:
+    `"name" DESC`
+
+(b) Opclasses with col_suffixes=['']:
+    `"name" text_pattern_ops`
+Exactly one space between the column and opclass, and no trailing space after the opclass.
+
+(c) Opclasses with a non-empty DESC suffix:
+    `"name" text_pattern_ops DESC`
+Exactly one space between each present token.
+
+(d) Multiple columns:
+For Columns with suffixes ['', 'DESC']:
+    `"first", "second" DESC`
+
+For IndexColumns with opclasses and mixed suffixes, for example opclasses ['text_pattern_ops', 'varchar_pattern_ops'] and col_suffixes ['', 'DESC']:
+    `"first" text_pattern_ops, "second" varchar_pattern_ops DESC`
+
+The comma-space separator is supplied by ', '.join(...); individual column fragments must not carry trailing spaces before that separator.
+
+Test placement
+
+Focused unit tests belong in tests/backends/test_ddl_references.py. Import IndexColumns alongside the existing Column classes. Add assertions to Columns-related tests for empty versus non-empty col_suffixes, including the no-opclass DESC spacing case and multiple columns. Add an IndexColumns test class near ColumnsTests covering:
+- empty suffix with an opclass, asserting no trailing space;
+- DESC suffix with an opclass, asserting `column opclass DESC`;
+- multiple columns with mixed empty/DESC suffixes, asserting correct comma-space separation.
+
+These tests exercise the formatter directly; higher-level index SQL tests may also cover Index.create_sql integration, but the focused regression tests for the spacing logic belong in tests/backends/test_ddl_references.py.
+=== END OF diagnose_columns_whitespace ===
+
+YOUR INSTRUCTION:
+Using the diagnosis from diagnose_columns_whitespace, modify django/db/backends/ddl_references.py so Columns.__str__ emits quoted column names together with only non-empty opclass and column-suffix components, each separated by exactly one space and with no leading or trailing whitespace. Preserve the existing relative order of opclass and suffix tokens and existing SQL semantics. Handle absent, empty, short, or None col_suffixes/opclasses entries without raising IndexError or TypeError. Make the minimal production-code change and do not modify tests.
+
+OUTPUT CONTRACT: output your changes as a unified diff against the repository root, with a header for EVERY file you modify or create:
+--- a/<repo/relative/path>
++++ b/<repo/relative/path>
+@@ -<old line>,<old count> +<new line>,<new count> @@
+ <unchanged context line>
+-<removed line>
++<added line>
+Copy context and removed lines exactly from the current contents above, indentation included, with 3 unchanged context lines around each change. Hunks are located by those lines, so line numbers may be approximate. For a new file, use --- /dev/null. Do not output whole files. You may add brief analysis text outside the diff.

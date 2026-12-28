@@ -1,0 +1,239 @@
+```diff
+--- a/sphinx/builders/linkcheck.py
++++ b/sphinx/builders/linkcheck.py
+@@ -9,11 +9,12 @@
+ 
+ import json
++import posixpath
+ import queue
+ import re
+ import socket
+ import threading
+ from html.parser import HTMLParser
+ from os import path
+ from typing import Any, Dict, List, Set, Tuple
+ from urllib.parse import unquote, urlparse
+@@ -82,6 +83,7 @@
+         self.good = set()       # type: Set[str]
+         self.broken = {}        # type: Dict[str, str]
+         self.redirected = {}    # type: Dict[str, Tuple[str, int]]
++        self.anchors = {}       # type: Dict[str, Set[str]]
+         # set a timeout for non-responding servers
+         socket.setdefaulttimeout(5.0)
+         # create output file
+@@ -101,6 +103,191 @@
+             thread.start()
+             self.workers.append(thread)
+ 
++    def _is_local_uri(self, uri: str) -> bool:
++        """Return True if *uri* is a local link handled by this builder."""
++        if not uri:
++            return False
++
++        parsed = urlparse(uri)
++        if parsed.scheme or parsed.netloc:
++            return False
++
++        # Keep empty references and query-only references untouched.
++        if not parsed.path and not parsed.fragment:
++            return False
++
++        return True
++
++    def _get_anchors(self, docname: str, current_docname: str,
++                     doctree: Node) -> Set[str]:
++        """Return all known anchors for *docname*."""
++        anchors = self.anchors.get(docname)
++        use_current_doctree = doctree is not None and docname == current_docname
++
++        if anchors is not None and not use_current_doctree:
++            return anchors
++
++        if use_current_doctree:
++            tree = doctree
++            anchors = set(anchors or ())
++        else:
++            tree = self.env.get_doctree(docname)
++            anchors = set()
++
++        for node in tree.traverse(nodes.Element):
++            ids = node.get('ids')
++            if ids:
++                anchors.update(ids)
++
++        # Standard domain labels are not always present as explicit node ids
++        # in the stored doctree, so include them as well.
++        try:
++            std = self.env.get_domain('std')
++        except Exception:
++            std = None
++
++        if std is not None:
++            for entry in std.data.get('labels', {}).values():
++                if entry and entry[0] == docname:
++                    anchors.add(entry[1])
++            for entry in std.data.get('anonlabels', {}).values():
++                if entry and entry[0] == docname:
++                    anchors.add(entry[1])
++
++        self.anchors[docname] = anchors
++        return anchors
++
++    def _check_local_link(self, uri: str, docname: str,
++                          doctree: Node) -> Tuple[str, str, int]:
++        """Check a local URI and return its linkcheck status."""
++        for rex in self.to_ignore:
++            if rex.match(uri):
++                return 'ignored', '', 0
++
++        parsed = urlparse(uri)
++        raw_path = unquote(parsed.path)
++        anchor = unquote(parsed.fragment)
++        trailing_slash = raw_path.endswith('/')
++
++        if raw_path:
++            if raw_path.startswith('/'):
++                resolved = raw_path.lstrip('/')
++            else:
++                docdir = posixpath.dirname(docname)
++                if docdir:
++                    resolved = posixpath.join(docdir, raw_path)
++                else:
++                    resolved = raw_path
++            resolved = posixpath.normpath(resolved)
++            if resolved == '.':
++                resolved = ''
++        else:
++            resolved = ''
++
++        candidates = []  # type: List[str]
++        if not raw_path:
++            candidates.append(docname)
++        elif trailing_slash:
++            if resolved:
++                candidates.append(posixpath.join(resolved, 'index'))
++            else:
++                candidates.append('index')
++        else:
++            candidates.append(resolved)
++
++        suffixes = ['.html', '.htm', '.rst']
++        source_suffix = self.config.source_suffix
++        if isinstance(source_suffix, str):
++            suffixes.append(source_suffix)
++        elif isinstance(source_suffix, dict):
++            suffixes.extend(source_suffix.keys())
++        elif source_suffix:
++            suffixes.extend(source_suffix)
++
++        docnames = []  # type: List[str]
++        for candidate in candidates:
++            if not candidate:
++                continue
++            if candidate not in docnames:
++                docnames.append(candidate)
++            low = candidate.lower()
++            for suffix in suffixes:
++                if suffix and low.endswith(suffix.lower()) and len(candidate) > len(suffix):
++                    stripped = candidate[:-len(suffix)]
++                    if stripped not in docnames:
++                        docnames.append(stripped)
++
++        target_docname = None
++        for candidate in docnames:
++            if candidate in self.env.found_docs:
++                target_docname = candidate
++                break
++
++        if target_docname is not None:
++            if anchor:
++                ignored_anchor = False
++                for rex in self.anchors_ignore:
++                    if rex.match(anchor):
++                        ignored_anchor = True
++                        break
++
++                if not ignored_anchor:
++                    anchors = self._get_anchors(target_docname, docname, doctree)
++                    if anchor not in anchors:
++                        return 'broken', __("Anchor '%s' not found") % anchor, 0
++            return 'local', '', 0
++
++        # Sphinx-generated paths do not exist in the source tree.
++        if resolved:
++            first = resolved.split('/', 1)[0]
++            if first in ('_downloads', '_images', '_static', '_sources', '_modules'):
++                return 'local', '', 0
++
++        physical_rels = []  # type: List[str]
++        if resolved:
++            physical_rels.append(resolved)
++
++        if raw_path:
++            raw_rel = raw_path.lstrip('/') if raw_path.startswith('/') else raw_path
++            raw_rel = posixpath.normpath(raw_rel)
++            if raw_rel == '.':
++                raw_rel = ''
++            if raw_rel and raw_rel not in physical_rels:
++                physical_rels.append(raw_rel)
++
++        for rel in physical_rels:
++            filename = path.join(self.srcdir, rel)
++            if path.isfile(filename):
++                return 'local', '', 0
++
++        # A docname without its source suffix may still point at an existing
++        # reStructuredText source file.
++        for candidate in docnames:
++            if not candidate or candidate.lower().endswith('.rst'):
++                continue
++            filename = path.join(self.srcdir, candidate + '.rst')
++            if path.isfile(filename):
++                return 'local', '', 0
++
++        return 'broken', __('local link not found: %s') % uri, 0
++
+     def check_thread(self) -> None:
+         kwargs = {
+             'allow_redirects': True,
+@@ -259,7 +446,7 @@
+                      lineno, uri + ' to ' + info)
+             self.write_linkstat(linkstat)
+ 
+     def get_target_uri(self, docname: str, typ: str = None) -> str:
+-        return ''
++        return docname
+ 
+     def get_outdated_docs(self) -> Set[str]:
+         return self.env.found_docs
+@@ -274,11 +461,20 @@
+         # reference nodes
+         for refnode in doctree.traverse(nodes.reference):
+             if 'refuri' not in refnode:
+                 continue
+             uri = refnode['refuri']
+-            lineno = get_node_line(refnode)
+-            self.wqueue.put((uri, docname, lineno), False)
+-            n += 1
++            lineno = get_node_line(refnode)
++            if self._is_local_uri(uri):
++                if uri in self.broken:
++                    status, info, code = 'broken', self.broken[uri], 0
++                else:
++                    status, info, code = self._check_local_link(uri, docname, doctree)
++                    if status == 'broken':
++                        self.broken[uri] = info
++                self.process_result((uri, docname, lineno, status, info, code))
++            else:
++                self.wqueue.put((uri, docname, lineno), False)
++                n += 1
+ 
+         # image nodes
+         for imgnode in doctree.traverse(nodes.image):
+@@ -287,7 +483,7 @@
+                 lineno = get_node_line(imgnode)
+                 self.wqueue.put((uri, docname, lineno), False)
+                 n += 1
+ 
+         done = 0
+```

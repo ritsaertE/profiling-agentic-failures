@@ -1,0 +1,51 @@
+Root cause verification
+
+The root cause is the missing Python-domain implementation of the field-xref scope hook, not the lookup order in PythonDomain.find_obj().
+
+1. In sphinx/util/docfields.py, Field.make_xref() creates a pending_xref and then calls:
+       env.get_domain(domain).process_field_xref(refnode)
+   DocFieldTransformer passes the build environment when constructing normal :param:, :type:, and :rtype: fields.
+
+2. Explicit Python roles use PyXRefRole.process_link(), which attaches the current scope to the pending_xref:
+       refnode['py:module'] = env.ref_context.get('py:module')
+       refnode['py:class'] = env.ref_context.get('py:class')
+
+3. Implicit cross-references made by PyField, PyGroupedField, and PyTypedField do not get those attributes. PyXrefMixin.make_xref() sets refspecific=True, but PythonDomain does not override process_field_xref(), so the inherited base implementation is effectively a no-op and py:module/py:class remain absent.
+
+4. PythonDomain.resolve_xref() therefore reads modname=None and clsname=None. With refspecific=True it calls find_obj() in searchmode 1. The scoped exact-match branches cannot run, so lookup falls through to the fuzzy suffix search ending in ".A", matching both mod.A and mod.submod.A. That produces the ambiguity warning and chooses the first fuzzy match (mod.A), which explains the behavior inside currentmodule mod.submod.
+
+The required scoped lookup marker refspecific is already set by PyXrefMixin and must remain true so that scoped exact matches are attempted before the fuzzy/global fallback.
+
+Minimal production patch specification
+
+File to change: sphinx/domains/python.py
+
+Class: PythonDomain(Domain)
+
+Add the following override inside PythonDomain, preferably immediately after note_module() and before clear_doc():
+
+    def process_field_xref(self, pnode: pending_xref) -> None:
+        """Process a pending xref created in a doc field.
+
+        For example, attach information about the current scope.
+        """
+        pnode['py:module'] = self.env.ref_context.get('py:module')
+        pnode['py:class'] = self.env.ref_context.get('py:class')
+        pnode['refspecific'] = True
+
+Purpose of each statement:
+- pnode['py:module'] and pnode['py:class'] are the essential fix. They make implicit field xrefs carry the same current module/class scope that explicit PyXRefRole links carry.
+- pnode['refspecific'] = True ensures field xrefs use scoped-first lookup with fallback to global exact matching and then fuzzy matching. PyXrefMixin.make_xref() already sets this marker later in the current code, so this assignment is idempotent for the existing Py* field classes, but keeps the domain hook self-contained and preserves the required fallback behavior.
+
+No other production statements are required. In particular, PythonDomain.find_obj(), resolve_xref(), and resolve_any_xref() must keep their existing scoped-first/global-fallback order. Explicit PyXRefRole.process_link() behavior must not change; it already supplies the correct scope for explicit roles and is not routed through process_field_xref() when creating explicit xrefs.
+
+Files and areas that must not be changed
+
+- sphinx/util/docfields.py: do not change Field.make_xref(), TypedField.make_field(), or DocFieldTransformer. The process_field_xref() hook and environment propagation are already correct.
+- sphinx/domains/__init__.py: the base Domain.process_field_xref() no-op is the intended extension point and must remain generic.
+- sphinx/domains/python.py: do not alter PyXRefRole.process_link(), PyXrefMixin.make_xref()/make_xrefs(), PythonDomain.find_obj(), resolve_xref(), or resolve_any_xref(). Only the new PythonDomain.process_field_xref() method is needed.
+- Other domain implementations, role implementations, parser/docutils code, and test fixtures are not part of the production fix.
+
+Resulting behavior
+
+With the new hook, an implicit unqualified A inside currentmodule mod.submod gets py:module='mod.submod'. Searchmode 1 first checks mod.submod.A, resolving there without warning. Fully qualified mod.A and mod.submod.A still match by exact global name after the scoped checks fail, so globally qualified type names continue to work. Explicit Python class/obj/mod cross-references retain their existing behavior because their scope is still supplied by PyXRefRole.process_link().

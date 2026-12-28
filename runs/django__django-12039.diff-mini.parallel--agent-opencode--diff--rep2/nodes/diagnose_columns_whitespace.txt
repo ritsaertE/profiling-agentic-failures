@@ -1,0 +1,58 @@
+There are two related formatting sites in django/db/backends/ddl_references.py: Columns.__str__ and the overriding IndexColumns.__str__.
+
+Root cause:
+
+Index.create_sql() computes col_suffixes as [order[1] for order in self.fields_orders]. For an ascending field, order[1] is the empty string '', not a missing entry. Therefore, for fields such as ['name'] or ['-name'], col_suffixes is still a list of the same length as the columns, containing values like [''] or ['DESC']. The empty string occupies a position in the list, so it preserves column-to-suffix alignment.
+
+In Columns.__str__, the suffix is concatenated directly:
+
+    self.quote_name(column) + self.col_suffixes[idx]
+
+This produces "name"DESC when the suffix is 'DESC'. It happens to produce just "name" for an empty-string suffix, but it has no separator for a non-empty suffix.
+
+In IndexColumns.__str__, the current code first formats the quoted column with the opclass:
+
+    col = '{} {}'.format(self.quote_name(column), self.opclasses[idx])
+
+It then unconditionally tries to append the suffix with another space:
+
+    col = '{} {}'.format(col, self.col_suffixes[idx])
+
+Because '' is a present list element, this does not raise IndexError. It succeeds and appends a space plus an empty string, leaving a trailing space after the opclass. That is the source of:
+
+    "name" text_pattern_ops 
+
+When the suffix is 'DESC', the same path happens to produce the desired "name" text_pattern_ops DESC. Multiple columns can likewise produce a trailing space before a comma or at the end of the list.
+
+The fix should check whether the suffix (and, defensively, the opclass) is truthy before adding it, rather than relying only on catching IndexError. A robust shape is to collect non-empty tokens and join them with a single space:
+
+    parts = [self.quote_name(column)]
+    if idx < len(self.opclasses) and self.opclasses[idx]:
+        parts.append(self.opclasses[idx])
+    if idx < len(self.col_suffixes) and self.col_suffixes[idx]:
+        parts.append(self.col_suffixes[idx])
+    return ' '.join(parts)
+
+The same truthiness check is needed in Columns.__str__ for suffixes, without an opclass token. The token ordering must remain quoted column, then opclass, then suffix (for example DESC), matching the ordering already constructed by Index.create_sql and PostgreSQL index syntax.
+
+Expected output fragments:
+
+(a) No opclasses, col_suffixes=['']:
+    "name"
+No trailing space and no suffix. In tests using an uppercase quoting callback, this is NAME.
+
+(b) Opclasses with col_suffixes=['']:
+    "name" text_pattern_ops
+No trailing space after text_pattern_ops. With an uppercase callback: NAME TEXT_PATTERN_OPS.
+
+(c) Opclasses with a non-empty DESC suffix:
+    "name" text_pattern_ops DESC
+The ordering remains quoted column, opclass, DESC.
+
+(d) Multiple columns, for example columns ['first_column', 'second_column'], suffixes ['', 'DESC'], opclasses ['text_pattern_ops', 'text_pattern_ops']:
+    "first_column" text_pattern_ops, "second_column" text_pattern_ops DESC
+There must be no extra space before the comma or at the end, and the join remains exactly “, ”. Without opclasses, the same columns would format as:
+    "first_column", "second_column" DESC
+A base Columns case with a non-empty suffix should similarly be "name" DESC, not "name"DESC.
+
+Focused regression tests belong in tests/backends/test_ddl_references.py. IndexColumns should be added to the import from django.db.backends.ddl_references. Extend ColumnsTests with a suffix-spacing test (for example suffixes ['', ' DESC'] and a single empty suffix), and add a new IndexColumnsTests class near ColumnsTests, before IndexNameTests. Its setUp or individual tests should cover opclasses with an empty suffix, opclasses with DESC, and multiple columns with mixed empty/DESC suffixes. Exact string equality assertions are important here because they catch trailing whitespace as well as missing separating spaces. No production or test files need to be changed for this analysis.

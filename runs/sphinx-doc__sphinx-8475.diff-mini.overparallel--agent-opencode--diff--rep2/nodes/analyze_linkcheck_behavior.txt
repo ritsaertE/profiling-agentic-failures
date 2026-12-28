@@ -1,0 +1,43 @@
+The relevant logic is in sphinx/builders/linkcheck.py, inside CheckExternalLinksBuilder.check_thread() -> check_uri(). In the non-anchor branch, linkcheck first sends requests.head(..., allow_redirects=True), then calls response.raise_for_status(). The retry path is guarded only by:
+
+    except HTTPError:
+
+requests.exceptions.TooManyRedirects is not a subclass of HTTPError, so a HEAD redirect loop escapes the inner handler and is caught by the outer generic exception handler, producing a broken link. The minimal source change is to import TooManyRedirects and include it in the fallback exception tuple:
+
+    from requests.exceptions import HTTPError, TooManyRedirects
+
+and
+
+    except (HTTPError, TooManyRedirects):
+        # retry with GET request if that fails, some servers
+        # don't like HEAD requests.
+        response = requests.get(...)
+        response.raise_for_status()
+
+Nothing else in the fallback needs to change. If the fallback GET itself raises TooManyRedirects or HTTPError, it propagates to the existing outer exception handling and is reported as broken.
+
+A focused local regression test can be added to tests/test_build_linkcheck.py using the existing linkcheck-localserver test root and http_server helper. The handler should redirect every HEAD request back to the same URL, forcing requests to exceed its redirect limit, while answering GET with 200 OK:
+
+    class TooManyRedirectsOnHeadHandler(http.server.BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(302, "Found")
+            self.send_header("Location", "http://localhost:7777/")
+            self.end_headers()
+
+        def do_GET(self):
+            self.send_response(200, "OK")
+            self.end_headers()
+
+    @pytest.mark.sphinx('linkcheck', testroot='linkcheck-localserver', freshenv=True)
+    def test_too_many_redirects_on_HEAD_falls_back_to_GET(app):
+        with http_server(TooManyRedirectsOnHeadHandler):
+            app.builder.build_all()
+
+        assert (app.outdir / 'output.txt').read_text() == ''
+        with open(app.outdir / 'output.json') as fp:
+            content = json.load(fp)
+        assert content['status'] == 'working'
+        assert content['uri'] == 'http://localhost:7777/'
+        assert content['code'] == 0
+
+The existing test root links to http://localhost:7777/, so before the fix the repeated HEAD redirects are reported as TooManyRedirects/broken; after catching TooManyRedirects, the fallback GET receives 200 OK and the link is working. This requires no external network access.

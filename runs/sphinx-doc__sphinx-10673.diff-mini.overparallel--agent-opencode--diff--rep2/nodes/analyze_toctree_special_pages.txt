@@ -1,0 +1,106 @@
+Implementation memo: accept genindex/modindex/search in toctree
+
+Goal
+Accept the three generated-page aliases as toctree entries only when the active builder really generates a corresponding page. They must remain leaf links, never become source documents, never enter the document graph, and must use the builder’s normal URI conversion.
+
+1. Builder API contract
+
+Add one capability method to Builder in sphinx/builders/__init__.py:
+
+    def get_special_doc_target(self, name: str) -> Optional[str]:
+        """Return the pseudo-docname of a generated special page, or None."""
+        return None
+
+Contract:
+- `name` is one of the reserved aliases `genindex`, `modindex`, `search` after removing an optional source suffix and without treating it as a relative source docname.
+- Return value is not a URI. It is the generated pseudo-docname accepted by `get_target_uri()` / `get_relative_uri()`:
+    genindex -> genindex
+    modindex -> py-modindex
+    search   -> search
+- Returning None means the builder does not generate that page; the toctree must retain the existing “nonexisting document” warning.
+- The method must be deterministic and safe to call both while reading directives and while resolving toctrees.
+- If a target is returned, `builder.get_target_uri(target)` must produce the URI of the generated page even though the target is not in `env.found_docs`/`env.all_docs`, and `get_relative_uri(from_doc, target)` must not raise NoUri.
+- The caller must never insert the returned target into `found_docs`, `all_docs`, `tocs`, `titles`, `includefiles`, `toctree_includes`, `files_to_rebuild`, or any relation/traversal structure.
+
+Implement in StandaloneHTMLBuilder (sphinx/builders/html/__init__.py):
+- `genindex`: return `'genindex'` only when `self.use_index` (the resolved html_use_index builder config) is true.
+- `search`: return `'search'` only when `self.search` is true.
+- `modindex`: return `'py-modindex'` only when `self.config.html_domain_indices` permits the Python module index; if it is a list, require `'py-modindex'` in it; if falsy, return None. This matches StandardDomain’s existing modindex label target. If no Python module index content is generated, Sphinx already omits py-modindex even for :ref:`modindex`; do not add a separate mechanism here.
+- No change is needed in DirectoryHTMLBuilder: it inherits the method, and its existing get_target_uri/get_outfilename produce `genindex/`, `py-modindex/`, `search/` and the matching `.../index.html` files.
+- SingleFileHTMLBuilder must override the method to always return None because it deliberately writes no global genindex/modindex/search pages in write_additional_files().
+- Non-HTML builders inherit the Builder default of None. Singlehtml and all non-HTML builders therefore continue to warn and do not create dead links.
+- Any other HTML-derived builder that skips gen_indices()/write_domain_indices()/search output must likewise override to None.
+
+2. Directive parsing and validation
+
+Modify TocTree.parse_content in sphinx/directives/other.py.
+
+After handling URLs/`self` and after checking whether the normalized docname is a real found document, but before emitting the nonexisting/excluded warnings, ask the active builder whether the entry is a supported special alias:
+- Obtain the builder from the environment (self.env.app.builder).
+- Check the target as written (after optional source-suffix stripping); special aliases are global page names, not relative source documents. Normal source documents still take precedence when a real document of that name exists.
+- If builder.get_special_doc_target(alias) returns non-None:
+    - append `(title, alias)` to `toctree['entries']`;
+    - keep `title=None` when the user did not supply an explicit title, so resolution can use the localized default later;
+    - preserve an explicitly supplied title unchanged;
+    - do NOT append the alias to `toctree['includefiles']`;
+    - do not warn and do not call env.note_reread().
+- Otherwise retain the current excluded/nonexisting warning path.
+
+If the toctree uses `:glob:`, glob expansion continues to operate only on env.found_docs, so these aliases are never discovered by glob patterns and are not added to all_docnames. A literal genindex/modindex/search entry in a glob-enabled toctree follows the explicit-entry path above.
+
+3. TocTree resolution/rendering
+
+Modify TocTree.resolve in sphinx/environment/adapters/toctree.py.
+
+In `_entries_from_toctree`, before trying env.tocs[ref] (or in the KeyError fallback, but preferably as an explicit branch), recognize a special entry when:
+- `ref` is not present in self.env.tocs, and
+- builder.get_special_doc_target(ref) returns a target.
+
+For such an entry:
+- If title is None, use localized defaults matching StandardDomain.initial_data labels:
+    genindex -> _('Index')
+    modindex -> _('Module Index')
+    search   -> _('Search Page')
+  Import `_` from sphinx.locale and perform this lookup at resolution time, not module import time. If the user supplied an explicit title, use it verbatim.
+- Build a normal toctree leaf:
+    reference = nodes.reference('', '', internal=True,
+                                refuri=target, anchorname='',
+                                *[nodes.Text(title)])
+    para = addnodes.compact_paragraph('', '', reference)
+    item = nodes.list_item('', para)
+    toc = nodes.bullet_list('', item)
+- Do not read env.tocs[ref], env.metadata[ref], env.titles[ref], or any parent/graph state. There are no child sections and no sub-toctrees.
+- Do not run the “document has no title” warning for this leaf.
+- The existing final reference-URI rewrite pass already does:
+      builder.get_relative_uri(docname, refnode['refuri']) + anchorname
+  Because refuri is set to the returned pseudo-docname and anchorname is empty, this produces the correct relative URI for html (`genindex.html`, `py-modindex.html`, `search.html`) and dirhtml (`genindex/`, `py-modindex/`, `search/`). Do not precompute an HTML-specific URI.
+- If a special entry is encountered later with a builder that no longer returns a target, fall back to the existing nonexisting-document warning and omit the entry rather than raising KeyError.
+
+Normal source documents named genindex/modindex/search, if they exist in env.tocs, continue through the ordinary document path. Special handling is only for the generated pseudo-pages.
+
+4. Keep them out of the toctree graph and numbering walks
+
+In sphinx/environment/collectors/toctree.py:
+- assign_section_numbers() already ignores entries not in env.tocs, but it is clearer to skip special/missing entries explicitly. They must not receive section numbers.
+- assign_figure_numbers() is the critical fix: `_walk_doctree` currently iterates every toctree entry and calls `_walk_doc(subdocname)`, which would try env.get_doctree('genindex'). Add a guard so entries not present in env.tocs are skipped before `_walk_doc`. This excludes all special aliases and also prevents crashes on any unresolved/non-document toctree entry.
+
+No graph edge is created because:
+- `toctree['includefiles']` excludes special entries;
+- TocTree.note() only uses includefiles, so toctree_includes and files_to_rebuild do not contain them;
+- get_toctree_ancestors, relations, inline_all_toctrees, and rebuild propagation remain unchanged;
+- glob_toctrees still records the containing document for an actual `:glob:` option, but never records special aliases as matched documents.
+
+5. Resulting behavior by builder
+
+- html: genindex links to genindex.html when html_use_index is enabled; modindex links to py-modindex.html when domain indices permit it; search links to search.html when search is enabled. Default titles are localized Index / Module Index / Search Page. Explicit titles are preserved.
+- dirhtml: same support through inheritance; links use directory-style targets produced by get_target_uri/get_relative_uri, matching the files written by handle_page/get_outfilename.
+- singlehtml: not supported; get_special_doc_target() returns None, so entries keep the existing nonexisting-document warning and no broken genindex/search links are emitted.
+- non-HTML builders (latex, text, manpage, texinfo, linkcheck, gettext, etc.): not supported by default; existing warning behavior remains.
+
+6. Suggested verification points
+
+- Build html and dirhtml with the three entries: no warning, correct hrefs, default localized titles, explicit-title override preserved.
+- Assert special names are absent from env.found_docs, env.all_docs, env.tocs, env.toctree_includes, env.files_to_rebuild, and toctree['includefiles'].
+- Build with numfig enabled and toctree entries present: assign_figure_numbers() must not try env.get_doctree(alias).
+- Build singlehtml and a non-HTML builder: aliases remain unsupported and do not create dead links.
+- Glob expansion must still only match real documents.

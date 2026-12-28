@@ -1,0 +1,858 @@
+=== CURRENT CONTENTS OF tests/model_inheritance/models.py ===
+"""
+XX. Model inheritance
+
+Model inheritance exists in two varieties:
+    - abstract base classes which are a way of specifying common
+      information inherited by the subclasses. They don't exist as a separate
+      model.
+    - non-abstract base classes (the default), which are models in their own
+      right with their own database tables and everything. Their subclasses
+      have references back to them, created automatically.
+
+Both styles are demonstrated here.
+"""
+from django.db import models
+
+#
+# Abstract base classes
+#
+
+
+class CommonInfo(models.Model):
+    name = models.CharField(max_length=50)
+    age = models.PositiveIntegerField()
+
+    class Meta:
+        abstract = True
+        ordering = ['name']
+
+    def __str__(self):
+        return '%s %s' % (self.__class__.__name__, self.name)
+
+
+class Worker(CommonInfo):
+    job = models.CharField(max_length=50)
+
+
+class Student(CommonInfo):
+    school_class = models.CharField(max_length=10)
+
+    class Meta:
+        pass
+
+
+#
+# Abstract base classes with related models
+#
+
+class Post(models.Model):
+    title = models.CharField(max_length=50)
+
+
+class Attachment(models.Model):
+    post = models.ForeignKey(
+        Post,
+        models.CASCADE,
+        related_name='attached_%(class)s_set',
+        related_query_name='attached_%(app_label)s_%(class)ss',
+    )
+    content = models.TextField()
+
+    class Meta:
+        abstract = True
+
+    def __str__(self):
+        return self.content
+
+
+class Comment(Attachment):
+    is_spam = models.BooleanField(default=False)
+
+
+class Link(Attachment):
+    url = models.URLField()
+
+
+#
+# Multi-table inheritance
+#
+
+class Chef(models.Model):
+    name = models.CharField(max_length=50)
+
+    def __str__(self):
+        return "%s the chef" % self.name
+
+
+class Place(models.Model):
+    name = models.CharField(max_length=50)
+    address = models.CharField(max_length=80)
+
+    def __str__(self):
+        return "%s the place" % self.name
+
+
+class Rating(models.Model):
+    rating = models.IntegerField(null=True, blank=True)
+
+    class Meta:
+        abstract = True
+        ordering = ['-rating']
+
+
+class Restaurant(Place, Rating):
+    serves_hot_dogs = models.BooleanField(default=False)
+    serves_pizza = models.BooleanField(default=False)
+    chef = models.ForeignKey(Chef, models.SET_NULL, null=True, blank=True)
+
+    class Meta(Rating.Meta):
+        db_table = 'my_restaurant'
+
+    def __str__(self):
+        return "%s the restaurant" % self.name
+
+
+class ItalianRestaurant(Restaurant):
+    serves_gnocchi = models.BooleanField(default=False)
+
+    def __str__(self):
+        return "%s the italian restaurant" % self.name
+
+
+class Supplier(Place):
+    customers = models.ManyToManyField(Restaurant, related_name='provider')
+
+    def __str__(self):
+        return "%s the supplier" % self.name
+
+
+class ParkingLot(Place):
+    # An explicit link to the parent (we can control the attribute name).
+    parent = models.OneToOneField(Place, models.CASCADE, primary_key=True, parent_link=True)
+    main_site = models.ForeignKey(Place, models.CASCADE, related_name='lot')
+
+    def __str__(self):
+        return "%s the parking lot" % self.name
+
+
+#
+# Abstract base classes with related models where the sub-class has the
+# same name in a different app and inherits from the same abstract base
+# class.
+# NOTE: The actual API tests for the following classes are in
+#       model_inheritance_same_model_name/models.py - They are defined
+#       here in order to have the name conflict between apps
+#
+
+class Title(models.Model):
+    title = models.CharField(max_length=50)
+
+
+class NamedURL(models.Model):
+    title = models.ForeignKey(Title, models.CASCADE, related_name='attached_%(app_label)s_%(class)s_set')
+    url = models.URLField()
+
+    class Meta:
+        abstract = True
+
+
+class Mixin:
+    def __init__(self):
+        self.other_attr = 1
+        super().__init__()
+
+
+class MixinModel(models.Model, Mixin):
+    pass
+
+
+class Base(models.Model):
+    titles = models.ManyToManyField(Title)
+
+
+class SubBase(Base):
+    sub_id = models.IntegerField(primary_key=True)
+
+
+class GrandParent(models.Model):
+    first_name = models.CharField(max_length=80)
+    last_name = models.CharField(max_length=80)
+    email = models.EmailField(unique=True)
+    place = models.ForeignKey(Place, models.CASCADE, null=True, related_name='+')
+
+    class Meta:
+        unique_together = ('first_name', 'last_name')
+
+
+class Parent(GrandParent):
+    pass
+
+
+class Child(Parent):
+    pass
+
+
+class GrandChild(Child):
+    pass
+
+=== END OF tests/model_inheritance/models.py ===
+
+=== CURRENT CONTENTS OF tests/model_inheritance/tests.py ===
+from operator import attrgetter
+
+from django.core.exceptions import FieldError, ValidationError
+from django.db import connection, models
+from django.test import SimpleTestCase, TestCase
+from django.test.utils import CaptureQueriesContext, isolate_apps
+
+from .models import (
+    Base, Chef, CommonInfo, GrandChild, GrandParent, ItalianRestaurant,
+    MixinModel, ParkingLot, Place, Post, Restaurant, Student, SubBase,
+    Supplier, Title, Worker,
+)
+
+
+class ModelInheritanceTests(TestCase):
+    def test_abstract(self):
+        # The Student and Worker models both have 'name' and 'age' fields on
+        # them and inherit the __str__() method, just as with normal Python
+        # subclassing. This is useful if you want to factor out common
+        # information for programming purposes, but still completely
+        # independent separate models at the database level.
+        w1 = Worker.objects.create(name="Fred", age=35, job="Quarry worker")
+        Worker.objects.create(name="Barney", age=34, job="Quarry worker")
+
+        s = Student.objects.create(name="Pebbles", age=5, school_class="1B")
+
+        self.assertEqual(str(w1), "Worker Fred")
+        self.assertEqual(str(s), "Student Pebbles")
+
+        # The children inherit the Meta class of their parents (if they don't
+        # specify their own).
+        self.assertSequenceEqual(
+            Worker.objects.values("name"), [
+                {"name": "Barney"},
+                {"name": "Fred"},
+            ],
+        )
+
+        # Since Student does not subclass CommonInfo's Meta, it has the effect
+        # of completely overriding it. So ordering by name doesn't take place
+        # for Students.
+        self.assertEqual(Student._meta.ordering, [])
+
+        # However, the CommonInfo class cannot be used as a normal model (it
+        # doesn't exist as a model).
+        with self.assertRaisesMessage(AttributeError, "'CommonInfo' has no attribute 'objects'"):
+            CommonInfo.objects.all()
+
+    def test_reverse_relation_for_different_hierarchy_tree(self):
+        # Even though p.supplier for a Place 'p' (a parent of a Supplier), a
+        # Restaurant object cannot access that reverse relation, since it's not
+        # part of the Place-Supplier Hierarchy.
+        self.assertQuerysetEqual(Place.objects.filter(supplier__name="foo"), [])
+        msg = (
+            "Cannot resolve keyword 'supplier' into field. Choices are: "
+            "address, chef, chef_id, id, italianrestaurant, lot, name, "
+            "place_ptr, place_ptr_id, provider, rating, serves_hot_dogs, serves_pizza"
+        )
+        with self.assertRaisesMessage(FieldError, msg):
+            Restaurant.objects.filter(supplier__name="foo")
+
+    def test_model_with_distinct_accessors(self):
+        # The Post model has distinct accessors for the Comment and Link models.
+        post = Post.objects.create(title="Lorem Ipsum")
+        post.attached_comment_set.create(content="Save $ on V1agr@", is_spam=True)
+        post.attached_link_set.create(
+            content="The Web framework for perfections with deadlines.",
+            url="http://www.djangoproject.com/"
+        )
+
+        # The Post model doesn't have an attribute called
+        # 'attached_%(class)s_set'.
+        msg = "'Post' object has no attribute 'attached_%(class)s_set'"
+        with self.assertRaisesMessage(AttributeError, msg):
+            getattr(post, "attached_%(class)s_set")
+
+    def test_model_with_distinct_related_query_name(self):
+        self.assertQuerysetEqual(Post.objects.filter(attached_model_inheritance_comments__is_spam=True), [])
+
+        # The Post model doesn't have a related query accessor based on
+        # related_name (attached_comment_set).
+        msg = "Cannot resolve keyword 'attached_comment_set' into field."
+        with self.assertRaisesMessage(FieldError, msg):
+            Post.objects.filter(attached_comment_set__is_spam=True)
+
+    def test_meta_fields_and_ordering(self):
+        # Make sure Restaurant and ItalianRestaurant have the right fields in
+        # the right order.
+        self.assertEqual(
+            [f.name for f in Restaurant._meta.fields],
+            ["id", "name", "address", "place_ptr", "rating", "serves_hot_dogs",
+             "serves_pizza", "chef"]
+        )
+        self.assertEqual(
+            [f.name for f in ItalianRestaurant._meta.fields],
+            ["id", "name", "address", "place_ptr", "rating", "serves_hot_dogs",
+             "serves_pizza", "chef", "restaurant_ptr", "serves_gnocchi"],
+        )
+        self.assertEqual(Restaurant._meta.ordering, ["-rating"])
+
+    def test_custompk_m2m(self):
+        b = Base.objects.create()
+        b.titles.add(Title.objects.create(title="foof"))
+        s = SubBase.objects.create(sub_id=b.id)
+        b = Base.objects.get(pk=s.id)
+        self.assertNotEqual(b.pk, s.pk)
+        # Low-level test for related_val
+        self.assertEqual(s.titles.related_val, (s.id,))
+        # Higher level test for correct query values (title foof not
+        # accidentally found).
+        self.assertQuerysetEqual(s.titles.all(), [])
+
+    def test_update_parent_filtering(self):
+        """
+        Updating a field of a model subclass doesn't issue an UPDATE
+        query constrained by an inner query (#10399).
+        """
+        supplier = Supplier.objects.create(
+            name='Central market',
+            address='610 some street',
+        )
+        # Capture the expected query in a database agnostic way
+        with CaptureQueriesContext(connection) as captured_queries:
+            Place.objects.filter(pk=supplier.pk).update(name=supplier.name)
+        expected_sql = captured_queries[0]['sql']
+        # Capture the queries executed when a subclassed model instance is saved.
+        with CaptureQueriesContext(connection) as captured_queries:
+            supplier.save(update_fields=('name',))
+        for query in captured_queries:
+            sql = query['sql']
+            if 'UPDATE' in sql:
+                self.assertEqual(expected_sql, sql)
+
+    def test_create_child_no_update(self):
+        """Creating a child with non-abstract parents only issues INSERTs."""
+        def a():
+            GrandChild.objects.create(
+                email='grand_parent@example.com',
+                first_name='grand',
+                last_name='parent',
+            )
+
+        def b():
+            GrandChild().save()
+        for i, test in enumerate([a, b]):
+            with self.subTest(i=i), self.assertNumQueries(4), CaptureQueriesContext(connection) as queries:
+                test()
+                for query in queries:
+                    sql = query['sql']
+                    self.assertIn('INSERT INTO', sql, sql)
+
+    def test_eq(self):
+        # Equality doesn't transfer in multitable inheritance.
+        self.assertNotEqual(Place(id=1), Restaurant(id=1))
+        self.assertNotEqual(Restaurant(id=1), Place(id=1))
+
+    def test_mixin_init(self):
+        m = MixinModel()
+        self.assertEqual(m.other_attr, 1)
+
+    @isolate_apps('model_inheritance')
+    def test_abstract_parent_link(self):
+        class A(models.Model):
+            pass
+
+        class B(A):
+            a = models.OneToOneField('A', parent_link=True, on_delete=models.CASCADE)
+
+            class Meta:
+                abstract = True
+
+        class C(B):
+            pass
+
+        self.assertIs(C._meta.parents[A], C._meta.get_field('a'))
+
+    @isolate_apps('model_inheritance')
+    def test_init_subclass(self):
+        saved_kwargs = {}
+
+        class A(models.Model):
+            def __init_subclass__(cls, **kwargs):
+                super().__init_subclass__()
+                saved_kwargs.update(kwargs)
+
+        kwargs = {'x': 1, 'y': 2, 'z': 3}
+
+        class B(A, **kwargs):
+            pass
+
+        self.assertEqual(saved_kwargs, kwargs)
+
+    @isolate_apps('model_inheritance')
+    def test_set_name(self):
+        class ClassAttr:
+            called = None
+
+            def __set_name__(self_, owner, name):
+                self.assertIsNone(self_.called)
+                self_.called = (owner, name)
+
+        class A(models.Model):
+            attr = ClassAttr()
+
+        self.assertEqual(A.attr.called, (A, 'attr'))
+
+
+class ModelInheritanceDataTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.restaurant = Restaurant.objects.create(
+            name="Demon Dogs",
+            address="944 W. Fullerton",
+            serves_hot_dogs=True,
+            serves_pizza=False,
+            rating=2,
+        )
+
+        chef = Chef.objects.create(name="Albert")
+        cls.italian_restaurant = ItalianRestaurant.objects.create(
+            name="Ristorante Miron",
+            address="1234 W. Ash",
+            serves_hot_dogs=False,
+            serves_pizza=False,
+            serves_gnocchi=True,
+            rating=4,
+            chef=chef,
+        )
+
+    def test_filter_inherited_model(self):
+        self.assertQuerysetEqual(
+            ItalianRestaurant.objects.filter(address="1234 W. Ash"), [
+                "Ristorante Miron",
+            ],
+            attrgetter("name")
+        )
+
+    def test_update_inherited_model(self):
+        self.italian_restaurant.address = "1234 W. Elm"
+        self.italian_restaurant.save()
+        self.assertQuerysetEqual(
+            ItalianRestaurant.objects.filter(address="1234 W. Elm"), [
+                "Ristorante Miron",
+            ],
+            attrgetter("name")
+        )
+
+    def test_parent_fields_available_for_filtering_in_child_model(self):
+        # Parent fields can be used directly in filters on the child model.
+        self.assertQuerysetEqual(
+            Restaurant.objects.filter(name="Demon Dogs"), [
+                "Demon Dogs",
+            ],
+            attrgetter("name")
+        )
+        self.assertQuerysetEqual(
+            ItalianRestaurant.objects.filter(address="1234 W. Ash"), [
+                "Ristorante Miron",
+            ],
+            attrgetter("name")
+        )
+
+    def test_filter_on_parent_returns_object_of_parent_type(self):
+        # Filters against the parent model return objects of the parent's type.
+        p = Place.objects.get(name="Demon Dogs")
+        self.assertIs(type(p), Place)
+
+    def test_parent_child_one_to_one_link(self):
+        # Since the parent and child are linked by an automatically created
+        # OneToOneField, you can get from the parent to the child by using the
+        # child's name.
+        self.assertEqual(
+            Place.objects.get(name="Demon Dogs").restaurant,
+            Restaurant.objects.get(name="Demon Dogs")
+        )
+        self.assertEqual(
+            Place.objects.get(name="Ristorante Miron").restaurant.italianrestaurant,
+            ItalianRestaurant.objects.get(name="Ristorante Miron")
+        )
+        self.assertEqual(
+            Restaurant.objects.get(name="Ristorante Miron").italianrestaurant,
+            ItalianRestaurant.objects.get(name="Ristorante Miron")
+        )
+
+    def test_parent_child_one_to_one_link_on_nonrelated_objects(self):
+        # This won't work because the Demon Dogs restaurant is not an Italian
+        # restaurant.
+        with self.assertRaises(ItalianRestaurant.DoesNotExist):
+            Place.objects.get(name="Demon Dogs").restaurant.italianrestaurant
+
+    def test_inherited_does_not_exist_exception(self):
+        # An ItalianRestaurant which does not exist is also a Place which does
+        # not exist.
+        with self.assertRaises(Place.DoesNotExist):
+            ItalianRestaurant.objects.get(name="The Noodle Void")
+
+    def test_inherited_multiple_objects_returned_exception(self):
+        # MultipleObjectsReturned is also inherited.
+        with self.assertRaises(Place.MultipleObjectsReturned):
+            Restaurant.objects.get()
+
+    def test_related_objects_for_inherited_models(self):
+        # Related objects work just as they normally do.
+        s1 = Supplier.objects.create(name="Joe's Chickens", address="123 Sesame St")
+        s1.customers .set([self.restaurant, self.italian_restaurant])
+        s2 = Supplier.objects.create(name="Luigi's Pasta", address="456 Sesame St")
+        s2.customers.set([self.italian_restaurant])
+
+        # This won't work because the Place we select is not a Restaurant (it's
+        # a Supplier).
+        p = Place.objects.get(name="Joe's Chickens")
+        with self.assertRaises(Restaurant.DoesNotExist):
+            p.restaurant
+
+        self.assertEqual(p.supplier, s1)
+        self.assertQuerysetEqual(
+            self.italian_restaurant.provider.order_by("-name"), [
+                "Luigi's Pasta",
+                "Joe's Chickens"
+            ],
+            attrgetter("name")
+        )
+        self.assertQuerysetEqual(
+            Restaurant.objects.filter(provider__name__contains="Chickens"), [
+                "Ristorante Miron",
+                "Demon Dogs",
+            ],
+            attrgetter("name")
+        )
+        self.assertQuerysetEqual(
+            ItalianRestaurant.objects.filter(provider__name__contains="Chickens"), [
+                "Ristorante Miron",
+            ],
+            attrgetter("name"),
+        )
+
+        ParkingLot.objects.create(
+            name="Main St", address="111 Main St", main_site=s1
+        )
+        ParkingLot.objects.create(
+            name="Well Lit", address="124 Sesame St", main_site=self.italian_restaurant
+        )
+
+        self.assertEqual(
+            Restaurant.objects.get(lot__name="Well Lit").name,
+            "Ristorante Miron"
+        )
+
+    def test_update_works_on_parent_and_child_models_at_once(self):
+        # The update() command can update fields in parent and child classes at
+        # once (although it executed multiple SQL queries to do so).
+        rows = Restaurant.objects.filter(
+            serves_hot_dogs=True, name__contains="D"
+        ).update(
+            name="Demon Puppies", serves_hot_dogs=False
+        )
+        self.assertEqual(rows, 1)
+
+        r1 = Restaurant.objects.get(pk=self.restaurant.pk)
+        self.assertFalse(r1.serves_hot_dogs)
+        self.assertEqual(r1.name, "Demon Puppies")
+
+    def test_values_works_on_parent_model_fields(self):
+        # The values() command also works on fields from parent models.
+        self.assertSequenceEqual(
+            ItalianRestaurant.objects.values("name", "rating"), [
+                {"rating": 4, "name": "Ristorante Miron"},
+            ],
+        )
+
+    def test_select_related_works_on_parent_model_fields(self):
+        # select_related works with fields from the parent object as if they
+        # were a normal part of the model.
+        self.assertNumQueries(
+            2, lambda: ItalianRestaurant.objects.all()[0].chef
+        )
+        self.assertNumQueries(
+            1, lambda: ItalianRestaurant.objects.select_related("chef")[0].chef
+        )
+
+    def test_select_related_defer(self):
+        """
+        #23370 - Should be able to defer child fields when using
+        select_related() from parent to child.
+        """
+        qs = (Restaurant.objects.select_related("italianrestaurant")
+              .defer("italianrestaurant__serves_gnocchi").order_by("rating"))
+
+        # The field was actually deferred
+        with self.assertNumQueries(2):
+            objs = list(qs.all())
+            self.assertTrue(objs[1].italianrestaurant.serves_gnocchi)
+
+        # Model fields where assigned correct values
+        self.assertEqual(qs[0].name, 'Demon Dogs')
+        self.assertEqual(qs[0].rating, 2)
+        self.assertEqual(qs[1].italianrestaurant.name, 'Ristorante Miron')
+        self.assertEqual(qs[1].italianrestaurant.rating, 4)
+
+    def test_parent_cache_reuse(self):
+        place = Place.objects.create()
+        GrandChild.objects.create(place=place)
+        grand_parent = GrandParent.objects.latest('pk')
+        with self.assertNumQueries(1):
+            self.assertEqual(grand_parent.place, place)
+        parent = grand_parent.parent
+        with self.assertNumQueries(0):
+            self.assertEqual(parent.place, place)
+        child = parent.child
+        with self.assertNumQueries(0):
+            self.assertEqual(child.place, place)
+        grandchild = child.grandchild
+        with self.assertNumQueries(0):
+            self.assertEqual(grandchild.place, place)
+
+    def test_update_query_counts(self):
+        """
+        Update queries do not generate unnecessary queries (#18304).
+        """
+        with self.assertNumQueries(3):
+            self.italian_restaurant.save()
+
+    def test_filter_inherited_on_null(self):
+        # Refs #12567
+        Supplier.objects.create(
+            name="Central market",
+            address="610 some street",
+        )
+        self.assertQuerysetEqual(
+            Place.objects.filter(supplier__isnull=False), [
+                "Central market",
+            ],
+            attrgetter("name")
+        )
+        self.assertQuerysetEqual(
+            Place.objects.filter(supplier__isnull=True).order_by("name"), [
+                "Demon Dogs",
+                "Ristorante Miron",
+            ],
+            attrgetter("name")
+        )
+
+    def test_exclude_inherited_on_null(self):
+        # Refs #12567
+        Supplier.objects.create(
+            name="Central market",
+            address="610 some street",
+        )
+        self.assertQuerysetEqual(
+            Place.objects.exclude(supplier__isnull=False).order_by("name"), [
+                "Demon Dogs",
+                "Ristorante Miron",
+            ],
+            attrgetter("name")
+        )
+        self.assertQuerysetEqual(
+            Place.objects.exclude(supplier__isnull=True), [
+                "Central market",
+            ],
+            attrgetter("name")
+        )
+
+
+@isolate_apps('model_inheritance', 'model_inheritance.tests')
+class InheritanceSameModelNameTests(SimpleTestCase):
+    def test_abstract_fk_related_name(self):
+        related_name = '%(app_label)s_%(class)s_references'
+
+        class Referenced(models.Model):
+            class Meta:
+                app_label = 'model_inheritance'
+
+        class AbstractReferent(models.Model):
+            reference = models.ForeignKey(Referenced, models.CASCADE, related_name=related_name)
+
+            class Meta:
+                app_label = 'model_inheritance'
+                abstract = True
+
+        class Referent(AbstractReferent):
+            class Meta:
+                app_label = 'model_inheritance'
+
+        LocalReferent = Referent
+
+        class Referent(AbstractReferent):
+            class Meta:
+                app_label = 'tests'
+
+        ForeignReferent = Referent
+
+        self.assertFalse(hasattr(Referenced, related_name))
+        self.assertIs(Referenced.model_inheritance_referent_references.field.model, LocalReferent)
+        self.assertIs(Referenced.tests_referent_references.field.model, ForeignReferent)
+
+
+class InheritanceUniqueTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.grand_parent = GrandParent.objects.create(
+            email='grand_parent@example.com',
+            first_name='grand',
+            last_name='parent',
+        )
+
+    def test_unique(self):
+        grand_child = GrandChild(
+            email=self.grand_parent.email,
+            first_name='grand',
+            last_name='child',
+        )
+        msg = 'Grand parent with this Email already exists.'
+        with self.assertRaisesMessage(ValidationError, msg):
+            grand_child.validate_unique()
+
+    def test_unique_together(self):
+        grand_child = GrandChild(
+            email='grand_child@example.com',
+            first_name=self.grand_parent.first_name,
+            last_name=self.grand_parent.last_name,
+        )
+        msg = 'Grand parent with this First name and Last name already exists.'
+        with self.assertRaisesMessage(ValidationError, msg):
+            grand_child.validate_unique()
+
+=== END OF tests/model_inheritance/tests.py ===
+
+=== OUTPUT OF UPSTREAM NODE diagnose_save_flow ===
+The overwrite happens because a stale multi-table inheritance parent link is copied back into the parent primary key before the parent table is saved.
+
+Trace of the failing case:
+
+1. Item has an AutoField primary key `uid`. Derived is a concrete multi-table child of Item, so Django creates the primary-key parent link `derived.item_ptr_id` (a OneToOneField with `parent_link=True`, `primary_key=True`) pointing at Item.uid. Derived._meta.pk is that parent link, while `uid` is Item’s primary key field exposed on the Derived instance.
+
+2. Accessing `item.derived` uses ReverseOneToOneDescriptor.__get__ in django/db/models/fields/related_descriptors.py. It queries Derived with a filter based on the Item primary key. The returned Derived instance therefore has:
+   - `obj1._state.adding == False`
+   - `obj1.uid == old_item_pk`
+   - `obj1.item_ptr_id == old_item_pk`
+   It may also cache the old parent object through the forward parent link.
+
+3. `obj1.reset()` sets `obj1.uid = None`. This changes only the parent-table field attribute. It does not change `item_ptr_id`; the child parent link is still the old, non-None primary key value.
+
+4. `obj1.save()` calls Model.save_base(). Because Derived has a concrete parent, save_base calls `_save_parents(cls=Derived, ...)` before saving Derived itself.
+
+5. In Model._save_parents(), for the parent Item and parent-link field `item_ptr`, the current synchronization block is effectively:
+
+       if field and getattr(self, parent._meta.pk.attname) is None and getattr(self, field.attname) is not None:
+           setattr(self, parent._meta.pk.attname, getattr(self, field.attname))
+
+   Here:
+   - `parent._meta.pk.attname` is `uid`
+   - `getattr(self, "uid")` is None
+   - `getattr(self, "item_ptr_id")` is the old non-None primary key
+
+   Therefore it executes `self.uid = self.item_ptr_id`, restoring the old primary key. This is the stale parent-link synchronization that copies the old child parent-link value back into the parent primary key.
+
+6. _save_parents then recursively saves Item with `uid` equal to the old primary key. In `_save_table`, `pk_val` is that old value, `pk_set` is True, `_state.adding` is False, and `force_insert` is False. It consequently calls `_do_update()` against the existing Item row, changes `f` to False, and returns `updated=True`. No parent row is inserted, so `inserted` remains False.
+
+7. _save_parents copies the parent’s old primary key back into `item_ptr_id` and returns False. save_base then calls `_save_table` for Derived with `force_insert=False`; Derived also has the old primary key, so its child row is updated in place. Both the old Item row and the old Derived row are overwritten.
+
+8. The correct behavior is to leave an explicitly cleared parent primary key as None on an already-saved child, insert a new parent row, obtain its new primary key, copy that new value into the child parent link, and force-insert the child row. The old Item and Derived rows must remain unchanged.
+
+Required implementation recipe:
+
+A. Adjust Model._save_parents() in django/db/models/base.py.
+
+The parent-pk-from-parent-link synchronization must only run for instances that are still being added. For an instance already loaded from the database (`_state.adding is False`), a parent primary key explicitly set to None must not be repopulated from the stale parent-link field.
+
+The guard should therefore be logically:
+
+       if (
+           field and
+           self._state.adding and
+           getattr(self, parent._meta.pk.attname) is None and
+           getattr(self, field.attname) is not None
+       ):
+           setattr(self, parent._meta.pk.attname, getattr(self, field.attname))
+
+This preserves synchronization for:
+- a new Derived instance constructed with a parent link / parent pointer value,
+- recursive newly added multi-table descendants,
+because `_state.adding` is still True until save_base finishes.
+
+It prevents synchronization for:
+- an already-saved Derived instance whose inherited parent primary key was explicitly reset to None, even though `item_ptr_id` still contains the old value.
+
+For extra safety against deferred fields, the “parent pk is None” test can be expressed using membership in `self.__dict__` before falling back to normal retrieval, so a deferred parent primary key is not accidentally treated as an explicit reset. The important behavioral rule is: only synchronize from the parent link while adding; never do so for an already-saved instance trying to reset the parent pk.
+
+Do not clear `item_ptr_id` at this point. The parent save will insert a new parent row, and the existing post-save synchronization in _save_parents will replace `item_ptr_id` with the newly generated parent primary key.
+
+B. Preserve the post-parent-save synchronization and cache invalidation in _save_parents().
+
+After `_save_table` saves the parent, `_save_parents` must continue doing:
+
+       if field:
+           setattr(self, field.attname, self._get_pk_val(parent._meta))
+           if field.is_cached(self):
+               field.delete_cached_value(self)
+
+For the reset case, this copies the newly generated Item.uid into Derived.item_ptr_id and invalidates any cached old parent object. The cache invalidation is necessary because ReverseOneToOneDescriptor may have populated the forward parent-link cache on the child.
+
+C. Preserve/use parent insertion detection so the child is force-inserted.
+
+In _save_parents(), retain the recursive save and insertion detection:
+
+       parent_inserted = self._save_parents(cls=parent, using=using, update_fields=update_fields)
+       updated = self._save_table(
+           cls=parent,
+           using=using,
+           update_fields=update_fields,
+           force_insert=parent_inserted,
+       )
+       if not updated:
+           inserted = True
+
+`Model._save_table()` returns `updated=True` only when an UPDATE affected the row. When the parent primary key is None, or when a default-generated primary key finds no existing row, _save_table inserts a row and returns `updated=False`. Thus `if not updated: inserted = True` detects the parent insertion.
+
+_save_parents must continue returning that `inserted` flag. The recursive call uses it as `force_insert=parent_inserted` for ancestors, and save_base uses it for the child:
+
+       parent_inserted = self._save_parents(cls, using, update_fields)
+       updated = self._save_table(
+           raw, cls, force_insert or parent_inserted,
+           force_update, using, update_fields,
+       )
+
+Consequently, after Item is inserted and its new uid is copied into item_ptr_id, Derived is saved with `force_insert=True`. `_save_table()` skips `_do_update()` and executes `_do_insert()`, creating the new Derived row instead of updating the old one.
+
+D. Methods and call sites affected.
+
+- django/db/models/base.py: Model._save_parents — modify the parent-link-to-parent-pk synchronization guard to require `self._state.adding`.
+- Model._save_parents remains called recursively by itself and by Model.save_base; no signature change is required.
+- Model._save_table does not need a behavior change: its existing return contract (`updated` boolean) already distinguishes an updated row from an inserted row and must be retained.
+- Model.save_base does not need a signature change, but must continue passing `force_insert or parent_inserted` to the child _save_table call and using `updated` for `post_save(created=not updated)`.
+- The existing post-parent-save assignment to `field.attname` and cache invalidation in _save_parents must remain.
+- django/db/models/fields/related_descriptors.py does not need modification for this case. ReverseOneToOneDescriptor.__get__ is only responsible for producing the already-saved child whose old item_ptr_id becomes stale when the parent pk is reset; ForwardOneToOneDescriptor.__set__ already handles synchronization when a parent object is explicitly assigned through the parent-link descriptor.
+
+Result after the fix:
+
+- The fetched Derived has `_state.adding=False`, so _save_parents does not copy the old item_ptr_id back into Item.uid.
+- Item._save_table sees `uid=None`, inserts a new Item row, and obtains its new AutoField value.
+- _save_parents notes that the parent was inserted, copies the new uid into Derived.item_ptr_id, invalidates the parent cache, and returns inserted=True.
+- save_base force-inserts a new Derived row using the new parent-link primary key.
+- The original Item and Derived rows remain untouched, and post_save reports `created=True`.
+- Newly adding instances still synchronize a supplied parent link into the parent primary key before the parent is saved.
+=== END OF diagnose_save_flow ===
+
+YOUR INSTRUCTION:
+Add a focused regression test to tests/model_inheritance/tests.py using suitable existing multi-table inheritance models already declared in tests/model_inheritance/models.py (such as Place/Restaurant if they fit). Replicate the reported scenario: create a child object with a distinguishable field value; fetch the child through its parent relation; set the inherited parent AutoField primary key to None while changing a child field; save; then assert that the original parent/child rows were not overwritten and that a new row with the changed value was created. Follow the surrounding test style and import conventions exactly. Do not change models or migrations; choose an existing parent/child pair whose field layout supports the scenario.
+
+OUTPUT CONTRACT: output your changes as a unified diff against the repository root, with a header for EVERY file you modify or create:
+--- a/<repo/relative/path>
++++ b/<repo/relative/path>
+@@ -<old line>,<old count> +<new line>,<new count> @@
+ <unchanged context line>
+-<removed line>
++<added line>
+Copy context and removed lines exactly from the current contents above, indentation included, with 3 unchanged context lines around each change. Hunks are located by those lines, so line numbers may be approximate. For a new file, use --- /dev/null. Do not output whole files. You may add brief analysis text outside the diff.

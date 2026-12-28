@@ -1,0 +1,56 @@
+Implementation notes (no files modified)
+
+1. Where references are visited
+- CheckExternalLinksBuilder.write_doc() traverses the resolved doctree:
+  - nodes.reference where 'refuri' exists; gets uri = refnode['refuri'], lineno = get_node_line(refnode), enqueues (uri, docname, lineno) on self.wqueue.
+  - nodes.image where candidates.get('?') contains '://'; enqueues similarly.
+  - References without refuri (e.g. unresolved/internal refid-only) are skipped.
+- write_doc() counts enqueued items and consumes exactly that many results from self.rqueue, calling process_result().
+- Local/internal refuri values reach the worker as non-http(s) URIs. There is no docname/target-document resolution for them.
+
+2. Recording/emitting results
+- Worker check_thread()/check():
+  - Early classification: empty URI or prefixes '#', 'mailto:', 'ftp:' -> 'unchecked'; non-http/https -> 'local'; then caches self.good, self.broken, self.redirected; then linkcheck_ignore -> 'ignored'.
+  - Actual network check returns status/info/code, updating self.good (set), self.broken (dict uri->info), self.redirected (dict uri->(url, code)).
+  - Puts (uri, docname, lineno, status, info, code) on self.rqueue.
+- process_result():
+  - Builds linkstat = {filename, lineno, status, code, uri, info}, where filename = env.doc2path(docname, None) (source-relative path).
+  - Emits log lines and output.txt entries via write_entry(what, docname, filename, line, uri), formatted:
+    "%s:%s: [%s] %s\n" % (filename, line, what, uri)
+  - Emits JSON lines via write_linkstat(linkstat).
+  - 'local' currently logs "-local-" and writes entry "[local]" but is not treated as broken. 'broken' writes "[broken]" and sets self.app.statuscode=1 at end of write_doc() if self.broken is non-empty.
+  - 'ignored' logs/writes linkstat only (no output.txt entry via write_entry); 'unchecked' and old 'working' only write linkstat.
+- Broken/ignored/good results are all keyed by URI globally, not by docname/line.
+
+3. linkcheck_ignore matching
+- init(): self.to_ignore = [re.compile(x) for x in config.linkcheck_ignore].
+- check(): for rex in self.to_ignore: if rex.match(uri): return 'ignored', '', 0. It uses match() (start-anchored), applied to the full URI before network access.
+- linkcheck_anchors_ignore is also compiled and matched (rex.match) against the anchor portion in check_uri(); default is "^!".
+- linkcheck_auth patterns are matched with pattern.match(uri).
+
+4. Builder.get_target_uri and internal reference URIs
+- CheckExternalLinksBuilder.get_target_uri() returns ''.
+- Builder.get_relative_uri(from_, to, typ) is relative_uri(get_target_uri(from_), get_target_uri(to, typ)). During reference/post-transform resolution, internal cross-document references use builder target URIs to construct refuri. With linkcheck returning '', internal target URIs collapse (often to '#', or a path relative to an empty base), losing the target docname/path information. Same-document anchors are represented as '#...' and are classified 'unchecked' by check().
+- Consequently, refuri alone is insufficient to validate internal links precisely. Raw refid/name info and/or the pre-resolution target relationship must be considered, or the builder must preserve enough target identity when generating internal URIs.
+
+5. Environment APIs useful for internal target checks
+- Env/doc resolution:
+  - env.found_docs (project.docnames): set of existing docnames.
+  - env.doc2path(docname, base=True/False/None): source path (absolute, relative, or source-relative); process_result uses base=None.
+  - env.path2doc(filename) / env.project.path2doc(filename): map source path back to docname.
+  - env.relfn2path(filename, docname): resolve relative or /-rooted file reference to (relative, absolute) source paths.
+  - env.all_docs: known/read docnames; env.titles, env.longtitles, env.toctree_includes, env.metadata, env.dependencies, env.included.
+- Doctree access:
+  - env.get_doctree(docname): load pickled doctree and attach env/reporter.
+  - env.get_and_resolve_doctree(docname, builder, ...): load and resolve references/toctrees (used by Builder._write_serial before write_doc).
+  - env.domains / env.get_domain(name): domain inventories (e.g. std labels/anonymous labels) for resolving target ids.
+  - env.resolve_toctree(...), env.collect_relations() if toctree-derived checks are needed.
+- Node location: sphinx.util.nodes.get_node_line(node) supplies the line number already used for references/images.
+
+6. Practical implication for checking local links
+- Current code sees local refuri values in check(), immediately returns 'local', and process_result emits them as informational "[local]".
+- To report broken internal links, the builder needs to distinguish:
+  - same-document anchors (#id) and check them against the doctree/document ids, or treat as unchecked as today;
+  - document/file-like relative refuri values, resolving against the containing doc's directory via env.relfn2path/path2doc/doc2path and env.found_docs;
+  - targets whose original docname was obscured because get_target_uri() returns ''.
+- Broken local results should flow through the existing 'broken' recording path (self.broken, write_entry(...,'broken',...), linkstat status 'broken', statuscode 1), with ignore matching applied consistently before reporting.

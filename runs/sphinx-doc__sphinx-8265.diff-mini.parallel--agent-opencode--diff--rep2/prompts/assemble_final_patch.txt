@@ -1,0 +1,226 @@
+=== OUTPUT OF UPSTREAM NODE fix_signature_parsing ===
+I traced the failure to argument-default unparsing: `signature_from_ast()` reconstructs default expressions, and tuple defaults lost their parentheses, producing `color=1, 1, 1`. I also hardened the domain’s pseudo-parser fallback so nested delimiters and quoted commas remain within a single default value while preserving optional-argument and malformed-signature behavior.
+
+```diff
+--- a/sphinx/util/inspect.py
++++ b/sphinx/util/inspect.py
+@@ -541,6 +541,17 @@
+ 
+ def signature_from_ast(node: ast.FunctionDef) -> inspect.Signature:
+     """Create a Signature object from AST *node*."""
++    def unparse_default(node: ast.AST) -> str:
++        if isinstance(node, ast.Tuple):
++            if not node.elts:
++                return '()'
++            elif len(node.elts) == 1:
++                return '(%s,)' % unparse_default(node.elts[0])
++            else:
++                return '(%s)' % ', '.join(unparse_default(e) for e in node.elts)
++        else:
++            return ast_unparse(node)
++
+     args = node.args
+     defaults = list(args.defaults)
+     params = []
+@@ -561,7 +572,7 @@
+             if defaults[i] is Parameter.empty:
+                 default = Parameter.empty
+             else:
+-                default = ast_unparse(defaults[i])
++                default = unparse_default(defaults[i])
+ 
+             annotation = ast_unparse(arg.annotation) or Parameter.empty
+             params.append(Parameter(arg.arg, Parameter.POSITIONAL_ONLY,
+@@ -571,7 +582,7 @@
+         if defaults[i + posonlyargs] is Parameter.empty:
+             default = Parameter.empty
+         else:
+-            default = ast_unparse(defaults[i + posonlyargs])
++            default = unparse_default(defaults[i + posonlyargs])
+ 
+         annotation = ast_unparse(arg.annotation) or Parameter.empty
+         params.append(Parameter(arg.arg, Parameter.POSITIONAL_OR_KEYWORD,
+--- a/sphinx/domains/python.py
++++ b/sphinx/domains/python.py
+@@ -195,6 +195,55 @@
+     return params
+ 
+ 
++def _split_arglist(arglist: str) -> List[str]:
++    """Split an argument list at top-level commas."""
++    args = []
++    current = []  # type: List[str]
++    stack = []  # type: List[str]
++    quote = None  # type: Optional[str]
++    escaped = False
++    in_default = False
++
++    for ch in arglist:
++        if quote:
++            current.append(ch)
++            if escaped:
++                escaped = False
++            elif ch == '\\':
++                escaped = True
++            elif ch == quote:
++                quote = None
++        elif ch in ('"', "'"):
++            quote = ch
++            current.append(ch)
++        elif ch in '({':
++            stack.append(ch)
++            current.append(ch)
++        elif ch in ')}':
++            if stack and ((ch == ')' and stack[-1] == '(') or
++                          (ch == '}' and stack[-1] == '{')):
++                stack.pop()
++            current.append(ch)
++        elif ch == '[':
++            if stack or in_default:
++                stack.append(ch)
++            current.append(ch)
++        elif ch == ']':
++            if stack and stack[-1] == '[':
++                stack.pop()
++            current.append(ch)
++        elif ch == ',' and not stack:
++            args.append(''.join(current))
++            current = []
++            in_default = False
++        else:
++            current.append(ch)
++            if not stack and ch in '=:':
++                in_default = True
++
++    if stack or quote:
++        return arglist.split(',')
++    args.append(''.join(current))
++    return args
++
++
+ def _pseudo_parse_arglist(signode: desc_signature, arglist: str) -> None:
+     """"Parse" a list of arguments separated by commas.
+ 
+@@ -206,7 +255,7 @@
+     paramlist = addnodes.desc_parameterlist()
+     stack = [paramlist]  # type: List[Element]
+     try:
+-        for argument in arglist.split(','):
++        for argument in _split_arglist(arglist):
+             argument = argument.strip()
+             ends_open = ends_close = 0
+             while argument.startswith('['):
+@@ -215,7 +264,8 @@
+                 stack[-2] += stack[-1]
+                 argument = argument[1:].strip()
+             while argument.startswith(']'):
+-                stack.pop()
++                if stack[-1] is not paramlist:
++                    stack.pop()
+                 argument = argument[1:].strip()
+             while argument.endswith(']') and not argument.endswith('[]'):
+                 ends_close += 1
+@@ -233,7 +283,8 @@
+                 stack[-2] += stack[-1]
+                 ends_open -= 1
+             while ends_close:
+-                stack.pop()
++                if stack[-1] is not paramlist:
++                    stack.pop()
+                 ends_close -= 1
+         if len(stack) != 1:
+             raise IndexError
+```
+=== END OF fix_signature_parsing ===
+
+=== OUTPUT OF UPSTREAM NODE add_domain_regression_tests ===
+```diff
+--- a/tests/test_domain_py.py
++++ b/tests/test_domain_py.py
+@@ -389,6 +389,34 @@
+                                                         [desc_sig_name, pending_xref, "str"])])])
+ 
+ 
++def test_pyfunction_signature_with_tuple_default(app):
++    text = (".. py:function:: add_lines(lines, color=(1, 1, 1), "
++            "width=5, label=None, name=None)")
++    doctree = restructuredtext.parse(app, text)
++    assert_node(doctree[1][0][1],
++                [desc_parameterlist, ([desc_parameter, desc_sig_name, "lines"],
++                                      [desc_parameter, ([desc_sig_name, "color"],
++                                                        [desc_sig_operator, "="],
++                                                        [nodes.inline, "(1, 1, 1)"])],
++                                      [desc_parameter, ([desc_sig_name, "width"],
++                                                        [desc_sig_operator, "="],
++                                                        [nodes.inline, "5"])],
++                                      [desc_parameter, ([desc_sig_name, "label"],
++                                                        [desc_sig_operator, "="],
++                                                        [nodes.inline, "None"])],
++                                      [desc_parameter, ([desc_sig_name, "name"],
++                                                        [desc_sig_operator, "="],
++                                                        [nodes.inline, "None"])])])
++
++    text = ".. py:function:: func(pair=((1, 2), (3, 4)))"
++    doctree = restructuredtext.parse(app, text)
++    assert_node(doctree[1][0][1],
++                [desc_parameterlist, desc_parameter, ([desc_sig_name, "pair"],
++                                                      [desc_sig_operator, "="],
++                                                      [nodes.inline,
++                                                       "((1, 2), (3, 4))"])])
++
++
+ @pytest.mark.skipif(sys.version_info < (3, 8), reason='python 3.8+ is required.')
+ def test_pyfunction_signature_full_py38(app):
+     # case: separator at head
+```
+=== END OF add_domain_regression_tests ===
+
+=== OUTPUT OF UPSTREAM NODE add_autodoc_regression_test ===
+```diff
+--- a/tests/test_ext_autodoc.py
++++ b/tests/test_ext_autodoc.py
+@@ -22,6 +22,7 @@
+ from sphinx.ext.autodoc import ModuleLevelDocumenter, ALL, Options
+ from sphinx.ext.autodoc.directive import DocumenterBridge, process_documenter_options
++from sphinx.testing import restructuredtext
+ from sphinx.testing.util import SphinxTestApp, Struct  # NOQA
+ from sphinx.util.docutils import LoggingReporter
+ 
+ try:
+@@ -280,6 +281,24 @@
+     assert captured == [(app, 'function', 'func', func,
+                          directive.genopt, '(x: int, y: int)', 'int')]
+ 
+ 
++@pytest.mark.sphinx('html', testroot='root')
++def test_autodoc_tuple_default(app):
++    actual = do_autodoc(app, 'function', 'autodoc_tuple_default.add_lines')
++    assert list(actual) == [
++        '',
++        '.. py:function:: add_lines(lines, color=(1, 1, 1), width=5, label=None, name=None)',
++        '   :module: autodoc_tuple_default',
++        '',
++        '   Add lines.',
++        '',
++    ]
++
++    doctree = restructuredtext.parse(app, '\n'.join(actual), 'index.txt')
++    signode = next(doctree.traverse(addnodes.desc_signature))
++    parameters = [node.astext() for node in signode.traverse(addnodes.desc_parameter)]
++    assert 'color=(1, 1, 1)' in parameters
++
++
+ def test_get_doc(app):
+     directive = make_directive_bridge(app.env)
+--- /dev/null
++++ b/tests/roots/test-root/autodoc_tuple_default.py
+@@ -0,0 +1,2 @@
++def add_lines(lines, color=(1, 1, 1), width=5, label=None, name=None):
++    """Add lines."""
+```
+=== END OF add_autodoc_regression_test ===
+
+YOUR INSTRUCTION:
+Combine the successful dependency changes into the single final deliverable patch against the original repository root. Include the production fix and both sets of regression tests, preserve all dependency changes exactly, and make sure the result applies cleanly with `git apply` and contains no unrelated modifications.
+
+OUTPUT CONTRACT: output a single raw unified diff against the repository root, applying cleanly with git apply. No prose, no fences, no markers.

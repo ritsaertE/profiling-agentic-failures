@@ -1,0 +1,62 @@
+Current behavior
+
+`EnumSerializer.serialize()` in django/db/migrations/serializer.py currently does the following:
+
+1. Gets `enum_class = self.value.__class__` and `module = enum_class.__module__`.
+2. Serializes `self.value.value` through `serializer_factory(...)`, obtaining `v_string` and `v_imports`.
+3. Returns `"%s.%s(%s)" % (module, enum_class.__name__, v_string)` with imports `{'import %s' % module, *v_imports}`.
+
+Thus an enum member is reconstructed by calling the enum class with its value, for example `migrations.test_writer.TextEnum('a-value')`, `BinaryEnum(b'a-value')`, or `IntEnum(2)`.
+
+For the reported lazy-value case, `Status.GOOD = _('Good')`, `self.value.value` is a `Promise`. `serializer_factory()` converts `Promise` objects to `str(value)` before serialization, which evaluates the lazy translated string at migration-writing time. The generated output becomes `Status('Good')`, or whatever translation is active, rather than a stable member lookup. Additional imports can also be introduced from serializing the value, even though they are unnecessary when serializing by name.
+
+Required change
+
+`EnumSerializer` should serialize by member name using subscript syntax rather than by member value using constructor syntax. The precise implementation is:
+
+    class EnumSerializer(BaseSerializer):
+        def serialize(self):
+            enum_class = self.value.__class__
+            module = enum_class.__module__
+            return "%s.%s[%r]" % (module, enum_class.__name__, self.value.name), {
+                "import %s" % module
+            }
+
+This produces output such as:
+
+    migrations.test_writer.TextEnum['A']
+    migrations.test_writer.BinaryEnum['A']
+    migrations.test_writer.IntEnum['B']
+    app.models.Status['GOOD']
+
+Quoting and import conventions:
+
+- `%r` on `self.value.name` applies Python `repr()` to the string member name, so it is correctly quoted and escaped and uses the normal single-quoted representation. This is safer than embedding an unescaped name or using string concatenation with fixed quotes.
+- Square brackets perform lookup by enum member name, not construction by value.
+- The only required import is `import <enum module>`, exactly as before for the module portion. Value-derived imports must be discarded because the value is no longer serialized.
+- No special handling for `Promise` or lazy translated values is needed because `self.value.name` is the stable, plain-string member name.
+
+Important interaction with `models.Choices`: the serializer registry lists `models.Choices` before `enum.Enum`, and registry dispatch uses `isinstance`, so `TextChoices`, `IntegerChoices`, and other `models.Choices` subclasses continue to use `ChoicesSerializer` and serialize their values. This change must not alter `ChoicesSerializer`. It affects ordinary `enum.Enum` subclasses, including `enum.IntEnum`, which will now be reconstructed by name.
+
+Test impact
+
+The relevant test class is `WriterTests(SimpleTestCase)` in tests/migrations/test_writer.py, specifically `test_serialize_enums`.
+
+Its existing expectations must change from value-constructor form to name-subscript form, for example:
+
+- `migrations.test_writer.TextEnum('a-value')` -> `migrations.test_writer.TextEnum['A']`
+- `migrations.test_writer.BinaryEnum(b'a-value')` -> `migrations.test_writer.BinaryEnum['A']`
+- `migrations.test_writer.IntEnum(2)` -> `migrations.test_writer.IntEnum['B']`
+
+The generated field strings in that test must likewise use `TextEnum['B']`, `BinaryEnum['B']`, and `IntEnum['A']` for choices/default values.
+
+The appropriate helper is `assertSerializedResultEqual(value, target)`, which asserts the exact pair returned by `MigrationWriter.serialize(value)`: the generated expression and its import set. For a regression test, define an enum inside a test method in `WriterTests` whose member value is lazy, using the already-imported `gettext_lazy as _`, and assert a result such as:
+
+    self.assertSerializedResultEqual(
+        Status.GOOD,
+        ("migrations.test_writer.Status['GOOD']", {'import migrations.test_writer'}),
+    )
+
+This verifies that the lazy value is not evaluated or emitted. A local class cannot be used with `serialize_round_trip()`/`safe_exec()` because it is not bound as an attribute of `migrations.test_writer`; either use only `assertSerializedResultEqual`, as existing enum tests do, or define a module-level enum if execution round-tripping is desired.
+
+`test_serialize_choices` should remain unchanged because `models.Choices` still serializes by value through `ChoicesSerializer`.

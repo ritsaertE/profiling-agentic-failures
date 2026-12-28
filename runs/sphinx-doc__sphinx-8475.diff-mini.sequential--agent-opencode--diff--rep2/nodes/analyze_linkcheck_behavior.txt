@@ -1,0 +1,58 @@
+Analysis:
+
+In sphinx/builders/linkcheck.py, the HEAD-to-GET fallback is in CheckExternalLinksBuilder.check_thread() -> check_uri():
+
+    try:
+        # try a HEAD request first
+        response = requests.head(req_url, allow_redirects=True,
+                                 config=self.app.config, auth=auth_info,
+                                 **kwargs)
+        response.raise_for_status()
+    except HTTPError:
+        # retry with GET request if that fails
+        response = requests.get(req_url, stream=True, config=self.app.config,
+                                auth=auth_info, **kwargs)
+        response.raise_for_status()
+
+The current except clause catches only requests.exceptions.HTTPError. requests.exceptions.TooManyRedirects is not a subclass of HTTPError, so when HEAD follows an excessive redirect chain it bypasses the fallback and is caught by the outer `except Exception as err`, reporting the link as broken.
+
+Minimal source change:
+
+1. Change the exception import:
+
+    from requests.exceptions import HTTPError
+
+to:
+
+    from requests.exceptions import HTTPError, TooManyRedirects
+
+2. Change only the HEAD fallback except clause:
+
+    except HTTPError:
+
+to:
+
+    except (HTTPError, TooManyRedirects):
+
+This causes TooManyRedirects raised by requests.head() to enter the existing GET retry path. TooManyRedirects raised by the GET request itself remains outside that try/except suite and is still handled by the outer generic exception handler as a broken link.
+
+Focused regression test:
+
+Add a local HTTP server handler to tests/test_build_linkcheck.py, analogous to make_redirect_handler(), where HEAD always responds with a redirect loop, e.g. a 302 whose Location is the same localhost URL, while GET responds with 204 No Content. Use the existing linkcheck-localserver testroot so no external network is required.
+
+Example handler behavior:
+
+    class RedirectLoopOnHeadHandler(http.server.BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.send_response(302, "Found")
+            self.send_header("Location", "http://localhost:7777/")
+            self.end_headers()
+
+        def do_GET(self):
+            self.send_response(204, "No content")
+            self.end_headers()
+
+        def log_date_time_string(self):
+            return ""
+
+The test should build the linkcheck-localserver testroot under http_server(RedirectLoopOnHeadHandler), then assert that output.txt is empty (the link is working rather than reported broken) and optionally that stderr contains the final `"GET / HTTP/1.1" 204` request log. Without the source change, HEAD would raise TooManyRedirects, the GET fallback would not run, and output.txt would contain a broken-link entry mentioning TooManyRedirects.

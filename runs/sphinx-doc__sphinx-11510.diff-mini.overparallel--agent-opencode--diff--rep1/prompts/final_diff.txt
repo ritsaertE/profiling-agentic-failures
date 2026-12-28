@@ -1,0 +1,149 @@
+=== OUTPUT OF UPSTREAM NODE implement_include_read ===
+```diff
+--- a/sphinx/events.py
++++ b/sphinx/events.py
+@@ -31,6 +31,7 @@ core_events = {
+     'env-before-read-docs': 'env, docnames',
+     'env-check-consistency': 'env',
+     'source-read': 'docname, source text',
++    'include-read': 'relative_path, parent_docname, content',
+     'doctree-read': 'the doctree before being pickled',
+     'env-merge-info': 'env, read docnames, other env instance',
+     'missing-reference': 'env, node, contnode',
+--- a/sphinx/directives/other.py
++++ b/sphinx/directives/other.py
+@@ -1,6 +1,8 @@
+ from __future__ import annotations
+ 
++import io
++import os
+ import re
+ from typing import TYPE_CHECKING, Any, cast
+ 
+@@ -359,6 +361,69 @@ class Include(BaseInclude, SphinxDirective):
+         rel_filename, filename = self.env.relfn2path(self.arguments[0])
+         self.arguments[0] = filename
+         self.env.note_included(filename)
+-        return super().run()
++
++        # wrap docutils' include_file() to emit the include-read event
++        from docutils.parsers.rst.directives import misc
++
++        original_include_file = misc.include_file
++        env = self.state_machine.document.settings.env
++        target_path = os.path.abspath(filename)
++
++        def include_file_wrapper(*args: Any, **kwargs: Any) -> Any:
++            # docutils calls include_file(state, path, source_dir, filepath, **kwargs)
++            state, path, source_dir = args[:3]
++            included_path = os.path.normpath(os.path.join(source_dir, path))
++            if os.path.abspath(included_path) != target_path:
++                return original_include_file(*args, **kwargs)
++
++            encoding = kwargs.get('encoding')
++            if encoding is None:
++                encoding = getattr(state.document.settings,
++                                   'input_encoding', None) or 'utf-8'
++            error_handler = kwargs.get('error_handler')
++            if error_handler is None:
++                error_handler = getattr(
++                    state.document.settings, 'input_encoding_error_handler', 'strict')
++            try:
++                with open(included_path, encoding=encoding, errors=error_handler) as f:
++                    original_content = f.read()
++            except (OSError, UnicodeError):
++                return original_include_file(*args, **kwargs)
++
++            content = [original_content]
++            rel_path = os.path.normpath(os.path.relpath(included_path, env.srcdir))
++            env.events.emit('include-read', rel_path, env.docname, content)
++            if content[0] == original_content:
++                return original_include_file(*args, **kwargs)
++
++            # Feed the modified content to docutils by temporarily replacing the
++            # built-in ``open`` used by docutils' include_file().
++            included_abs_path = os.path.abspath(included_path)
++            new_content = content[0]
++
++            def open_hook(file: Any, mode: str = 'r', *args_: Any, **kwargs_: Any) -> Any:
++                try:
++                    file_abs_path = os.path.abspath(os.fspath(file))
++                except TypeError:
++                    file_abs_path = None
++                if file_abs_path == included_abs_path and 'r' in mode:
++                    if 'b' in mode:
++                        file_encoding = kwargs_.get('encoding') or encoding
++                        return io.BytesIO(new_content.encode(file_encoding or 'utf-8'))
++                    return io.StringIO(new_content)
++                return io.open(file, mode, *args_, **kwargs_)
++
++            sentinel = object()
++            old_misc_open = misc.__dict__.get('open', sentinel)
++            misc.open = open_hook
++            try:
++                return original_include_file(*args, **kwargs)
++            finally:
++                if old_misc_open is sentinel:
++                    del misc.open
++                else:
++                    misc.open = old_misc_open
++
++        misc.include_file = include_file_wrapper
++        try:
++            return super().run()
++        finally:
++            misc.include_file = original_include_file
+ 
+ 
+ def setup(app: Sphinx) -> dict[str, Any]:
+```
+=== END OF implement_include_read ===
+
+=== OUTPUT OF UPSTREAM NODE add_regression_tests ===
+```diff
+--- /dev/null
++++ b/tests/roots/test-include-read/conf.py
+@@ -0,0 +1,2 @@
++project = 'Sphinx Tests'
++exclude_patterns = ['included.rst']
+--- /dev/null
++++ b/tests/roots/test-include-read/index.rst
+@@ -0,0 +1,4 @@
++Test Document
++=============
++
++.. include:: included.rst
+--- /dev/null
++++ b/tests/roots/test-include-read/included.rst
+@@ -0,0 +1,1 @@
++PLACEHOLDER
+--- /dev/null
++++ b/tests/test_include_read.py
+@@ -0,0 +1,20 @@
++"""Test the include-read event."""
++
++from pathlib import Path
++
++import pytest
++
++
++@pytest.mark.sphinx('html', testroot='include-read')
++def test_include_read(app):
++    def on_include_read(app, relative_path, parent_docname, content):
++        assert Path(relative_path) == Path('included.rst')
++        assert parent_docname == 'index'
++        content[0] = content[0].replace('PLACEHOLDER', 'REPLACED')
++
++    app.connect('include-read', on_include_read)
++    app.build()
++
++    content = (app.outdir / 'index.html').read_text(encoding='utf8')
++    assert 'REPLACED' in content
++    assert 'PLACEHOLDER' not in content
+```
+=== END OF add_regression_tests ===
+
+YOUR INSTRUCTION:
+Combine all changes produced by implement_include_read and add_regression_tests into one clean patch against the repository root. Include every source and test change from the dependency outputs, omit any analysis text, and ensure the resulting patch applies cleanly with git apply.
+
+OUTPUT CONTRACT: output a single raw unified diff against the repository root, applying cleanly with git apply. No prose, no fences, no markers.

@@ -1,0 +1,39 @@
+Findings:
+
+Tokenization happens in `sphinx.util.cfamily` and `DefinitionParser._parse_literal()` in `sphinx/domains/cpp.py`.
+
+The existing numeric token rules are `float_literal_re`, `binary_literal_re`, `hex_literal_re`, `integer_literal_re`, and `octal_literal_re` in `sphinx/util/cfamily.py`. `DefinitionParser._parse_literal()` tries them in that order, then consumes loose built-in suffix characters with `while self.current_char in 'uUlLfF'`, and constructs `ASTNumberLiteral(self.definition[pos:self.pos])`.
+
+For `6.62607015e-34q_J`, `float_literal_re` already matches the complete exponent `e-34` and stops before `q`; for `1q_s`, `integer_literal_re` matches `1` and stops before `q`. The remaining `q_J` / `q_s` is therefore left for `assert_end()` and causes the reported error.
+
+Minimal parser change:
+- Add a dedicated suffix token rule in `sphinx/util/cfamily.py`, e.g. `udl_suffix_re = re.compile(r'[a-zA-Z_][a-zA-Z0-9_]*')`.
+- Do not use `identifier_re` directly at the position immediately after a digit: its leading `\b` does not match between the digit and a following word character such as `q` or `_`.
+- Import that rule in `sphinx/domains/cpp.py`.
+- In `DefinitionParser._parse_literal()`, after the existing built-in suffix loop, match one `udl_suffix_re` at the current position, then return `ASTNumberLiteral(self.definition[pos:self.pos])` so the stored `data` contains the complete token including the suffix.
+- Keep suffix matching outside `float_literal_re`; do this only after the numeric regex has matched, preserving decimal and hex exponent parsing (`e-34`, `e+42`, `p-...`).
+
+AST/rendering change: none is required. `ASTNumberLiteral` already treats `data` as an opaque spelling:
+- `_stringify()` returns `self.data`
+- `describe_signature()` emits `nodes.Text(str(self))`
+- `get_id()` returns `"L%sE" % self.data`
+Thus storing `6.62607015e-34q_J` or `1q_s` in `data` preserves spelling and produces ids such as `L6.62607015e-34q_JE` and `L1q_sE`. Those remain valid for the id check in `CPPObject.add_target_and_index()`. No new AST class is needed.
+
+Flows that automatically benefit: `DefinitionParser.parse_expression()` used by `CPPExprRole.run()` and expression tests; `parse_declaration()` -> `_parse_type_with_init()` -> `_parse_initializer()` -> expression parsing for member/function initializers; `ASTInitializer`, `ASTTypeWithInit`, `ASTBinOpExpr`, and declaration `describe_signature()` paths.
+
+Test helpers to use in `tests/test_domain_cpp.py`:
+- `test_expressions()` -> nested `exprCheck(expr, id, id4=None)`, which both checks expression round-tripping with fallback disabled and checks it inside `template<> C<a[...]>`.
+- `_check()` / `check()` for declarations and signatures, including semicolon and id-version checks.
+- `parse()` when only AST parsing is needed.
+- `test_initializers` using `check('member', ...)` / `check('function', ...)` if declaration-initializer coverage is desired.
+- Existing operator literal coverage in `test_operators` (`void operator""_udl()`) remains relevant but `_parse_operator()` already handles literal-operator declarations.
+
+Regression cases to add/replace the current `# TODO: user-defined lit`:
+- `exprCheck('1q_s', 'L1q_sE')`
+- `exprCheck('6.62607015e-34q_J', 'L6.62607015e-34q_JE')`
+- `exprCheck('6.62607015e-34q_J * 1q_s', 'mlL6.62607015e-34q_JEL1q_sE')`
+- Exponent preservation: e.g. `1e+34q_J`, `1.5e-42q_s`, and a hex-float exponent such as `0x1p+2q_s`.
+- Base/suffix combinations: `0x1q_s`, `075q_s`, `0b1q_s`.
+- Suffix spelling with underscores/uppercase/digits, e.g. `_qJ9` and `q_s`.
+- Optional declaration case reproducing the report: `check('member', 'constexpr auto planck_constant = 6.62607015e-34q_J * 1q_s', {1: 'planck_constant__auto', 2: '15planck_constant'})`.
+- Existing integer/float suffix and exponent cases in `test_expressions()` should continue passing, confirming that built-in `u/U/l/L/f/F` and exponent handling were not regressed.

@@ -1,0 +1,211 @@
+--- a/sphinx/domains/python.py
++++ b/sphinx/domains/python.py
+@@ -939,52 +939,48 @@
+         # skip parens
+         if name[-2:] == '()':
+             name = name[:-2]
+ 
+         if not name:
+             return []
+ 
+-        matches = []  # type: List[Tuple[str, ObjectEntry]]
++        if type is None:
++            objtypes = list(self.object_types)
++        else:
++            objtypes = self.objtypes_for_role(type)
++        if objtypes is None:
++            return []
+ 
+-        newname = None
+-        if searchmode == 1:
+-            if type is None:
+-                objtypes = list(self.object_types)
+-            else:
+-                objtypes = self.objtypes_for_role(type)
+-            if objtypes is not None:
+-                if modname and classname:
+-                    fullname = modname + '.' + classname + '.' + name
+-                    if fullname in self.objects and self.objects[fullname].objtype in objtypes:
+-                        newname = fullname
+-                if not newname:
+-                    if modname and modname + '.' + name in self.objects and \
+-                       self.objects[modname + '.' + name].objtype in objtypes:
+-                        newname = modname + '.' + name
+-                    elif name in self.objects and self.objects[name].objtype in objtypes:
+-                        newname = name
+-                    else:
+-                        # "fuzzy" searching mode
+-                        searchname = '.' + name
+-                        matches = [(oname, self.objects[oname]) for oname in self.objects
+-                                   if oname.endswith(searchname) and
+-                                   self.objects[oname].objtype in objtypes]
++        def is_compatible(fullname: str) -> bool:
++            obj = self.objects.get(fullname)
++            return obj is not None and obj.objtype in objtypes
++
++        candidates = []  # type: List[str]
++        if type == 'mod':
++            if searchmode == 1 and modname:
++                candidates.append(modname + '.' + name)
++            candidates.append(name)
+         else:
+-            # NOTE: searching for exact match, object type is not considered
+-            if name in self.objects:
+-                newname = name
+-            elif type == 'mod':
+-                # only exact matches allowed for modules
+-                return []
+-            elif classname and classname + '.' + name in self.objects:
+-                newname = classname + '.' + name
+-            elif modname and modname + '.' + name in self.objects:
+-                newname = modname + '.' + name
+-            elif modname and classname and \
+-                    modname + '.' + classname + '.' + name in self.objects:
+-                newname = modname + '.' + classname + '.' + name
+-        if newname is not None:
+-            matches.append((newname, self.objects[newname]))
+-        return matches
++            if modname and classname:
++                candidates.append(modname + '.' + classname + '.' + name)
++            if classname:
++                candidates.append(classname + '.' + name)
++            if modname:
++                candidates.append(modname + '.' + name)
++            candidates.append(name)
++
++        for candidate in candidates:
++            if is_compatible(candidate):
++                return [(candidate, self.objects[candidate])]
++
++        if searchmode == 1 and type != 'mod' and \
++           (type is None or not (modname or classname)):
++            # "fuzzy" searching mode
++            searchname = '.' + name
++            return [(oname, self.objects[oname]) for oname in self.objects
++                    if oname.endswith(searchname) and
++                    self.objects[oname].objtype in objtypes]
++
++        return []
+ 
+     def resolve_xref(self, env: BuildEnvironment, fromdocname: str, builder: Builder,
+                      type: str, target: str, node: pending_xref, contnode: Element
+@@ -1001,13 +1009,29 @@
+         if not matches and type == 'attr':
+             # fallback to meth (for property)
+             matches = self.find_obj(env, modname, clsname, target, 'meth', searchmode)
+ 
++        if matches and type == 'obj' and searchmode == 1 and not node.get('refdoc'):
++            # An automatically generated variable-field xref should only refer
++            # to an object in the current scope; never fall back to a same-named
++            # object from another class, module or package.
++            prefixes = []  # type: List[str]
++            if clsname:
++                if modname:
++                    prefixes.append(modname + '.' + clsname + '.')
++                prefixes.append(clsname + '.')
++            elif modname:
++                prefixes.append(modname + '.')
++            if prefixes:
++                matches = [match for match in matches
++                           if any(match[0].startswith(prefix) for prefix in prefixes)]
++
+         if not matches:
+             return None
+         elif len(matches) > 1:
+             logger.warning(__('more than one target found for cross-reference %r: %s'),
+                            target, ', '.join(match[0] for match in matches),
+                            type='ref', subtype='python', location=node)
++            return None
+         name, obj = matches[0]
+ 
+         if obj[2] == 'module':
+--- a/tests/test_domain_py.py
++++ b/tests/test_domain_py.py
+@@ -921,4 +921,87 @@
+     app.build()
+     assert 'index.rst:6: WARNING: undefined label: no-label' in warning.getvalue()
+     assert ('index.rst:6: WARNING: Failed to create a cross reference. A title or caption not found: existing-label'
+             in warning.getvalue())
++
++
++@pytest.mark.sphinx('dummy', testroot='domain-py')
++@pytest.mark.parametrize('role', ['obj', 'attr'])
++def test_domain_py_find_obj_in_context(app, role):
++    text = (".. py:module:: pkg.mod\n"
++            "\n"
++            ".. py:data:: limit\n"
++            "\n"
++            ".. py:class:: Widget\n"
++            "\n"
++            "   .. py:attribute:: limit\n"
++            "\n"
++            "   See :%s:`limit`.\n" % role)
++    doctree = restructuredtext.parse(app, text)
++    domain = app.env.get_domain('py')
++    xref = list(doctree.traverse(pending_xref))[0]
++    assert xref['reftype'] == role
++    assert xref['reftarget'] == 'limit'
++    assert xref['py:module'] == 'pkg.mod'
++    assert xref['py:class'] == 'Widget'
++    assert not xref.hasattr('refspecific')
++
++    matches = domain.find_obj(app.env, 'pkg.mod', 'Widget', 'limit',
++                              role, searchmode=0)
++    assert matches == [('pkg.mod.Widget.limit',
++                        domain.objects['pkg.mod.Widget.limit'])]
++    assert matches[0][0] != 'pkg.mod.limit'
++
++    contnode = nodes.inline('', 'limit')
++    refnode = domain.resolve_xref(app.env, 'index', app.builder, role,
++                                  'limit', xref, contnode)
++    assert refnode['refuri'].endswith('#pkg.mod.Widget.limit')
++
++
++@pytest.mark.sphinx('dummy', testroot='domain-py')
++def test_domain_py_variable_field_does_not_link_to_global(app):
++    text = (".. py:module:: pkg.mod\n"
++            "\n"
++            ".. py:data:: limit\n"
++            "\n"
++            ".. py:class:: Widget\n"
++            "\n"
++            "   :ivar limit: description\n")
++    doctree = restructuredtext.parse(app, text)
++    domain = app.env.get_domain('py')
++    xref = list(doctree.traverse(pending_xref))[0]
++    assert xref['reftype'] == 'obj'
++    assert xref['reftarget'] == 'limit'
++    assert xref['py:module'] == 'pkg.mod'
++    assert xref['py:class'] == 'Widget'
++    assert xref.hasattr('refspecific')
++
++    contnode = nodes.inline('', 'limit')
++    assert domain.resolve_xref(app.env, 'index', app.builder, 'obj',
++                               'limit', xref, contnode) is None
++
++
++@pytest.mark.sphinx('dummy', testroot='domain-py')
++def test_domain_py_variable_field_does_not_link_to_other_class(app):
++    text = (".. py:module:: other.pkg\n"
++            "\n"
++            ".. py:class:: OtherClass\n"
++            "\n"
++            "   .. py:attribute:: limit\n"
++            "\n"
++            ".. py:module:: pkg.mod\n"
++            "\n"
++            ".. py:class:: Widget\n"
++            "\n"
++            "   :ivar limit: description\n")
++    doctree = restructuredtext.parse(app, text)
++    domain = app.env.get_domain('py')
++    xref = list(doctree.traverse(pending_xref))[0]
++    assert xref['reftype'] == 'obj'
++    assert xref['reftarget'] == 'limit'
++    assert xref['py:module'] == 'pkg.mod'
++    assert xref['py:class'] == 'Widget'
++    assert xref.hasattr('refspecific')
++
++    contnode = nodes.inline('', 'limit')
++    assert domain.resolve_xref(app.env, 'index', app.builder, 'obj',
++                               'limit', xref, contnode) is None

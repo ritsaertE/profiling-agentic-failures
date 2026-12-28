@@ -1,0 +1,82 @@
+The faulty resolution is in PythonDomain.find_obj(), not in PyAttribute/PyVariable target registration itself. add_target_and_index() stores the correct fully qualified keys (for example pkg.mod.Foo.limit), but find_obj() does not consistently try the most specific contextual key first.
+
+How the reference reaches find_obj()
+
+PyXRefRole.process_link() copies py:module and py:class from env.ref_context. It sets refspecific=True only when the target begins with a dot. Therefore a plain :obj:`limit` or :attr:`limit` inside a class is resolved with searchmode=0.
+
+PyXrefMixin.make_xref(), used by doc fields such as :ivar limit:, always sets refspecific=True, so those references use searchmode=1. It also copies py:module and py:class. type_to_xref() creates py:module/py:class attributes but no refspecific, so annotation references also use searchmode=0.
+
+resolve_xref() chooses searchmode = 1 iff node.hasattr('refspecific'), then calls find_obj(). For type='obj', objtypes_for_role('obj') includes every Python object type. searchmode=1 filters by that role set; searchmode=0 does not filter by object type at all except for the special early return for type='mod'.
+
+Exact branch responsible
+
+In the searchmode == 0 block, the current order is:
+
+    if name in self.objects:
+        newname = name
+    elif type == 'mod':
+        return []
+    elif classname and classname + '.' + name in self.objects:
+        newname = classname + '.' + name
+    elif modname and modname + '.' + name in self.objects:
+        newname = modname + '.' + name
+    elif modname and classname and \
+            modname + '.' + classname + '.' + name in self.objects:
+        newname = modname + '.' + classname + '.' + name
+
+The decisive branch is:
+
+    elif modname and modname + '.' + name in self.objects:
+
+It runs before the module+class candidate. With modname='pkg.mod', classname='Foo', and name='limit', if both pkg.mod.limit (for example a module-level py:data) and pkg.mod.Foo.limit (a py:attribute) exist, find_obj() selects pkg.mod.limit and never reaches pkg.mod.Foo.limit. The top-level `if name in self.objects:` has the same problem: an unqualified object wins over every contextual object.
+
+The searchmode == 1 block already checks modname.classname.name first, but it has a related hole: if modname is absent, or if classname is already fully qualified while modname is also present, the constructed module+class name misses. It then checks module.name and bare name before any classname.name candidate. If all exact candidates miss, it enters the suffix “fuzzy” fallback:
+
+    searchname = '.' + name
+    matches = [(oname, self.objects[oname]) for oname in self.objects
+               if oname.endswith(searchname) and
+               self.objects[oname].objtype in objtypes]
+
+That matches every object anywhere in the project ending in '.limit'. There is no shortest-name or proximity ordering; matches are in self.objects insertion order. resolve_xref() then warns if len(matches) > 1 but unconditionally takes matches[0]. That accounts for the apparently random cross-subpackage/other-class links. For type='attr', this can also pre-empt the later “fallback to meth” lookup for a local property when an unrelated class attribute of the same short name happens to be found by the fuzzy search.
+
+Minimal behavior-preserving fix
+
+In both search modes, try exact candidates from most specific to least specific, and only then use the fuzzy suffix fallback:
+
+    modname + '.' + classname + '.' + name
+    classname + '.' + name
+    modname + '.' + name
+    name
+
+For searchmode == 1, accept the first candidate whose object type is in objtypes_for_role(type). For searchmode == 0, preserve the existing “object type is not considered” behavior; keep type == 'mod' as exact-only as before. The suffix match should remain only a fallback after all exact contextual candidates fail. This changes ordering, not the public resolution API, and keeps fuzzy cross-module matching available for genuinely unqualified references.
+
+Concretely, the smallest essential reordering is to check modname + '.' + classname + '.' + name before modname + '.' + name and before the bare name in the exact branch, and to add the classname + '.' + name exact candidate before module/bare/fuzzy lookup in the refspecific branch.
+
+Concrete regression scenario
+
+Use a module and class with the same short variable name:
+
+    .. py:module:: pkg.mod
+
+    .. py:data:: limit
+       :type: int
+
+    .. py:class:: Foo
+       .. py:attribute:: limit
+          :type: int
+
+       :obj:`limit`
+       :attr:`limit`
+
+While parsing the class content, py:module is 'pkg.mod' and py:class is 'Foo'. The registered objects are pkg.mod.limit (data) and pkg.mod.Foo.limit (attribute). A plain :obj:`limit` or :attr:`limit` has no refspecific flag, so searchmode == 0. Current code returns pkg.mod.limit from the modname + '.' + name branch; with the ordering fix it returns pkg.mod.Foo.limit. For the generic :obj: role this works because every Python object type advertises the 'obj' role.
+
+A refspecific regression is:
+
+    .. py:data:: pkg.mod.limit
+    .. py:class:: pkg.mod.Foo
+       .. py:attribute:: limit
+       :ivar limit: description
+
+Here the :ivar field uses type='obj' with refspecific=True, but classname is already fully qualified and modname is absent. Current searchmode == 1 has no classname + '.' + name exact check, so it can fall through to the suffix list and select pkg.mod.limit or another '*.limit' depending on insertion order. Checking classname + '.' + name before module/bare/fuzzy returns pkg.mod.Foo.limit.
+
+The remaining arbitrary suffix behavior is exactly the branch that produces links to unrelated other-class/other-package objects when no in-context object exists; it should not be the primary resolution path, and resolving it by shortest-name or by taking matches[0] would not be reliable. The behavior-preserving guarantee is that an exact in-context object is always chosen before any module-global, bare, or fuzzy suffix match, including for generic 'obj' references.

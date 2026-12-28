@@ -1,0 +1,28 @@
+Trace:
+
+1. PyObject.handle_signature() parses the signature and calls _parse_arglist(arglist) for `a, b=0, /, c=1`.
+2. _parse_arglist() calls signature_from_str('(%s)' % arglist) in sphinx/util/inspect.py.
+3. signature_from_str() parses `def func(a, b=0, /, c=1): pass` with ast.parse().
+   For this AST:
+   - args.posonlyargs = [a, b]
+   - args.args = [c]
+   - args.defaults = [0, 1]
+   Python right-aligns arguments.defaults over all positional parameters, namely posonlyargs + args. Thus `0` belongs to `b` and `1` belongs to `c`.
+4. signature_from_str() builds Parameters for args.posonlyargs without consulting args.defaults at all:
+       params.append(Parameter(arg.arg, Parameter.POSITIONAL_ONLY,
+                               annotation=annotation))
+   Therefore `b` is created with Parameter.empty as its default, even though args.defaults contains its default `0`.
+   The following args.args loop selects defaults from the end of args.defaults, so `c` still receives `1`; this happens to remain correctly aligned to the right because defaults are right-aligned over all positional parameters.
+5. _parse_arglist() iterates the resulting Signature parameters. It correctly emits the `/` separator after a POSITIONAL_ONLY run and emits `= default` whenever param.default is not Parameter.empty. Because signature_from_str() gave `b` no default, _parse_arglist() cannot render `b=0`; it renders only `a, b, /, c=1`.
+
+Exact defective logic:
+
+In sphinx/util/inspect.py, signature_from_str(), the `for arg in args.posonlyargs` branch creates every POSITIONAL_ONLY Parameter with no default. It ignores the fact that args.defaults supplies defaults for the combined sequence `posonlyargs + args`.
+
+Minimal correction:
+
+Compute the right-alignment offset across the combined positional parameter list and pass the corresponding default when constructing each POSITIONAL_ONLY Parameter. For example, let posonlyargs = getattr(args, "posonlyargs", []), let total = len(posonlyargs) + len(args.args), and let offset = total - len(args.defaults). In the posonlyargs loop, for index i, use ast_unparse(args.defaults[i - offset]) when i >= offset, otherwise Parameter.empty, and pass it as `default=default` to Parameter(...). The existing args.args loop can remain unchanged because its end-relative selection still finds the defaults for the positional-or-keyword parameters. No change is needed in _parse_arglist(); it already renders a POSITIONAL_ONLY parameter's default when present.
+
+Best existing test location:
+
+tests/test_domain_py.py::test_pyfunction_signature_full_py38, which is already guarded by `@pytest.mark.skipif(sys.version_info < (3, 8), ...)` and tests positional-only separator cases. Add a case for `.. py:function:: hello(a, b=0, /, c=1)` asserting that the `b` parameter node contains `b`, `=`, and an inline default `0` before the `/` separator, and that `c` retains its default `1`.

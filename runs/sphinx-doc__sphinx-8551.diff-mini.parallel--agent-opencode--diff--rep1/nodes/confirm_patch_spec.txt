@@ -1,0 +1,88 @@
+Root cause verification
+------------------------
+
+The diagnosis is correct.
+
+Pending xrefs produced by Python info fields (`:param` inline types, `:type`, `:rtype`) go through `PyField`/`PyTypedField`/`PyGroupedField` and `PyXrefMixin.make_xref()`. That method sets:
+
+    result['refspecific'] = True
+
+but it relies on `Field.make_xref()` to attach domain-specific scope information through:
+
+    env.get_domain(domain).process_field_xref(refnode)
+
+`PythonDomain` does not override `process_field_xref()`, and the base `Domain` implementation is a no-op. Therefore these xrefs lack `py:module` and `py:class`.
+
+`PythonDomain.resolve_xref()` consequently calls `find_obj()` with `modname=None`, `clsname=None`, and `searchmode=1` (because of `refspecific`). In mode 1, the current-module branch is skipped when `modname` is missing, so lookup falls through to the suffix-based fuzzy search. For `A`, both `mod.A` and `mod.submod.A` match, producing the ambiguity warning and selecting `mod.A`.
+
+With `py:module='mod.submod'` present, `find_obj()` mode 1 checks `modname + '.' + name` before the fuzzy search and finds `mod.submod.A`. Qualified names such as `mod.A` and `mod.submod.A` still resolve by the existing exact-global check (`elif name in self.objects`). Thus the lookup algorithm itself does not need changing.
+
+`refspecific=True` is already correctly present on Python doc-field xrefs through `PyXrefMixin.make_xref()`; no additional `refspecific` assignment is required, and it should not be removed. The missing information is the Python scope (`py:module` and `py:class`) on the `pending_xref`.
+
+Candidate-fix comparison
+------------------------
+
+1. Implement `PythonDomain.process_field_xref()`.
+   Required. This is the centralized hook designed for this purpose. It attaches current Python module/class context whenever `Field.make_xref()` is called with an environment.
+
+2. Pass `env` in the mismatched/bare typed-field fallback in `DocFieldTransformer.transform()`.
+   Also required for complete `:type:` coverage. In that fallback path `make_xrefs()` is currently called without `env`, so `Field.make_xref()` never invokes `process_field_xref()` at all. Supplying `env` fixes that path without changing normal field processing.
+
+3. Copy context directly in `PyXrefMixin.make_xref()`.
+   Unnecessary and redundant once fixes 1 and 2 are present. `Field.make_xref()` already calls `process_field_xref()` whenever `env` is supplied. Adding the same assignments in the mixin would duplicate responsibility and is not part of the minimal fix.
+
+Do not remove or change `refspecific=True`, and do not change `find_obj()`/`resolve_xref()`: they already behave correctly once the scope attributes are present.
+
+Minimal patch specification
+---------------------------
+
+File: `sphinx/domains/python.py`
+Class: `PythonDomain`
+
+Add a `process_field_xref` override to `PythonDomain` (for example, near `note_module`/`clear_doc`), with these exact statements:
+
+    def process_field_xref(self, pnode: pending_xref) -> None:
+        """Process a pending xref created in a doc field."""
+        pnode['py:module'] = self.env.ref_context.get('py:module')
+        pnode['py:class'] = self.env.ref_context.get('py:class')
+
+No new imports are needed: `pending_xref` is already imported.
+
+This mirrors the scope assignment performed by `PyXRefRole.process_link()` and by `type_to_xref()`. The alternative `pnode.attributes.update(self.env.ref_context)` would also attach the needed keys, but the two targeted assignments are preferable because they do not copy internal context entries such as `py:classes` or `py:modules` onto the xref node.
+
+File: `sphinx/util/docfields.py`
+Class/function: `DocFieldTransformer.transform()`
+
+In the fallback branch that handles a typed field with mismatched/empty argument and constructs xrefs with `typed_field.make_xrefs(...)`, pass the environment to that call. Change the call to include:
+
+    xrefs = typed_field.make_xrefs(
+        typed_field.typerolename,
+        self.directive.domain,
+        target,
+        contnode=content[0],
+        env=self.directive.state.document.settings.env,
+    )
+
+The existing later call to `fieldtype.make_field(..., env=env)` does not need changing; normal typed fields, `:rtype:`, and ordinary `:type name:` fields already receive `env` there.
+
+Resulting behavior
+------------------
+
+After these changes:
+
+- Python doc-field xrefs carry `py:module` and `py:class`, while retaining `refspecific=True`.
+- With `py:currentmodule:: mod.submod`, unqualified `A` in `:param`, `:type`, and `:rtype` finds `mod.submod.A` through the mode-1 current-module check before fuzzy matching, with no ambiguity warning.
+- With `py:currentmodule:: mod`, unqualified `A` finds `mod.A`.
+- With no current module, `mod.A` and `mod.submod.A` resolve through the exact-global mode-1 check.
+- Qualified names remain unaffected by the current module context.
+- Genuinely ambiguous or missing references still fall through to the existing fuzzy lookup and diagnostics when no scoped or exact match exists.
+
+Files/areas that must not be changed
+------------------------------------
+
+- Do not change `PythonDomain.find_obj()`, `PythonDomain.resolve_xref()`, `PythonDomain.resolve_any_xref()`, `PyXRefRole.process_link()`, `type_to_xref()`, or `_parse_annotation()`.
+- Do not change `PyXrefMixin.make_xref()` or remove its `result['refspecific'] = True`.
+- Do not change `PyField.make_xref()` or `PyTypedField.make_xref()`; their special handling of `None` is unrelated.
+- Do not change the base `Domain.process_field_xref()` in `sphinx/domains/__init__.py`; it is the intended hook point and a domain-specific override is sufficient.
+- Do not change the normal `Field.make_field()`, `GroupedField.make_field()`, `TypedField.make_field()`, or the step-2 environment passing in `DocFieldTransformer`; only the fallback `make_xrefs()` call needs `env`.
+- No other production files need modification.

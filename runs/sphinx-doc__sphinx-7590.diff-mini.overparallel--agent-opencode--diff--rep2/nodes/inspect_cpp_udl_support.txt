@@ -1,0 +1,45 @@
+PARSING AND TOKENIZATION
+-------------------------
+- Numeric token rules live in `sphinx/util/cfamily.py`: `float_literal_re`, `binary_literal_re`, `hex_literal_re`, `integer_literal_re`, and `octal_literal_re`. `float_literal_re` already consumes decimal/hex exponents such as `6.62607015e-34`; it stops before the suffix `q_J`. There is currently no UDL suffix rule.
+- Do not use `identifier_re` directly after a digit: its leading `\b` cannot match between `1` and `q`/`_` because both are word characters. A dedicated suffix regex such as `[a-zA-Z_][a-zA-Z0-9_]*` is needed, or the suffix must be included in the numeric regexes.
+- The insertion point is `DefinitionParser._parse_literal()` in `sphinx/domains/cpp.py`. It tries `[float_literal_re, binary_literal_re, hex_literal_re, integer_literal_re, octal_literal_re]`, then manually consumes standard suffixes with:
+  `while self.current_char in 'uUlLfF': self.pos += 1`
+  and returns `ASTNumberLiteral(self.definition[pos:self.pos])`. The trailing `# TODO: user-defined lit` marks this gap.
+- For `6.62607015e-34q_J`, the float regex consumes the complete exponent `e-34`; only `q_J` remains. For `1q_s`, `integer_literal_re` consumes `1`; `q_s` remains. Both currently reach `assert_end()` as unconsumed input.
+- Expression path: `_parse_initializer()` -> `_parse_assignment_expression()` -> `_parse_logical_or_expression()` -> `_parse_cast_expression()` -> `_parse_unary_expression()` -> `_parse_postfix_expression()` -> `_parse_primary_expression()` -> `_parse_literal()`. Multiplication becomes `ASTBinOpExpr`. Declarations use `parse_declaration()` -> `_parse_type_with_init()`.
+
+AST, STRINGIFICATION, IDS, RENDERING
+------------------------------------
+- Numeric literals use `ASTNumberLiteral(ASTLiteral)`:
+  - storage: `self.data`
+  - stringification: `_stringify()` returns `self.data`; `ASTBaseBase.__str__` uses it
+  - ID: `get_id()` returns `"L%sE" % self.data`
+  - rendering: `describe_signature()` appends `nodes.Text(str(self))`
+- The suffix therefore does not need a new AST node for the minimal fix. If the exact source substring including the suffix is placed in `ASTNumberLiteral.data`, stringification, IDs, and signature rendering preserve the original suffix spelling automatically.
+- `ASTBinOpExpr` stringifies/renders spaces around `*`, so a product renders as `6.62607015e-34q_J * 1q_s`.
+- `ASTOperatorLiteral` and `_parse_operator()` handle declarations such as `operator""_udl`; they are separate from numeric literal values and need no change.
+
+MINIMAL CHANGE
+--------------
+- In `_parse_literal()`, after matching a numeric regex and preserving the existing standard-suffix consumption, consume an immediately adjacent identifier-shaped UDL suffix using a regex without a leading word boundary, e.g. a new `udl_suffix_re = re.compile(r'[a-zA-Z_][a-zA-Z0-9_]*')` in `cfamily.py` or locally in `cpp.py`.
+- Do not call `skip_ws()` before consuming it: the suffix must be adjacent.
+- Keep the existing numeric-regex order (`float_literal_re` first) so exponents are consumed as part of the number before suffix recognition.
+- Leave `pos` at the original number start when constructing `ASTNumberLiteral(self.definition[pos:self.pos])`. This preserves both standard suffix characters and any remaining UDL identifier exactly, even when a suffix begins with `f`, `u`, `l`, etc.
+- No changes are required in `ASTNumberLiteral._stringify`, `get_id`, or `describe_signature`; raw suffix data is sufficient for the examples and existing conventions.
+
+REGRESSION TESTS
+----------------
+- `tests/test_domain_cpp.py` helpers:
+  - `parse()` parses declarations with fallback disabled.
+  - `_check()`/`check()` verify `str(ast)`, all ID versions, and optional semicolon handling.
+  - `exprCheck()` in `test_expressions()` parses an expression directly, asserts exact round-trip stringification, and checks IDs through `template<> C<a[expr]>`. The `# TODO: user-defined lit` line is the natural place.
+- Add expression cases such as:
+  - `exprCheck('1q_s', 'L1q_sE')`
+  - `exprCheck('6.62607015e-34q_J', 'L6.62607015e-34q_JE')`
+  - product expression `6.62607015e-34q_J * 1q_s`, expecting string round-trip and ID `mlL6.62607015e-34q_JEL1q_sE`
+  - integer bases: `0_udl`, `075_udl`, `0xFF_udl`, `0b101_udl`
+  - float forms/exponents: `1.0_udl`, `.5q_F`, `5.e-42q_J`, `0x1.2p+3q_J`
+  - suffix spellings such as `_km`, `q_J`, `foo` and suffixes beginning with standard-suffix letters; standard suffixes `1u`, `1ul`, `1LL`, `1.0f`, `1.0L` must remain unchanged.
+  - Ensure `1 _udl` is not combined.
+- Add declaration coverage with `check('member', ...)` in `test_member_definitions()` for `constexpr auto planck_constant = 6.62607015e-34q_J * 1q_s`, and optionally initializer/default-parameter coverage in `test_initializers()` / `test_function_definitions()`.
+- Keep the existing `test_operators()` case `void operator""_udl()` and existing float/integer suffix loops as regression guards.

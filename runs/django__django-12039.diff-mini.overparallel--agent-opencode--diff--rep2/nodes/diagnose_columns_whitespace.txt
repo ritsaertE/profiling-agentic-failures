@@ -1,0 +1,102 @@
+Cause and scope
+
+There are two related formatting defects in django/db/backends/ddl_references.py, and the exact defect depends on which class is used.
+
+1. Base Columns.__str__
+
+   Its col_str() currently returns self.quote_name(column) + self.col_suffixes[idx]. There is no separator between the quoted column and a non-empty suffix. Thus a non-empty suffix such as 'DESC' produces:
+
+   "name"DESC
+
+   rather than:
+
+   "name" DESC
+
+   With col_suffixes=[''] the concatenated value happens to be harmless because the empty string adds nothing; the result is just "name". If the suffix list is shorter than the columns list, the IndexError branch also produces just the quoted column.
+
+2. IndexColumns.__str__
+
+   The opclass handling is actually in the IndexColumns subclass, which overrides Columns.__str__. It does:
+
+       col = '{} {}'.format(self.quote_name(column), self.opclasses[idx])
+       try:
+           col = '{} {}'.format(col, self.col_suffixes[idx])
+       except IndexError:
+           pass
+
+   Index.create_sql() constructs col_suffixes from Index.fields_orders. Every field gets an entry: '' for ascending fields and 'DESC' for descending fields. Therefore, for an ascending indexed column with an opclass, self.col_suffixes[idx] exists but is the empty string. The unconditional format adds a space plus that empty string, leaving a trailing space:
+
+   "name" text_pattern_ops 
+
+   That trailing space appears before the comma in a multi-column list and before the closing parenthesis in the complete CREATE INDEX statement. For a descending field the suffix is 'DESC', so the same code happens to look correct:
+
+   "name" text_pattern_ops DESC
+
+   The IndexError branch is not taken for ascending columns because the list contains empty strings rather than being short. In the base Columns class, empty strings also do not create a trailing space because of direct concatenation, but non-empty suffixes lack the required separator.
+
+Minimal robust formatting rule
+
+The formatter should append each optional token only when that token is non-empty, while preserving the token order:
+
+   quoted column -> opclass -> ordering suffix
+
+It should also retain the existing fallback behavior when either suffix or opclass is absent. An effective rule is:
+
+   col = self.quote_name(column)
+   try:
+       opclass = self.opclasses[idx]
+   except IndexError:
+       opclass = ''
+   if opclass:
+       col = '{} {}'.format(col, opclass)
+   try:
+       suffix = self.col_suffixes[idx]
+   except IndexError:
+       suffix = ''
+   if suffix:
+       col = '{} {}'.format(col, suffix)
+   return col
+
+Equivalently, collect the non-empty pieces and join them with a single space. The shared Columns formatter similarly needs to add a space only when the suffix is non-empty, e.g. quoted column plus (' ' + suffix if suffix else ''). It is preferable not to alter Index.create_sql()'s col_suffixes list or filter out empty entries, because those entries must remain aligned with columns and opclasses. Only the output formatting should suppress empty optional tokens.
+
+Expected output fragments
+
+(a) No opclasses and col_suffixes=['']:
+
+   "name"
+
+   with no trailing whitespace. For comparison, no opclasses with a non-empty suffix should produce "name" DESC, not the current "name"DESC.
+
+(b) Opclasses with col_suffixes=['']:
+
+   "name" text_pattern_ops
+
+   with no trailing space. The current code produces "name" text_pattern_ops followed by a trailing space.
+
+(c) Opclasses with a non-empty DESC suffix:
+
+   "name" text_pattern_ops DESC
+
+   The opclass must remain before the ordering suffix, with exactly one separating space.
+
+(d) Multiple columns:
+
+   With mixed ascending/descending forms, for example columns ['first_column', 'second_column'], opclasses ['text_pattern_ops', 'varchar_pattern_ops'], and col_suffixes ['', 'DESC']:
+
+   "first_column" text_pattern_ops, "second_column" varchar_pattern_ops DESC
+
+   There must be no trailing space before the comma or before the closing parenthesis. If both suffixes are empty, the expected fragment is:
+
+   "first_column" text_pattern_ops, "second_column" varchar_pattern_ops
+
+   For base Columns without opclasses, mixed suffixes should similarly produce:
+
+   "first_column", "second_column" DESC
+
+Regression test placement
+
+Focused unit tests belong in tests/backends/test_ddl_references.py.
+
+- Add suffix-spacing coverage for base Columns in ColumnsTests, using an explicit Columns instance with col_suffixes such as ['', 'DESC'] and asserting the exact string 'FIRST_COLUMN, SECOND_COLUMN DESC'. This catches both suppression of empty suffixes and insertion of a space before DESC.
+
+- Import IndexColumns at the top of that test module and add an IndexColumnsTests class near ColumnsTests. Assert exact strings for: opclasses with all-empty suffixes, opclasses with a DESC suffix, and multiple columns with mixed empty/non-empty suffixes. Exact equality assertions are important because they catch trailing whitespace before commas or at the end of the fragment.

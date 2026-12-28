@@ -1,0 +1,116 @@
+The overwrite happens because a stale multi-table inheritance parent link is copied back into the parent primary key before the parent table is saved.
+
+Trace of the failing case:
+
+1. Item has an AutoField primary key `uid`. Derived is a concrete multi-table child of Item, so Django creates the primary-key parent link `derived.item_ptr_id` (a OneToOneField with `parent_link=True`, `primary_key=True`) pointing at Item.uid. Derived._meta.pk is that parent link, while `uid` is Item’s primary key field exposed on the Derived instance.
+
+2. Accessing `item.derived` uses ReverseOneToOneDescriptor.__get__ in django/db/models/fields/related_descriptors.py. It queries Derived with a filter based on the Item primary key. The returned Derived instance therefore has:
+   - `obj1._state.adding == False`
+   - `obj1.uid == old_item_pk`
+   - `obj1.item_ptr_id == old_item_pk`
+   It may also cache the old parent object through the forward parent link.
+
+3. `obj1.reset()` sets `obj1.uid = None`. This changes only the parent-table field attribute. It does not change `item_ptr_id`; the child parent link is still the old, non-None primary key value.
+
+4. `obj1.save()` calls Model.save_base(). Because Derived has a concrete parent, save_base calls `_save_parents(cls=Derived, ...)` before saving Derived itself.
+
+5. In Model._save_parents(), for the parent Item and parent-link field `item_ptr`, the current synchronization block is effectively:
+
+       if field and getattr(self, parent._meta.pk.attname) is None and getattr(self, field.attname) is not None:
+           setattr(self, parent._meta.pk.attname, getattr(self, field.attname))
+
+   Here:
+   - `parent._meta.pk.attname` is `uid`
+   - `getattr(self, "uid")` is None
+   - `getattr(self, "item_ptr_id")` is the old non-None primary key
+
+   Therefore it executes `self.uid = self.item_ptr_id`, restoring the old primary key. This is the stale parent-link synchronization that copies the old child parent-link value back into the parent primary key.
+
+6. _save_parents then recursively saves Item with `uid` equal to the old primary key. In `_save_table`, `pk_val` is that old value, `pk_set` is True, `_state.adding` is False, and `force_insert` is False. It consequently calls `_do_update()` against the existing Item row, changes `f` to False, and returns `updated=True`. No parent row is inserted, so `inserted` remains False.
+
+7. _save_parents copies the parent’s old primary key back into `item_ptr_id` and returns False. save_base then calls `_save_table` for Derived with `force_insert=False`; Derived also has the old primary key, so its child row is updated in place. Both the old Item row and the old Derived row are overwritten.
+
+8. The correct behavior is to leave an explicitly cleared parent primary key as None on an already-saved child, insert a new parent row, obtain its new primary key, copy that new value into the child parent link, and force-insert the child row. The old Item and Derived rows must remain unchanged.
+
+Required implementation recipe:
+
+A. Adjust Model._save_parents() in django/db/models/base.py.
+
+The parent-pk-from-parent-link synchronization must only run for instances that are still being added. For an instance already loaded from the database (`_state.adding is False`), a parent primary key explicitly set to None must not be repopulated from the stale parent-link field.
+
+The guard should therefore be logically:
+
+       if (
+           field and
+           self._state.adding and
+           getattr(self, parent._meta.pk.attname) is None and
+           getattr(self, field.attname) is not None
+       ):
+           setattr(self, parent._meta.pk.attname, getattr(self, field.attname))
+
+This preserves synchronization for:
+- a new Derived instance constructed with a parent link / parent pointer value,
+- recursive newly added multi-table descendants,
+because `_state.adding` is still True until save_base finishes.
+
+It prevents synchronization for:
+- an already-saved Derived instance whose inherited parent primary key was explicitly reset to None, even though `item_ptr_id` still contains the old value.
+
+For extra safety against deferred fields, the “parent pk is None” test can be expressed using membership in `self.__dict__` before falling back to normal retrieval, so a deferred parent primary key is not accidentally treated as an explicit reset. The important behavioral rule is: only synchronize from the parent link while adding; never do so for an already-saved instance trying to reset the parent pk.
+
+Do not clear `item_ptr_id` at this point. The parent save will insert a new parent row, and the existing post-save synchronization in _save_parents will replace `item_ptr_id` with the newly generated parent primary key.
+
+B. Preserve the post-parent-save synchronization and cache invalidation in _save_parents().
+
+After `_save_table` saves the parent, `_save_parents` must continue doing:
+
+       if field:
+           setattr(self, field.attname, self._get_pk_val(parent._meta))
+           if field.is_cached(self):
+               field.delete_cached_value(self)
+
+For the reset case, this copies the newly generated Item.uid into Derived.item_ptr_id and invalidates any cached old parent object. The cache invalidation is necessary because ReverseOneToOneDescriptor may have populated the forward parent-link cache on the child.
+
+C. Preserve/use parent insertion detection so the child is force-inserted.
+
+In _save_parents(), retain the recursive save and insertion detection:
+
+       parent_inserted = self._save_parents(cls=parent, using=using, update_fields=update_fields)
+       updated = self._save_table(
+           cls=parent,
+           using=using,
+           update_fields=update_fields,
+           force_insert=parent_inserted,
+       )
+       if not updated:
+           inserted = True
+
+`Model._save_table()` returns `updated=True` only when an UPDATE affected the row. When the parent primary key is None, or when a default-generated primary key finds no existing row, _save_table inserts a row and returns `updated=False`. Thus `if not updated: inserted = True` detects the parent insertion.
+
+_save_parents must continue returning that `inserted` flag. The recursive call uses it as `force_insert=parent_inserted` for ancestors, and save_base uses it for the child:
+
+       parent_inserted = self._save_parents(cls, using, update_fields)
+       updated = self._save_table(
+           raw, cls, force_insert or parent_inserted,
+           force_update, using, update_fields,
+       )
+
+Consequently, after Item is inserted and its new uid is copied into item_ptr_id, Derived is saved with `force_insert=True`. `_save_table()` skips `_do_update()` and executes `_do_insert()`, creating the new Derived row instead of updating the old one.
+
+D. Methods and call sites affected.
+
+- django/db/models/base.py: Model._save_parents — modify the parent-link-to-parent-pk synchronization guard to require `self._state.adding`.
+- Model._save_parents remains called recursively by itself and by Model.save_base; no signature change is required.
+- Model._save_table does not need a behavior change: its existing return contract (`updated` boolean) already distinguishes an updated row from an inserted row and must be retained.
+- Model.save_base does not need a signature change, but must continue passing `force_insert or parent_inserted` to the child _save_table call and using `updated` for `post_save(created=not updated)`.
+- The existing post-parent-save assignment to `field.attname` and cache invalidation in _save_parents must remain.
+- django/db/models/fields/related_descriptors.py does not need modification for this case. ReverseOneToOneDescriptor.__get__ is only responsible for producing the already-saved child whose old item_ptr_id becomes stale when the parent pk is reset; ForwardOneToOneDescriptor.__set__ already handles synchronization when a parent object is explicitly assigned through the parent-link descriptor.
+
+Result after the fix:
+
+- The fetched Derived has `_state.adding=False`, so _save_parents does not copy the old item_ptr_id back into Item.uid.
+- Item._save_table sees `uid=None`, inserts a new Item row, and obtains its new AutoField value.
+- _save_parents notes that the parent was inserted, copies the new uid into Derived.item_ptr_id, invalidates the parent cache, and returns inserted=True.
+- save_base force-inserts a new Derived row using the new parent-link primary key.
+- The original Item and Derived rows remain untouched, and post_save reports `created=True`.
+- Newly adding instances still synchronize a supplied parent link into the parent primary key before the parent is saved.

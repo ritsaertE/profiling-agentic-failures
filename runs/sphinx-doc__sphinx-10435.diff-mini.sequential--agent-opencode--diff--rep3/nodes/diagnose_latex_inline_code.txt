@@ -1,0 +1,71 @@
+The whitespace is introduced in `LaTeXTranslator.visit_literal()` in `sphinx/writers/latex.py`, in the highlighted inline-code branch that calls `self.highlighter.highlight_block(...)`.
+
+Relevant call path:
+
+- `sphinx/roles.py:code_role()` only creates the `nodes.literal` node with `classes=['code', 'highlight', ...]` and `language=...`. It does not add whitespace.
+- `sphinx/transforms/post_transforms/code.py` only handles `literal_block` and `doctest_block` nodes, not inline `literal` nodes.
+- `sphinx/highlighting.py:PygmentsBridge.highlight_block()` delegates to Pygments' `LatexFormatter`. That formatter emits a Verbatim wrapper of the form:
+
+    \begin{Verbatim}[commandchars=\\\{\}]
+    <highlighted source>
+    \end{Verbatim}
+
+  The newline immediately after the `\begin{Verbatim}[...]` line and the newline immediately before `\end{Verbatim}` are formatter-added wrapper line breaks, not source text.
+- In `LaTeXTranslator.visit_literal()` the writer does:
+
+    hlcode = hlcode.replace(r'\begin{Verbatim}[commandchars=\\\{\}]',
+                            r'\sphinxcode{\sphinxupquote{')
+    hlcode = hlcode.rstrip()[:-14]  # strip \end{Verbatim}
+
+  The `replace()` removes only the begin marker, leaving the newline after it. `rstrip()[:-14]` removes trailing whitespace after the final marker and the `\end{Verbatim}` text, but still leaves the newline immediately before `\end{Verbatim}`. Appending `}}` then produces:
+
+    \sphinxcode{\sphinxupquote{
+    <highlighted source>
+    }}
+
+  TeX treats both remaining newlines as spaces, causing the leading and trailing gaps in PDF output.
+
+Recommended minimal change: in `sphinx/writers/latex.py`, modify only the inline highlighted-code branch of `visit_literal()`. Suppress only the two formatter-added newlines; do not call `strip()`/`rstrip()` on the highlighted payload, since inline code may intentionally begin or end with spaces.
+
+A minimal `%`-based fix is:
+
+    # Replace the begin marker and comment out the formatter-newline that
+    # immediately follows it.
+    hlcode = hlcode.replace(
+        r'\begin{Verbatim}[commandchars=\\\{\}]',
+        r'\sphinxcode{\sphinxupquote{%',
+    )
+
+    # Remove only the formatter's Verbatim trailer.  Do not strip the payload.
+    hlcode = hlcode.rstrip()  # removes whitespace after \end{Verbatim}
+    end_marker = r'\end{Verbatim}'
+    if hlcode.endswith(end_marker):
+        hlcode = hlcode[:-len(end_marker)]
+
+    # The remaining last CR is the formatter-added newline before the end
+    # marker.  Turn it into a TeX comment so it generates no space, while
+    # preserving any real trailing whitespace/newlines from the source.
+    if hlcode.endswith(CR):
+        hlcode = hlcode[:-len(CR)] + '%' + CR
+
+    self.body.append(hlcode)
+    self.body.append('}}')
+    raise nodes.SkipNode
+
+This produces output of the form:
+
+    \sphinxcode{\sphinxupquote{%
+    <highlighted source>%
+    }}
+
+with no leading or trailing TeX space. An equivalent alternative is to physically remove exactly those two formatter-added newlines instead of replacing them with `%`, but that must likewise remove only one separator newline before the end marker, preserving any real source trailing newline or spaces.
+
+No changes are needed in `sphinx/highlighting.py`, `sphinx/roles.py`, `sphinx/transforms/post_transforms/code.py`, or the block-literal path in `visit_literal_block()`. Modify only the inline `visit_literal()` branch. Update `tests/test_build_latex.py::test_latex_code_role`, which currently asserts the buggy newlines around the highlighted content.
+
+Regression risks:
+
+- Do not replace the targeted logic with `hlcode.strip()` or a broad `rstrip()` on the payload; that would delete intentional leading/trailing spaces or newlines in the user's inline code.
+- The fix relies on Pygments' current `LatexFormatter` wrapper shape (`\begin{Verbatim}[commandchars=\\\{\}]` / `\end{Verbatim}`). The existing code already relies on that shape, so this does not add a new class of dependency, but a future Pygments change to the wrapper requires updating this code. Prefer using Pygments' `nowrap` option if/when it is supported for `LatexFormatter`.
+- Only the inline highlighted `literal` branch should change. `visit_literal_block()` uses the same Pygments wrapper but intentionally produces block environments and line breaks; it must remain untouched.
+- Non-highlighted inline literals, `kbd`, literals inside titles, and `:code:` roles without a language use separate branches and are unaffected.
+- Inline code containing genuine multiline content continues to preserve its internal line breaks; only the formatter's first/last wrapper newlines are suppressed.

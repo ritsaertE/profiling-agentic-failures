@@ -1,0 +1,56 @@
+For the explicit signature `foo(a, b=0, /, c=1)`, `PyObject.handle_signature()` extracts the argument list `a, b=0, /, c=1` using `py_sig_re` and passes it to `_parse_arglist()`. `_parse_arglist()` immediately calls:
+
+    signature_from_str('(a, b=0, /, c=1)')
+
+`signature_from_str()` parses this as:
+
+    def func(a, b=0, /, c=1): pass
+
+The resulting Python AST `arguments` node has:
+
+    args.posonlyargs = [a, b]
+    args.args        = [c]
+    args.defaults    = [0, 1]
+
+Python stores `defaults` as a single trailing sequence covering the combined positional-argument list `posonlyargs + args`, in left-to-right order. Thus `[0, 1]` corresponds to the last two positional parameters, `b` and `c`, not just to `args.args`.
+
+The defective logic in `signature_from_str()` is the positional-only loop:
+
+    if hasattr(args, "posonlyargs"):
+        for arg in args.posonlyargs:
+            annotation = ast_unparse(arg.annotation) or Parameter.empty
+            params.append(Parameter(arg.arg, Parameter.POSITIONAL_ONLY,
+                                    annotation=annotation))
+
+This loop never consults `args.defaults`, so both `a` and `b` are created with `Parameter.empty` as their default. The following loop over `args.args` aligns defaults only against `len(args.args)`:
+
+    for i, arg in enumerate(args.args):
+        if len(args.args) - i <= len(args.defaults):
+            default = ast_unparse(args.defaults[-len(args.args) + i])
+        else:
+            default = Parameter.empty
+
+For `c`, this computes `args.defaults[-1]`, yielding `1`. That happens to be correct for the positional-or-keyword parameter because the defaults form a trailing suffix across both lists, but the positional-only parameter `b` never receives its corresponding default `0`.
+
+Consequently, `_parse_arglist()` receives a `Signature` in which `b` is `POSITIONAL_ONLY` with `param.default is param.empty`. It creates a `desc_parameter` for `b` without an `=` operator or default-value inline node. When it reaches `c`, it detects the transition away from `POSITIONAL_ONLY` and inserts the `/` separator. The rendered signature becomes `foo(a, b, /, c=1)`, so `b=0` has vanished.
+
+The exact defect is therefore that `signature_from_str()` treats `args.defaults` as applying only to `args.args` and never applies defaults to `args.posonlyargs`; defaults must be aligned against the combined positional parameter sequence `posonlyargs + args` (the trailing `len(args.defaults)` entries of that combined sequence).
+
+A minimal correction is to assign defaults in the positional-only loop using the combined positional count. For example:
+
+    posonlyargs = args.posonlyargs if hasattr(args, "posonlyargs") else []
+    num_posargs = len(posonlyargs) + len(args.args)
+
+    for i, arg in enumerate(posonlyargs):
+        if num_posargs - i <= len(args.defaults):
+            default = ast_unparse(args.defaults[-num_posargs + i])
+        else:
+            default = Parameter.empty
+
+        annotation = ast_unparse(arg.annotation) or Parameter.empty
+        params.append(Parameter(arg.arg, Parameter.POSITIONAL_ONLY,
+                                default=default, annotation=annotation))
+
+The existing `args.args` loop can remain as-is for valid Python signatures, since positional-or-keyword defaults are still the final entries of the combined defaults list. A cleaner solution is to iterate over `posonlyargs + args.args` once, align defaults against that combined list, and choose `POSITIONAL_ONLY` versus `POSITIONAL_OR_KEYWORD` according to whether the index is below `len(posonlyargs)`.
+
+The best existing test location in `tests/test_domain_py.py` is `test_pyfunction_signature_full_py38`, which is already marked `skipif(sys.version_info < (3, 8))` and already tests `/` separator placement. It should be extended with a case such as `.. py:function:: hello(a, b=0, /, c=1)`, asserting that the `b` parameter node contains `desc_sig_name "b"`, `desc_sig_operator "="`, and `nodes.inline "0"`, followed by the `/` parameter and the `c=1` parameter.

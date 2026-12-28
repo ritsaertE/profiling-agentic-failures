@@ -1,0 +1,42 @@
+The main defect is in `PythonDomain.find_obj()` in `sphinx/domains/python.py`.
+
+For non-`refspecific` lookups (`searchmode == 0`, which is what plain Python roles such as `:obj:`, `:attr:`, etc. use unless the target starts with `.`), the exact-match branch tests the bare/global name first:
+
+    if name in self.objects:
+        newname = name
+    elif type == 'mod':
+        return []
+    elif classname and classname + '.' + name in self.objects:
+        newname = classname + '.' + name
+    elif modname and modname + '.' + name in self.objects:
+        newname = modname + '.' + name
+    elif modname and classname and \
+            modname + '.' + classname + '.' + name in self.objects:
+        newname = modname + '.' + classname + '.' + name
+
+That ordering gives a bare global object priority over the object in the current class or module. In particular, even if `package.module.Class.limit` exists, a bare `limit` in `self.objects` is returned first. Likewise a module-level `package.module.limit` is checked before the class member `package.module.Class.limit`. The full in-context name is checked last, which is exactly backwards for resolving a short name from within a class/module context.
+
+The same priority problem exists in the `searchmode == 1` path for the class-only case: it checks `modname + '.' + classname + '.' + name`, then `modname + '.' + name`, then bare `name`, but never checks `classname + '.' + name` before the bare name. If `py:module` is absent but `py:class` is present, an in-context `Class.name` can still lose to a bare/global `name`.
+
+There is also a secondary issue in the `searchmode == 1` fuzzy fallback:
+
+    searchname = '.' + name
+    matches = [(oname, self.objects[oname]) for oname in self.objects
+               if oname.endswith(searchname) and
+               self.objects[oname].objtype in objtypes]
+
+This matches every object in the project whose qualified name ends in `.name`, regardless of module or class. When no exact in-context object exists, this can make a short field/docstring reference such as a variable name link to an unrelated global variable or an attribute of another class/package. If several objects match, `resolve_xref()` only warns and then takes `matches[0]`, so the chosen target depends on object insertion/registration order. There is no shortest-name preference or special ambiguity rejection. `type='obj'` does not prevent this, because `objtypes_for_role('obj')` contains essentially every Python object type.
+
+The immediate exact-match fix is to make contextual candidates win over global/bare candidates. The priority should be effectively:
+
+1. `modname + '.' + classname + '.' + name`
+2. `classname + '.' + name` when a class context exists
+3. `modname + '.' + name`
+4. bare `name`
+5. only then the fuzzy suffix fallback, if it is to be preserved
+
+This must be done while preserving the special module behavior: for `type == 'mod'`, only a bare exact module name should resolve; a module role must not fall through to an arbitrary class/module member of the same short name.
+
+For a concrete regression, register both `pkg.mod.limit` as module data and `pkg.mod.C.limit` as an attribute, and resolve `limit` with `py:module='pkg.mod'`, `py:class='C'`, `reftype='obj'`. Before the fix, the exact `searchmode == 0` lookup returns the module-level `pkg.mod.limit` because the bare/module candidate is checked before the full class-qualified candidate. The correct result is `pkg.mod.C.limit`. The same check should be made with a bare global `limit` and with `py:module=None, py:class='C'`; `C.limit` must beat the bare/global object. For `searchmode == 1`, a field-derived `:obj:` reference with `py:module='pkg.mod'`, `py:class='C'`, target `limit`, where only `pkg.other.limit` exists, should not be resolved to the unrelated object via the global `.limit` suffix scan.
+
+So the exact responsible branch is the exact-match ordering in `PythonDomain.find_obj()` (bare `if name in self.objects` first, and the lack of a class-only check before bare in `searchmode == 1`). The fuzzy `.name` suffix fallback is the branch that explains links to unrelated classes/packages when no exact in-context object exists. The minimal safe correction is to reorder the exact candidates context-first while retaining the module-role restriction, and, if preserving fuzzy lookup at all, constrain or disable that suffix fallback for references that are supposed to resolve only in the current class/module context.

@@ -1,0 +1,42 @@
+Implementation recommendation
+
+In Model._save_table(), the UPDATE attempt must be governed only by whether a primary key value is available and whether force_insert was requested:
+
+    if pk_set and not force_insert:
+        updated = self._do_update(...)
+
+The block currently forcing force_insert when self._state.adding and meta.pk.default is not NOT_PROVIDED should be removed. Equivalently, it can be narrowed with `and not pk_set`, but that makes it redundant because the existing `if pk_set and not force_insert` already skips the UPDATE when no primary key value is available. Removing it is cleaner.
+
+Why this is correct:
+
+- A new instance with an explicit PK or a default-generated PK has pk_set == True, so it again attempts UPDATE first and falls back to INSERT if no row exists, matching pre-3.0 behavior.
+- A new instance whose auto-generated PK is still unset has pk_set == False, so it skips the existence UPDATE and goes directly to INSERT.
+- An existing instance (self._state.adding == False) with a PK continues to UPDATE first and fall back to INSERT if necessary.
+- force_insert=True still skips the UPDATE and performs a direct INSERT.
+- force_update=True and non-empty update_fields still require an UPDATE to affect a row; if the PK is absent they raise through the existing checks, and if no row matches they raise DatabaseError in _save_table rather than being silently converted into an INSERT by the default-PK shortcut.
+- raw=True saves used by loaddata/deserialization should also retain UPDATE-then-INSERT semantics. They carry explicit fixture PKs, so they must not be forced into INSERT merely because the PK field has a default. Any retained default-PK optimization would additionally need to exclude raw saves, but removing the shortcut handles both normal saves and raw fixture reloads correctly.
+
+Test plan
+
+Best existing location: tests/model_fields/test_uuid.py::TestAsPrimaryKey, because tests/model_fields/models.py already defines PrimaryKeyUUIDModel with id = UUIDField(primary_key=True, default=uuid.uuid4).
+
+Add regression tests covering:
+
+1. Existing explicit/default PK is updated rather than reinserted:
+   - Create PrimaryKeyUUIDModel object s0.
+   - Construct another new instance with the same PK, e.g. PrimaryKeyUUIDModel(id=s0.id) or PrimaryKeyUUIDModel(pk=s0.pk), and call save().
+   - Before the fix this raises IntegrityError from a second INSERT; after the fix it succeeds and the row count remains 1.
+
+2. Missing explicit/default PK still falls back to INSERT:
+   - Save PrimaryKeyUUIDModel with a previously unused UUID PK.
+   - Verify the row exists and was inserted.
+
+3. Raw fixture-style save:
+   - Create a row, then call save_base(raw=True) on a new instance carrying the same PK.
+   - Verify it updates/no-ops without IntegrityError and count remains 1, matching repeated loaddata.
+
+4. Preserve forced operation semantics:
+   - force_insert=True with an existing PK must still raise IntegrityError.
+   - force_update=True or non-empty update_fields with a missing explicit/default PK must still raise DatabaseError rather than insert.
+
+Run tests/model_fields/test_uuid.py plus tests/force_insert_update, fixtures/fixtures_regress, and serializer tests to check loaddata/deserialization behavior.

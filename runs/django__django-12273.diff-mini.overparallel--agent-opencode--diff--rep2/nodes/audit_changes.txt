@@ -1,0 +1,77 @@
+The supplied files are not acceptable as-is: django/db/models/base.py is still the pre-fix implementation, and tests/model_inheritance/tests.py contains no regression test for this bug.
+
+Required corrections:
+
+1. In django/db/models/base.py, save_base() must pass force_insert into _save_parents():
+
+OLD:
+            parent_inserted = False
+            if not raw:
+                parent_inserted = self._save_parents(cls, using, update_fields)
+
+NEW:
+            parent_inserted = False
+            if not raw:
+                parent_inserted = self._save_parents(cls, using, update_fields, force_insert)
+
+2. Update _save_parents() to accept and propagate force_insert, and only synchronize the parent link while the instance is adding:
+
+OLD:
+    def _save_parents(self, cls, using, update_fields):
+        """Save all the parents of cls using values from self."""
+        meta = cls._meta
+        inserted = False
+        for parent, field in meta.parents.items():
+            # Make sure the link fields are synced between parent and self.
+            if (field and getattr(self, parent._meta.pk.attname) is None and
+                    getattr(self, field.attname) is not None):
+                setattr(self, parent._meta.pk.attname, getattr(self, field.attname))
+            parent_inserted = self._save_parents(cls=parent, using=using, update_fields=update_fields)
+            updated = self._save_table(
+                cls=parent, using=using, update_fields=update_fields,
+                force_insert=parent_inserted,
+            )
+
+NEW:
+    def _save_parents(self, cls, using, update_fields, force_insert):
+        """Save all the parents of cls using values from self."""
+        meta = cls._meta
+        inserted = False
+        for parent, field in meta.parents.items():
+            # Make sure the link fields are synced between parent and self.
+            if (field and getattr(self, parent._meta.pk.attname) is None and
+                    getattr(self, field.attname) is not None and
+                    self._state.adding):
+                setattr(self, parent._meta.pk.attname, getattr(self, field.attname))
+            parent_inserted = self._save_parents(
+                cls=parent, using=using, update_fields=update_fields,
+                force_insert=force_insert,
+            )
+            updated = self._save_table(
+                cls=parent, using=using, update_fields=update_fields,
+                force_insert=force_insert or parent_inserted,
+            )
+
+The existing inserted = False initialization and return inserted must be retained. This ensures the return value is always initialized and defined. save_base() already uses force_insert or parent_inserted for the child _save_table() call, so the child will be force-inserted when a parent was inserted after the parent PK reset.
+
+3. Add a regression test to tests/model_inheritance/tests.py, for example in ModelInheritanceDataTests:
+
+    def test_reset_parent_pk_on_existing_child(self):
+        restaurant = Restaurant.objects.create(
+            name='Demon Dogs',
+            address='944 W. Fullerton',
+            serves_hot_dogs=True,
+            serves_pizza=False,
+            rating=2,
+        )
+        old_pk = restaurant.pk
+        restaurant.id = None
+        restaurant.serves_hot_dogs = False
+        restaurant.save()
+        self.assertNotEqual(restaurant.pk, old_pk)
+        self.assertTrue(Restaurant.objects.get(pk=old_pk).serves_hot_dogs)
+        self.assertFalse(Restaurant.objects.get(pk=restaurant.pk).serves_hot_dogs)
+
+This uses existing valid fields: Restaurant inherits id from Place and rating from abstract Rating, while name, address, serves_hot_dogs, serves_pizza are all valid Restaurant fields. It exercises the bug because, before the fix, _save_parents() copies the stale place_ptr_id back into the parent Place PK, causing the original row to be updated instead of creating a new parent/child pair.
+
+With these corrections there are no NameError or unbound-variable issues: force_insert is already a save_base() parameter and becomes an _save_parents() parameter, parent_inserted remains initialized before conditional use, and all call sites of _save_parents() are updated.

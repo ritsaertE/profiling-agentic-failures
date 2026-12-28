@@ -1,0 +1,53 @@
+Findings
+
+Root cause / control flow
+
+1. `write_doc()` enqueues each external URI `(uri, docname, lineno)`. A worker runs `check()` -> `check_uri()`.
+2. In `check_uri()`, if the URI contains `#` and an anchor survives `linkcheck_anchors_ignore`, and `linkcheck_anchors` is true, it takes the anchor branch:
+   - `response = requests.get(req_url, stream=True, ...)`
+   - `found = check_anchor(response, unquote(anchor))`
+   - `if not found: raise Exception(__("Anchor '%s' not found") % anchor)`
+3. The anchor branch never calls `response.raise_for_status()`. `requests.get()` returns a `Response` for HTTP errors such as 404/500 unless `raise_for_status()` is explicitly called.
+4. `check_anchor()` scans the error response body, fails to find the anchor, and raises the generic `Exception("Anchor '...' not found")`.
+5. That generic exception skips the `except HTTPError` block and is caught by `except Exception as err`, where `is_ssl_error(err)` is false, so `check_uri()` returns `('broken', "Anchor '...' not found", 0)`. `process_result()` then reports/writes the anchor message instead of the HTTP error.
+   - This also means an error page containing the anchor could incorrectly be accepted, since the status is never checked.
+
+Exact required source change
+
+In the anchor branch, validate the response immediately after `requests.get()` and before `check_anchor()`:
+
+    response = requests.get(req_url, stream=True, config=self.app.config,
+                            auth=auth_info, **kwargs)
+    response.raise_for_status()
+    found = check_anchor(response, unquote(anchor))
+
+No other source behavior should change:
+
+- Keep `check_anchor()` and `AnchorCheckParser` unchanged.
+- Keep the `if not found: raise Exception(__("Anchor '%s' not found") % anchor)` path for successful responses that lack the anchor.
+- Keep the outer `except HTTPError as err` handler and its special cases:
+  - `status_code == 401` -> `('working', ' - unauthorized', 0)`
+  - `status_code == 503` -> `('ignored', str(err), 0)`
+  - otherwise -> `('broken', str(err), 0)`
+- Keep the subsequent `except Exception` handler, including SSL-error ignoring, for anchor-not-found and other failures.
+- Keep the successful anchor path and redirect handling after the anchor check unchanged.
+- Keep the HEAD-first path in the `else` branch unchanged: HEAD + `raise_for_status()`, fallback to GET on `HTTPError` + `raise_for_status()`. That path already reports HTTP status errors correctly.
+
+With this insertion, 404/500 from the anchor GET raises `HTTPError` before `check_anchor()`, preserving the same error message and status handling used when `linkcheck_anchors=False`.
+
+Test integration approach
+
+Existing patterns in `tests/test_build_linkcheck.py`:
+
+- `@pytest.mark.sphinx('linkcheck', testroot='linkcheck', freshenv=True)` builds against the linkcheck root, whose `conf.py` already sets `linkcheck_anchors = True`.
+- That test root already contains anchor URLs such as `https://www.google.com/#top` and `http://www.sphinx-doc.org/en/1.7/intro.html#does-not-exist`.
+- `test_defaults()` checks `output.txt`; `test_defaults_json()` checks rows in `output.json`.
+- `test_auth()` and `test_linkcheck_request_headers()` demonstrate network-free mocking with:
+  - `from unittest import mock`
+  - `mock_req = mock.MagicMock()`
+  - `mock.patch.multiple('requests', get=mock_req, head=mock_req)`
+  - inspecting `mock_req.call_args_list`
+
+For a regression test, add a marked linkcheck test that patches both `requests.get` and `requests.head` so no network access occurs, and returns a response-like mock whose `raise_for_status()` raises an HTTP error for an anchor URL. The `HTTPError` must carry a response object with `status_code` set (e.g. 404 or 500), because the existing handler reads `err.response.status_code`; either a `requests.Response` with `status_code`/`reason` or a mock passed as `response=...` works.
+
+Then assert through `output.txt` and/or parsed `output.json` that the anchor URL reports the HTTP error text (e.g. `404 Client Error...`) and does not report `"Anchor 'top' not found"`. Other mocked responses should provide at least `raise_for_status()`, `url`, and `history` as needed by `check_uri()`/`process_result()`, or be configured per URL. This directly exercises that `raise_for_status()` runs before `check_anchor()` and routes the error through the existing `HTTPError` handler.

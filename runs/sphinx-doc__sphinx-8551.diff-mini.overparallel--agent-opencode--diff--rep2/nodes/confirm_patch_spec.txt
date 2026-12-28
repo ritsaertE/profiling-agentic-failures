@@ -1,0 +1,55 @@
+Root cause
+----------
+The implicit documentation-field cross-references in Python doc fields are created through `sphinx.util.docfields.Field.make_xref()`. That method already provides a domain hook by calling:
+
+    env.get_domain(domain).process_field_xref(refnode)
+
+However, `PythonDomain` does not override `process_field_xref()`. The inherited implementation is a no-op, so pending xrefs generated from `:type:` and `:rtype:` do not receive the current Python scope markers `py:module` and `py:class`.
+
+At the same time, `PyXrefMixin.make_xref()` unconditionally sets `refspecific=True` on these field xrefs. Therefore `PythonDomain.resolve_xref()` selects search mode 1 via:
+
+    searchmode = 1 if node.hasattr('refspecific') else 0
+
+but receives `modname=None` and `clsname=None`. `PythonDomain.find_obj()` then cannot try the current module/class first and falls back to fuzzy suffix matching (`'.' + name`), which matches both `mod.A` and `mod.submod.A`, producing the ambiguity warning and selecting the first match (`mod.A`). Explicit Python xrefs do not have this problem because `PyXRefRole.process_link()` stores `py:module` and `py:class` on the pending xref.
+
+Minimal production patch specification
+-------------------------------------
+Only production file to change:
+
+    sphinx/domains/python.py
+
+Class/function to change:
+
+    PythonDomain
+
+Add the following method to `PythonDomain` (for example, near the `objects` property / before `note_object()`):
+
+    def process_field_xref(self, pnode: pending_xref) -> None:
+        pnode['py:module'] = self.env.ref_context.get('py:module')
+        pnode['py:class'] = self.env.ref_context.get('py:class')
+
+No other production statements are required. In particular:
+
+- Do not add a new `refspecific` assignment in `process_field_xref()`. `PyXrefMixin.make_xref()` already sets `result['refspecific'] = True` for `PyField`, `PyTypedField`, and `PyGroupedField`.
+- The required scope markers are `py:module` and `py:class`; these are the same attributes populated for explicit xrefs by `PyXRefRole.process_link()`.
+- `pending_xref` is already imported in `sphinx/domains/python.py`, so no import changes are needed.
+
+Why this is sufficient
+----------------------
+With the new override, every pending xref created by `Field.make_xref()` during valid `:type:`/`:rtype:` processing receives the active module and class from `env.ref_context`. During resolution, `find_obj()` in search mode 1 can then check, in order, the fully scoped class name, the current-module name, an exact global name, and only then the fuzzy suffix fallback.
+
+In the reported examples:
+
+- Under `py:currentmodule:: mod`, unqualified `A` matches `mod.A` before fuzzy search.
+- Under `py:currentmodule:: mod.submod`, unqualified `A` matches `mod.submod.A` before fuzzy search.
+- Globally qualified names such as `mod.A` or `mod.submod.A` still reach the exact-name branch in `find_obj()` and therefore continue to resolve unchanged.
+- Class-scoped names are checked through `modname + '.' + classname + '.' + name` before module-level and fuzzy matches.
+
+Files and components that must not be changed
+---------------------------------------------
+- `sphinx/util/docfields.py`: It already calls `process_field_xref()` and already passes `env` through the normal `:type:`/`:rtype:` field path. Changing generic doc-field logic would risk affecting non-Python domains.
+- `sphinx/domains/__init__.py`: The generic domain hook already exists; only the Python-domain override is missing.
+- `PyXRefRole` / `PyXRefRole.process_link()`: Explicit Python xref behavior is already correct and must be preserved.
+- `PyXrefMixin.make_xref()` / `PyXrefMixin.make_xrefs()`: `refspecific` handling and leading-dot/tilde processing are already present and should remain unchanged.
+- `PythonDomain.find_obj()`, `resolve_xref()`, and `resolve_any_xref()`: Their existing search ordering and fuzzy fallback should remain unchanged; changing them could alter explicit-xref and globally qualified-name behavior.
+- `type_to_xref()` and `_parse_annotation()`: Signature annotations already receive `py:module` and `py:class` from `env.ref_context`.

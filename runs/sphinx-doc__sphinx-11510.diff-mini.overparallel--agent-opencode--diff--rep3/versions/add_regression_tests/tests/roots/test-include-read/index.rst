@@ -1,0 +1,4 @@
+Test
+====
+
+.. include:: included.rst

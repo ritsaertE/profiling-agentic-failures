@@ -1,0 +1,59 @@
+Analysis and implementation design (no files modified)
+
+1. Current option declarations and converters
+- sphinx/ext/autodoc/directive.py:
+  - AutodocDirective.option_spec is DummyOptionSpec(), which defines __getitem__ to return lambda x: x. There is no explicit per-option private-members declaration. That identity converter accepts both no argument (None) and an argument string, so the directive layer already permits `:private-members:` and `:private-members: a,b`.
+  - AUTODOC_DEFAULT_OPTIONS already includes 'private-members'.
+  - process_documenter_options() looks up option converters from the selected Documenter's option_spec and passes the raw directive option values through assemble_option_dict(). Missing options are simply absent from the resulting Options object, and Options.__getattr__ returns None for absent keys.
+
+- sphinx/ext/autodoc/__init__.py:
+  - ALL = object() is the existing sentinel for “all members”.
+  - members_option(arg): returns ALL when arg is None or True; otherwise splits on commas, strips each entry, and drops empty entries, returning a list.
+  - bool_option(arg): simply returns True (ignores any argument).
+  - ModuleDocumenter.option_spec declares:
+      'private-members': bool_option,
+      'special-members': members_option,
+    (along with members, undoc-members, inherited-members, exclude-members, etc.).
+  - ClassDocumenter.option_spec has the same two declarations:
+      'private-members': bool_option,
+      'special-members': members_option,
+    ExceptionDocumenter inherits ClassDocumenter.option_spec. No other Documenter option_spec mapping (base Documenter, ModuleLevelDocumenter, DataDocumenter, AttributeDocumenter, etc.) declares private-members.
+  - merge_special_members_option() only merges special-members into members; it does not involve private-members.
+
+2. Current filtering behavior in Documenter.filter_members
+Relevant order of checks inside the member loop:
+- Special names (start and end with "__", length > 4) are handled before the private-member branches, using self.options.special_members (ALL or membership) and has_doc/undoc_members. Private-members does not affect this branch.
+- Documented attributes: `elif (namespace, membername) in attr_docs:` when want_all and isprivate: `keep = self.options.private_members`. With bool_option, present => True, absent => None (falsy); documented attributes do not additionally require has_doc because they are in attr_docs.
+- Other private members: `elif want_all and isprivate:` `keep = self.options.private_members and (has_doc or self.options.undoc_members)`. Present True => requires has_doc or undoc-members; absent None => excluded.
+- All other members use the normal branch: inherited-member filtering when members is ALL, then has_doc or undoc_members. When want_all is False (e.g. explicit `:members: a,b`), explicitly listed private names still reach this normal branch and are kept if documented/undoc-members is set.
+
+3. Implementation design
+(1) Directive-level option acceptance
+- Keep/ensure AutodocDirective.option_spec is permissive for private-members. In the current code DummyOptionSpec already returns an identity converter that accepts an optional argument (None or a string), so no explicit flag-style converter is required at the directive level. If the directive option_spec is ever made explicit, private-members must map to a converter such as members_option (not a no-argument flag) so both `:private-members:` and `:private-members: x,y` are accepted.
+
+(2) Convert private-members like members
+- In both ModuleDocumenter.option_spec and ClassDocumenter.option_spec, replace `'private-members': bool_option` with `'private-members': members_option`.
+- This reuses the existing converter: no argument (None/True) -> ALL; comma-separated string -> stripped list of names.
+- An omitted private-members option remains absent from the Options dict, so self.options.private_members resolves via Options.__getattr__ to None.
+- autodoc_default_options values continue to flow through process_documenter_options(): True/None -> ALL, string -> list.
+
+(3) Filtering changes in Documenter.filter_members
+Use an explicit three-state check for private members, guarding the ALL sentinel before membership testing:
+- In the documented-attribute branch (`(namespace, membername) in attr_docs` when want_all and isprivate):
+    if self.options.private_members is None:
+        keep = False
+    else:
+        keep = self.options.private_members is ALL or membername in self.options.private_members
+  (documented attributes remain kept without needing has_doc).
+- In the other-private-member branch (`want_all and isprivate`):
+    if self.options.private_members is None:
+        keep = False
+    else:
+        keep = self.options.private_members is ALL or membername in self.options.private_members
+    keep = keep and (has_doc or self.options.undoc_members)
+- Behavior guarantees:
+  - absent option => private_members is None => private members excluded (unchanged);
+  - no-argument option => private_members is ALL => all private members considered, subject to existing has_doc/undoc-members rules (unchanged);
+  - list argument => only names present in the list are considered for private inclusion;
+  - special-members branch remains first and unchanged, so special methods are still governed only by special-members;
+  - ordinary :members: behavior and explicit member lists are unchanged because want_all=False / non-private paths are untouched.

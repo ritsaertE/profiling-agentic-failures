@@ -1,0 +1,57 @@
+The template resolver already has the required escape hatch. In django/template/base.py, Variable._resolve_lookup() does:
+
+    if callable(current):
+        if getattr(current, 'do_not_call_in_templates', False):
+            pass
+        elif getattr(current, 'alters_data', False):
+            current = context.template.engine.string_if_invalid
+        else:
+            current = current()
+
+So if an enum class is callable but exposes do_not_call_in_templates as true, the template will keep the class object instead of invoking it with no arguments. The subsequent lookup (for example, YearInSchool.FRESHMAN) can then retrieve the enum member.
+
+Do not put `do_not_call_in_templates = True` in the body of Choices. EnumMeta treats ordinary non-descriptor class-body values as enum members, which would add an unwanted member to Choices and/or break enum subclassing with “Cannot extend enumerations”.
+
+Recommended implementation: expose the flag from ChoicesMeta, the metaclass shared by Choices, IntegerChoices, TextChoices, and all their subclasses:
+
+    class ChoicesMeta(enum.EnumMeta):
+        @property
+        def do_not_call_in_templates(cls):
+            return True
+
+This is safe because the property lives on the metaclass, not in the class dictionary of any enum class. It therefore does not create an enum member, does not alter names/choices/labels, and is visible when template resolution does getattr(YearInSchool, 'do_not_call_in_templates', False) or getattr(Suit, 'do_not_call_in_templates', False). Enum members themselves do not need the flag because they are not normally callable.
+
+Regression-test design in tests/model_enums/tests.py:
+
+1. Add template-rendering helpers using django.template.Engine().from_string(...) and Context, since these are SimpleTestCase tests.
+
+2. Test TextChoices resolution, ideally mirroring the reported case:
+
+    class Student:
+        year_in_school = YearInSchool.FRESHMAN
+
+    template = '{% if student.year_in_school == YearInSchool.FRESHMAN %}yes{% else %}no{% endif %}'
+    context = Context({'student': Student(), 'YearInSchool': YearInSchool})
+
+    Assert that the rendered result is 'yes'. Before the fix, YearInSchool is invoked as a class, fails for missing value, falls back to string_if_invalid, and the branch is false.
+
+3. Test IntegerChoices resolution similarly:
+
+    template = '{% if student.year_in_school == Suit.HEART %}yes{% else %}no{% endif %}'
+    context = Context({'student': StudentWithSuitHeart(), 'Suit': Suit})
+
+    Assert 'yes'.
+
+4. Optionally assert direct member rendering through the enum class:
+
+    '{{ YearInSchool.FRESHMAN }}' -> 'FR'
+    '{{ Suit.HEART }}' -> '3'
+
+5. Add structural assertions that the metaclass flag did not create an enum member:
+
+    self.assertTrue(YearInSchool.do_not_call_in_templates)
+    self.assertTrue(Suit.do_not_call_in_templates)
+    self.assertNotIn('do_not_call_in_templates', YearInSchool.__members__)
+    self.assertNotIn('do_not_call_in_templates', Suit.__members__)
+
+These tests cover both string-valued TextChoices and integer-valued IntegerChoices, verify the reported template comparison, and guard against accidentally adding an enum member.

@@ -1,0 +1,71 @@
+Implementation notes (no files modified)
+
+Reference visitation
+- `sphinx/builders/linkcheck.py:CheckExternalLinksBuilder.write_doc()` is the sole traversal hook.
+- It traverses `doctree.traverse(nodes.reference)` and only considers nodes having `'refuri'`. Nodes carrying only `refid` are not visited. For each, `uri = refnode['refuri']`, `lineno = get_node_line(refnode)` (from `sphinx.util.nodes`), and it enqueues `(uri, docname, lineno)` on `self.wqueue`.
+- It also traverses `nodes.image`; only uses `imgnode['candidates'].get('?')` when `'://' in uri`, enqueueing `(uri, docname, lineno)`.
+- `n` counts enqueued items; `write_doc()` then blocks on `self.rqueue.get()` exactly `n` times, calling `process_result()`.
+- Because `Builder._write_serial()` passes `env.get_and_resolve_doctree(docname, self)` to `write_doc()`, references have already gone through post-transforms/domain resolution.
+
+Local vs unchecked vs network classification
+- In the per-worker `check()` closure:
+  - empty URI or URI starting with `#`, `mailto:`, or `ftp:` -> `('unchecked', '', 0)`.
+  - anything not starting with `http:`/`https:` -> `('local', '', 0)`.
+  - only after that are `self.good`, `self.broken`, `self.redirected`, `self.to_ignore` consulted.
+- Hence raw local links such as `refuri='doesntexist'` are currently classified `local`, not checked, and `linkcheck_ignore` cannot suppress them because the local early-return precedes ignore matching.
+- Internal Sphinx xrefs resolved via `make_refnode`/domains typically become anchor-style refs (e.g. `#label`) when `get_target_uri()` returns `''`, so they hit the `unchecked` branch rather than `local`.
+
+Builder URI handling
+- `Builder.get_relative_uri(from_, to, typ)` is `relative_uri(self.get_target_uri(from_), self.get_target_uri(to, typ))`.
+- `CheckExternalLinksBuilder.get_target_uri()` always returns `''`. Therefore doc-to-doc relative URIs produced through the builder carry no useful document path; cross-reference targets are not distinguishable via builder-generated URIs.
+- To inspect internal targets reliably, use environment/domain APIs (docnames, labels, doctrees) rather than `get_relative_uri()` output.
+
+Result recording and emission
+- `init()` initializes `self.good: Set[str]`, `self.broken: Dict[str,str]`, `self.redirected: Dict[str,Tuple[str,int]]`, compiled `self.to_ignore`, `self.anchors_ignore`, `self.auth`; creates `output.txt` and `output.json`; starts daemon worker threads.
+- Worker `check_thread()` loops on `wqueue`, calls `check()`, and puts `(uri, docname, lineno, status, info, code)` on `rqueue`.
+- `check()` caches: `working` adds to `self.good`, `broken` sets `self.broken[uri]=info`, `redirected` stores `(info, code)`. `local`, `ignored`, and `unchecked` are not cached.
+- `process_result()` builds `linkstat` with `filename=self.env.doc2path(docname, None)`, `lineno`, `status`, `code`, `uri`, `info`; redirected adds `text`. `write_linkstat()` appends one JSON object per line to `output.json`.
+- `output.txt` entries are produced by `write_entry(what, docname, filename, lineno, uri)` as `"%s:%s: [%s] %s\n"` (filename:line [what] uri).
+- Current statuses:
+  - `unchecked`: linkstat only, return.
+  - `working` with `info == 'old'`: linkstat only, return.
+  - `ignored`: log darkgray `-ignored-`; linkstat.
+  - `local`: log `-local-`; `write_entry('local', ...)`; linkstat.
+  - `working`: log green `ok`; linkstat.
+  - `broken`: warning if quiet/warningiserror else red log; `write_entry('broken', ...)`; linkstat.
+  - `redirected`: status-code mapping for 301/302/303/307/308; log; `write_entry('redirected ...', ...)`; linkstat.
+- If `lineno` is truthy, logger prefixes `(line %4d) `.
+- At end of each `write_doc()`, `if self.broken: self.app.statuscode = 1`.
+- `finish()` sends one `(None, None, None)` sentinel per worker; worker breaks on `uri is None`.
+
+linkcheck_ignore matching
+- Config registered as `linkcheck_ignore` default `[]` in `setup()`.
+- In `init()`: `self.to_ignore = [re.compile(x) for x in self.app.config.linkcheck_ignore]`.
+- In `check()`: `for rex in self.to_ignore: if rex.match(uri): return 'ignored', '', 0`.
+- Matching uses `match`, not `search`, against the full URI (including anchor). It applies only after the `unchecked`/`local` early returns and after cache lookups, i.e. effectively only to not-yet-cached `http(s)` URIs.
+
+Environment APIs relevant to resolving internal links
+- Docname/source paths:
+  - `env.doc2path(docname, base=True|False|None, suffix=None)` (already used for linkstat filename with `base=None`).
+  - `env.path2doc(filename)` delegates to project.
+  - `env.relfn2path(filename, docname=None)` -> `(relative_name_to_srcdir, absolute_path)`.
+  - `env.found_docs` (set of existing docnames), `env.all_docs` (docname -> mtime), `env.srcdir`, `env.doctreedir`.
+  - `env.project.docnames`, `env.project.doc2path()`, `env.project.path2doc()`.
+  - `env.docname` / `env.temp_data` during reading.
+- Doctrees:
+  - `env.get_doctree(docname)` unpickles `<doctreedir>/<docname>.doctree`.
+  - `env.get_and_resolve_doctree(docname, builder, ...)` applies post-transforms and resolves toctrees; this is what linkcheck normally receives.
+  - `env.apply_post_transforms()` / `env.resolve_references()` and `env.events.emit('doctree-resolved', ...)`.
+- Targets/labels/titles:
+  - `env.domains` / `env.get_domain('std')`; std-domain domain data contains `labels`/`anonlabels` mappings from label name to `(docname, labelid)`.
+  - `env.titles`, `env.longtitles`, `env.toctree_includes`, etc.
+- Docs/path checks can also use `os.path` against `env.srcdir` and `env.doc2path()`.
+
+Existing linkcheck tests and fixtures
+- `tests/roots/test-linkcheck/conf.py`: `master_doc='links'`, `source_suffix='.txt'`, `exclude_patterns=['_build']`, `linkcheck_anchors=True`.
+- `tests/test_build_linkcheck.py` runs with `testroot='linkcheck', freshenv=True`.
+- `test_defaults`: asserts `output.txt` exists, checks specific anchor failures (`top`, `does-not-exist`), `/doesnotexist` connection failure, and image 404s; asserts `len(content.splitlines()) == 5`.
+- `test_defaults_json`: asserts `output.json` exists, each row has `filename`, `lineno`, `status`, `code`, `uri`, `info`; asserts exactly 8 JSON lines/rows; builds `rowsby[uri]` and checks exact dicts for specific Google/Sphinx/localhost/image URIs.
+- `test_anchors_ignored`: overrides `linkcheck_anchors_ignore` and `linkcheck_ignore` to exclude all known failing URLs, expects `output.txt` empty.
+- `test_auth` and `test_linkcheck_request_headers` monkeypatch `requests.get`/`requests.head` with a `MagicMock` and inspect call kwargs (`auth`, `headers`).
+- Note: `local` results already produce both an `output.txt` line (`[local]`) and an `output.json` row (`status: local`), so changing local-link behavior will alter row/line counts and likely requires fixture/test expectation updates. The exact row/line counts in `test_defaults`/`test_defaults_json` are sensitive to any newly broken/ignored local links.

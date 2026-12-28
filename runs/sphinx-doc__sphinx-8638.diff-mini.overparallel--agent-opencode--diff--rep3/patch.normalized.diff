@@ -1,0 +1,195 @@
+--- a/sphinx/domains/python.py
++++ b/sphinx/domains/python.py
+@@ -1066,66 +1066,104 @@
+     def find_obj(self, env: BuildEnvironment, modname: str, classname: str,
+                  name: str, type: str, searchmode: int = 0
+                  ) -> List[Tuple[str, ObjectEntry]]:
+         """Find a Python object for "name", perhaps using the given module
+         and/or classname.  Returns a list of (name, object entry) tuples.
+         """
+         # skip parens
+         if name[-2:] == '()':
+             name = name[:-2]
+ 
+         if not name:
+             return []
+ 
+         matches = []  # type: List[Tuple[str, ObjectEntry]]
+ 
+-        newname = None
+-        if searchmode == 1:
+-            if type is None:
+-                objtypes = list(self.object_types)
+-            else:
+-                objtypes = self.objtypes_for_role(type)
+-            if objtypes is not None:
+-                if modname and classname:
+-                    fullname = modname + '.' + classname + '.' + name
+-                    if fullname in self.objects and self.objects[fullname].objtype in objtypes:
+-                        newname = fullname
+-                if not newname:
+-                    if modname and modname + '.' + name in self.objects and \
+-                       self.objects[modname + '.' + name].objtype in objtypes:
+-                        newname = modname + '.' + name
+-                    elif name in self.objects and self.objects[name].objtype in objtypes:
+-                        newname = name
+-                    else:
+-                        # "fuzzy" searching mode
+-                        searchname = '.' + name
+-                        matches = [(oname, self.objects[oname]) for oname in self.objects
+-                                   if oname.endswith(searchname) and
+-                                   self.objects[oname].objtype in objtypes]
++        if type is None:
++            objtypes = list(self.object_types)
++        else:
++            objtypes = self.objtypes_for_role(type)
++
++        def is_compatible(obj: ObjectEntry) -> bool:
++            if objtypes is None:
++                return True
++            return obj.objtype in objtypes
++
++        def add_candidate(candidates: List[str], fullname: str) -> None:
++            if fullname and fullname not in candidates:
++                candidates.append(fullname)
++
++        candidates = []  # type: List[str]
++        if classname:
++            # classname is normally relative to the current module, but it may
++            # already be fully qualified (for example when it comes from an
++            # explicit class directive).
++            if modname and classname != modname and \
++                    not classname.startswith(modname + '.'):
++                add_candidate(candidates, modname + '.' + classname + '.' + name)
++            add_candidate(candidates, classname + '.' + name)
++        if modname:
++            add_candidate(candidates, modname + '.' + name)
++        add_candidate(candidates, name)
++
++        if searchmode == 1:
++            # Search more specific namespaces first.  Stop at the first
++            # compatible object; prefix/suffix fallbacks must not override an
++            # object available in the current context.
++            for fullname in candidates:
++                if fullname in self.objects and is_compatible(self.objects[fullname]):
++                    newname = fullname
++                    matches.append((newname, self.objects[newname]))
++                    return matches
++
++            if objtypes is not None:
++                # "fuzzy" searching mode.  This is only a last resort after
++                # all context-qualified candidates have been tried.
++                searchname = '.' + name
++                matches = [(oname, self.objects[oname]) for oname in self.objects
++                           if oname.endswith(searchname) and
++                           self.objects[oname].objtype in objtypes]
+         else:
+-            # NOTE: searching for exact match, object type is not considered
+-            if name in self.objects:
+-                newname = name
+-            elif type == 'mod':
++            # NOTE: searching for exact match, object type is not considered
++            if type == 'mod':
+                 # only exact matches allowed for modules
+                 return []
+-            elif classname and classname + '.' + name in self.objects:
+-                newname = classname + '.' + name
+-            elif modname and modname + '.' + name in self.objects:
+-                newname = modname + '.' + name
+-            elif modname and classname and \
+-                    modname + '.' + classname + '.' + name in self.objects:
+-                newname = modname + '.' + classname + '.' + name
+-        if newname is not None:
+-            matches.append((newname, self.objects[newname]))
++
++            for fullname in candidates:
++                if fullname in self.objects:
++                    newname = fullname
++                    matches.append((newname, self.objects[newname]))
++                    return matches
+         return matches
+@@ -1198,8 +1236,12 @@
+ 
+         if not matches:
+             return None
+         elif len(matches) > 1:
+-            logger.warning(__('more than one target found for cross-reference %r: %s'),
+-                           target, ', '.join(match[0] for match in matches),
+-                           type='ref', subtype='python', location=node)
++            canonicals = [match for match in matches if match[1].canonical]
++            if len(canonicals) == 1:
++                matches = canonicals
++            else:
++                logger.warning(__('more than one target found for cross-reference %r: %s'),
++                               target, ', '.join(match[0] for match in matches),
++                               type='ref', subtype='python', location=node)
+         name, obj = matches[0]
+ 
+         if obj[2] == 'module':
+--- a/tests/test_domain_py.py
++++ b/tests/test_domain_py.py
+@@ -242,6 +242,62 @@
+             [('NestedParentA.NestedChildA.subchild_1',
+               ('roles', 'NestedParentA.NestedChildA.subchild_1', 'method', False))])
+ 
+ 
++def test_domain_py_find_obj_prefers_context(app, status, warning):
++    """Object resolution should first check the current class and module.
++
++    Regression test for #8638: an object in the current class/module must
++    take precedence over an unrelated global object with the same short name.
++    """
++    domain = app.env.get_domain('py')
++    domain.note_object('module.Class.attr', 'attribute', 'module.Class.attr')
++    domain.note_object('module.attr', 'data', 'module.attr')
++    domain.note_object('attr', 'data', 'attr')
++    domain.note_object('other.Class.attr', 'attribute', 'other.Class.attr')
++
++    def find_obj(modname, classname, name, obj_type, searchmode=0):
++        return domain.find_obj(
++            app.env, modname, classname, name, obj_type, searchmode)
++
++    # A reference from within a class resolves to that class's attribute,
++    # not to a global variable of the same name.
++    assert (find_obj('module', 'Class', 'attr', 'obj') ==
++            [('module.Class.attr',
++              ('index', 'module.Class.attr', 'attribute', False))])
++    assert (find_obj('module', 'Class', 'attr', 'attr') ==
++            [('module.Class.attr',
++              ('index', 'module.Class.attr', 'attribute', False))])
++
++    # A reference from within a module resolves to the module's variable,
++    # not to a global variable of the same name.
++    assert (find_obj('module', None, 'attr', 'obj') ==
++            [('module.attr', ('index', 'module.attr', 'data', False))])
++
++    # A reference from within a class should not resolve to an attribute of
++    # another class/package when the in-context class attribute exists.
++    assert (find_obj(None, 'module.Class', 'attr', 'obj', searchmode=1) ==
++            [('module.Class.attr',
++              ('index', 'module.Class.attr', 'attribute', False))])
++
++
++@pytest.mark.sphinx('html', testroot='domain-py')
++def test_resolve_xref_prefers_context(app, status, warning):
++    """Resolve a contextual reference to the local object, not global one."""
++    domain = app.env.get_domain('py')
++    domain.note_object('module.Class.attr', 'attribute', 'module.Class.attr')
++    domain.note_object('attr', 'data', 'attr')
++
++    node = pending_xref(
++        '', reftarget='attr', refdomain='py', reftype='attr',
++        **{'py:module': 'module', 'py:class': 'Class'})
++    contnode = nodes.Text('attr')
++
++    resolved = domain.resolve_xref(
++        app.env, 'index', app.builder, 'attr', 'attr', node, contnode)
++
++    assert resolved is not None
++    assert resolved.get('refuri') == '#module.Class.attr'
++    assert resolved.get('reftitle') == 'module.Class.attr'
++
++
+ def test_get_full_qualified_name():
+     env = Mock(domaindata={})
+     domain = PythonDomain(env)

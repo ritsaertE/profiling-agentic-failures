@@ -1,0 +1,76 @@
+The current repository contents are not acceptable as-is: `django/db/models/base.py` still contains the old `_save_parents` implementation, and no regression test for the reported parent-PK reset bug is present. The final unified diff must apply the following corrections.
+
+1. In `Model.save_base()`, pass `force_insert` into `_save_parents()`:
+
+```python
+            if not raw:
+                parent_inserted = self._save_parents(
+                    cls, using, update_fields, force_insert
+                )
+            updated = self._save_table(
+                raw, cls, force_insert or parent_inserted,
+                force_update, using, update_fields,
+            )
+```
+
+Keep the existing `force_insert or parent_inserted` expression for the child save: it ensures the child is force-inserted when a parent was inserted or when the caller requested `force_insert`.
+
+2. Change `_save_parents()` to accept optional `force_insert`, sync the parent PK only for adding instances, propagate `force_insert` recursively, and combine it with `parent_inserted`:
+
+```python
+    def _save_parents(self, cls, using, update_fields, force_insert=False):
+        """Save all the parents of cls using values from self."""
+        meta = cls._meta
+        inserted = False
+        for parent, field in meta.parents.items():
+            # Make sure the link fields are synced between parent and self.
+            if (field and self._state.adding and
+                    getattr(self, parent._meta.pk.attname) is None and
+                    getattr(self, field.attname) is not None):
+                setattr(self, parent._meta.pk.attname, getattr(self, field.attname))
+            parent_inserted = self._save_parents(
+                cls=parent, using=using, update_fields=update_fields,
+                force_insert=force_insert,
+            )
+            updated = self._save_table(
+                cls=parent, using=using, update_fields=update_fields,
+                force_insert=force_insert or parent_inserted,
+            )
+            if not updated:
+                inserted = True
+            # Set the parent's PK value to self.
+            if field:
+                setattr(self, field.attname, self._get_pk_val(parent._meta))
+                if field.is_cached(self):
+                    field.delete_cached_value(self)
+        return inserted
+```
+
+The `self._state.adding` guard is essential: it preserves syncing for newly added children while preventing an existing child whose parent PK was reset to `None` from copying its stale pointer value back into the parent PK. Keep `inserted = False` before the loop and `return inserted` after it; otherwise a model with no parents would raise `UnboundLocalError`. All recursive calls and the `save_base()` call must use the new signature.
+
+3. Add a regression test using valid existing `Restaurant`/`Place` fields. Setting `restaurant.id` resets the parent `Place` primary key while leaving the child pointer stale, which is the reported failure mode:
+
+```python
+    def test_reset_parent_primary_key(self):
+        restaurant = Restaurant.objects.create(
+            name="First Restaurant",
+            address="123 Example St",
+            serves_hot_dogs=True,
+        )
+        old_pk = restaurant.pk
+        restaurant.id = None
+        restaurant.name = "Second Restaurant"
+        restaurant.save()
+
+        self.assertNotEqual(restaurant.pk, old_pk)
+        self.assertEqual(
+            Restaurant.objects.get(pk=old_pk).name,
+            "First Restaurant",
+        )
+        self.assertEqual(
+            Restaurant.objects.get(pk=restaurant.pk).name,
+            "Second Restaurant",
+        )
+```
+
+This uses existing model fields (`name`, `address`, `serves_hot_dogs`, and inherited `id`) and fails under the unpatched behavior because the original parent row is updated instead of a new row being inserted. No name errors or unbound variables are introduced by these changes; the only signature change is the private `_save_parents()` method gaining `force_insert=False`, and all call sites must be updated as above.

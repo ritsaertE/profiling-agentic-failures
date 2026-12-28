@@ -1,0 +1,130 @@
+The bug is in the lookup ordering in `PythonDomain.find_obj()`, not in the actual target-generation code. `resolve_xref()` merely derives the search mode from the `refspecific` flag and delegates to `find_obj()`.
+
+How the xrefs are produced
+---------------------------
+
+* `PyXrefMixin.make_xref()` always sets `refspecific=True` and copies the current `py:module` and `py:class` context into the `pending_xref`. This is used by Python doc fields, including the `var`/`ivar`/`cvar` field (`PyTypedField(..., rolename='obj')`). Thus an `:ivar: limit:` field creates a generic `py:obj` xref with `refspecific=True`, `py:module=<module>`, and `py:class=<class>`.
+* `PyXrefRole.process_link()` always stores `py:module` and `py:class`, but only sets `refspecific=True` when the target begins with `.`. Ordinary `:attr:\`limit\`` references therefore use exact mode (`searchmode == 0`).
+* `resolve_xref()` calls `find_obj(..., searchmode=1 if node.hasattr('refspecific') else 0)`. For `type == 'obj'`, `objtypes_for_role('obj')` contains every Python object type (function, data, class, method, attribute, module, etc.), so generic `obj` references do not narrow the search at all.
+
+The responsible branches
+------------------------
+
+1. `searchmode == 1` (doc-field / refspecific lookups)
+
+After checking `modname + '.' + classname + '.' + name`, the code falls through to:
+
+```python
+if not newname:
+    if modname and modname + '.' + name in self.objects and ...:
+        newname = modname + '.' + name
+    elif name in self.objects and ...:
+        newname = name
+    else:
+        searchname = '.' + name
+        matches = [(oname, self.objects[oname]) for oname in self.objects
+                   if oname.endswith(searchname) and ...]
+```
+
+Problems:
+
+* There is no check of `classname + '.' + name` before `modname + '.' + name`, `name`, or the fuzzy suffix branch. If an object is recorded as `Class.limit` (e.g. no module prefix, or a class-rendered object) and a bare/module-level `limit` exists, the bare/module object wins before the in-context object is ever considered.
+* If no `module.Class.limit` exists, the module-level branch returns `module.limit`, even though that is not the current class’s attribute.
+* If neither module nor bare name exists, the suffix branch matches any object ending in `.limit`, including attributes of unrelated classes and packages. `resolve_xref()` then, if several matches exist, only emits “more than one target found” and takes `matches[0]`; dictionary insertion order decides the arbitrary link.
+
+2. `searchmode == 0` (ordinary roles and non-refspecific xrefs)
+
+The exact branch has this ordering:
+
+```python
+if name in self.objects:
+    newname = name
+elif type == 'mod':
+    return []
+elif classname and classname + '.' + name in self.objects:
+    newname = classname + '.' + name
+elif modname and modname + '.' + name in self.objects:
+    newname = modname + '.' + name
+elif modname and classname and \
+        modname + '.' + classname + '.' + name in self.objects:
+    newname = modname + '.' + classname + '.' + name
+```
+
+This is the clearest wrong-priority branch. Given both `pkg.limit` and `pkg.Foo.limit`, an `:attr:\`limit\`` reference made while documenting `Foo` checks, in order:
+
+1. bare `limit`,
+2. `Foo.limit` (not `pkg.Foo.limit`),
+3. `pkg.limit` — and returns the module/global object,
+4. only then `pkg.Foo.limit`.
+
+So the fully qualified in-context object is deliberately checked last. The note says object type is not considered in this mode, so even a `py:data` module variable can beat the local `py:attribute`.
+
+3. `resolve_xref()` fallbacks
+
+`resolve_xref()` has an additional `attr` → `meth` fallback for properties. Combined with the fuzzy lookup, this can also attach an attribute reference to an unrelated method/property of the same final name. It also picks `matches[0]` after ambiguity instead of preferring context or declining the fuzzy match.
+
+Minimal behavior-preserving fix
+-------------------------------
+
+The lookup must be context-first in both modes. The candidate order should be:
+
+1. `modname + '.' + classname + '.' + name`
+2. `classname + '.' + name` when a class context exists
+3. `modname + '.' + name` when a module context exists
+4. bare `name`
+5. suffix/fuzzy matching only as a last resort
+
+In `searchmode == 1`, the existing `objtype in objtypes` test should be applied to every contextual candidate. This preserves role filtering and also works for generic `obj` because `objtypes_for_role('obj')` includes all object types.
+
+In `searchmode == 0`, the fully qualified `modname + '.' + classname + '.' + name` check must be moved ahead of `modname + '.' + name`, `classname + '.' + name`, and bare `name`. The special `type == 'mod'` exact-only rule can be retained, but it must not allow a module/global candidate to preempt the current class candidate for non-module roles.
+
+The suffix fallback should additionally be constrained when a class/module context is present: an unqualified short name such as `limit` must not be allowed to fuzzy-match `some.other.Class.limit`. If a qualified target such as `NestedChild.subchild` needs fuzzy lookup, restrict it first to descendants of the current `module.class` / `class` context. This is the part that prevents an unresolved `:ivar: limit:` field from being linked to an unrelated class or package at all, rather than merely preferring the local object when one exists. The existing ambiguity warning can remain, but an arbitrary cross-context first match should not be accepted as a valid resolution.
+
+Concrete regression scenarios
+-----------------------------
+
+Scenario A — exact `:attr:` lookup with both module and class objects:
+
+```rst
+.. py:module:: pkg
+
+.. py:data:: limit
+   A module-level limit.
+
+.. py:class:: Foo
+   .. py:attribute:: limit
+      The attribute limit.
+
+   See :attr:`limit`.
+```
+
+Objects recorded include `pkg.limit` (`data`) and `pkg.Foo.limit` (`attribute`). The reference inside `Foo` currently resolves to `pkg.limit` because the `modname + '.' + name` branch precedes the final `modname + '.' + classname + '.' + name` branch. After the fix it must resolve to `pkg.Foo.limit`.
+
+Scenario B — generic `obj`/doc-field lookup without a module-prefixed class object:
+
+```rst
+.. py:data:: limit
+
+.. py:class:: Foo
+   .. py:attribute:: limit
+
+   :ivar limit: local limit
+```
+
+Here the object entries can be `limit` and `Foo.limit`, with no `py:module` context. `:ivar limit:` generates an `obj` xref with `refspecific=True` and `py:class='Foo'`. `searchmode == 1` currently checks bare `limit` before any class-only candidate, so it links to the global `limit`. Adding the `classname + '.' + name` candidate before the module/bare checks makes it resolve to `Foo.limit`. This is the required generic-`obj` case: all object types remain allowed, but the in-context one wins.
+
+Scenario C — unrelated classes/packages:
+
+```rst
+.. py:module:: pkg.a
+.. py:class:: Foo
+   :ivar limit: local documentation, but no separately indexed attribute
+
+.. py:module:: pkg.b
+.. py:class:: Bar
+   .. py:attribute:: limit
+```
+
+For the `:ivar: limit:` field in `pkg.a.Foo`, the only object whose name ends in `.limit` may be `pkg.b.Bar.limit`. The current fuzzy suffix branch finds it and links across packages. With context-restricted / guarded fuzzy matching, the field remains unresolved rather than linking to the unrelated `Bar.limit`.
+
+In short, the exact defect is the fallback ordering after the first contextual lookup: `module + name`, bare `name`, and unrestricted `.name` suffix matching are tried before the class-qualified candidate (in `searchmode == 1`) or before the fully qualified module+class candidate (in `searchmode == 0`). Fixing the candidate priority, applying the existing role/object-type filter consistently, and preventing cross-context suffix matches for unqualified names resolves the wrong links while preserving normal contextual resolution.

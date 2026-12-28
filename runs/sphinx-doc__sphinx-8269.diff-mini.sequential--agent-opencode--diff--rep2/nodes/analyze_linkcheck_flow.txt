@@ -1,0 +1,60 @@
+Root cause
+
+The defect is in `CheckExternalLinksBuilder.check_thread()` -> `check_uri()` in `sphinx/builders/linkcheck.py`.
+
+When `#anchor` is present and `linkcheck_anchors` is True, the code takes this branch:
+
+    response = requests.get(req_url, stream=True, config=self.app.config,
+                            auth=auth_info, **kwargs)
+    found = check_anchor(response, unquote(anchor))
+
+    if not found:
+        raise Exception(__("Anchor '%s' not found") % anchor)
+
+It never calls `response.raise_for_status()`. Therefore an HTTP 404/500 response is treated as an ordinary HTML body. `check_anchor()` does not find the anchor in the error page, returns False, and the code raises a plain `Exception("Anchor '...' not found")`.
+
+That plain exception bypasses the `except HTTPError` handler and reaches the generic `except Exception` handler. Since it is not an SSL error, it returns `'broken', str(err), 0`, producing the misleading “Anchor '...' not found” message. When `linkcheck_anchors` is False, the HEAD/GET branch already calls `raise_for_status()`, so the real HTTP error is reported.
+
+Exact required source change
+
+Add `response.raise_for_status()` immediately after the GET in the anchor-check branch, before `check_anchor()`:
+
+    if anchor and self.app.config.linkcheck_anchors:
+        # Read the whole document and see if #anchor exists
+        response = requests.get(req_url, stream=True, config=self.app.config,
+                                auth=auth_info, **kwargs)
+        response.raise_for_status()
+        found = check_anchor(response, unquote(anchor))
+
+        if not found:
+            raise Exception(__("Anchor '%s' not found") % anchor)
+
+This call must remain inside the existing outer `try:` block so the existing `except HTTPError` handler can process it.
+
+Required preserved behavior
+
+- The outer `except HTTPError as err` handler must remain unchanged:
+  - HTTP 401 -> `'working', ' - unauthorized', 0`
+  - HTTP 503 -> `'ignored', str(err), 0`
+  - all other HTTP errors -> `'broken', str(err), 0`
+- The generic `except Exception as err` handler must remain unchanged so SSL errors are ignored and other failures are reported as broken.
+- For a successful 2xx response, `check_anchor()` must still be called as before. If the response succeeds but the anchor is genuinely missing, the existing plain `Exception("Anchor '...' not found")` path should still report that message.
+- The HEAD-then-GET fallback branch for links without checked anchors (or when `linkcheck_anchors` is False) must remain unchanged: HEAD calls `raise_for_status()`, HTTPError triggers a GET retry, and the retry also calls `raise_for_status()`.
+- Redirect handling based on `response.url` and `response.history` remains after the success path.
+
+Test integration approach
+
+Existing tests in `tests/test_build_linkcheck.py` already provide the needed patterns:
+
+- `@pytest.mark.sphinx('linkcheck', testroot='linkcheck', freshenv=True)` builds the linkcheck fixture without real network if requests are mocked.
+- `test_auth` and `test_linkcheck_request_headers` use:
+
+      mock_req = mock.MagicMock()
+      with mock.patch.multiple('requests', get=mock_req, head=mock_req):
+          app.builder.build_all()
+
+  This patches the request functions used by the linkcheck builder.
+- `test_defaults`/`test_defaults_json` inspect `output.txt` and `output.json` rows by URI.
+- `test_anchors_ignored` shows using `confoverrides={'linkcheck_ignore': [...]}` to isolate specific links.
+
+A network-free regression test can configure the mocked GET to return a MagicMock response whose `status_code` is 404 and whose `raise_for_status()` raises `requests.exceptions.HTTPError` with `response=` set to that same mock. The fixture has `linkcheck_anchors = True`, so an anchored URL such as `https://www.google.com/#top` exercises the buggy branch. After `app.builder.build_all()`, assert that `output.txt`/`output.json` contains the HTTP error (for example, `404 Client Error`) for the anchored URL and does not contain `Anchor '...' not found`. Unrelated URLs can be ignored via `linkcheck_ignore`, or the test can select the relevant row by URI from `output.json`.

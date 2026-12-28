@@ -1,0 +1,56 @@
+Root cause
+----------
+In `CheckExternalLinksBuilder.check_thread()` -> `check_uri()`, the anchor-checking branch is:
+
+    if anchor and self.app.config.linkcheck_anchors:
+        response = requests.get(req_url, stream=True, ...)
+        found = check_anchor(response, unquote(anchor))
+        if not found:
+            raise Exception(__("Anchor '%s' not found") % anchor)
+
+`requests.get()` does not raise for HTTP error statuses, and `check_anchor()` only parses the response body. For a 404/500 response, the error page normally does not contain the requested anchor, so `check_anchor()` returns `False` and the code raises a generic `Exception("Anchor '...' not found")`. The outer generic `except Exception` handler then reports that as the broken-link reason. The actual HTTP status is never converted into an `HTTPError`, so it is masked.
+
+Required source change
+----------------------
+Call `raise_for_status()` on the response returned by the anchor-branch GET, immediately before `check_anchor()` consumes the body:
+
+    if anchor and self.app.config.linkcheck_anchors:
+        # Read the whole document and see if #anchor exists
+        response = requests.get(req_url, stream=True, config=self.app.config,
+                                auth=auth_info, **kwargs)
+        response.raise_for_status()
+        found = check_anchor(response, unquote(anchor))
+
+        if not found:
+            raise Exception(__("Anchor '%s' not found") % anchor)
+
+This location matters because it must be inside the existing outer `try`, so an HTTP error raises `HTTPError` and reaches the existing `except HTTPError as err` handler instead of the generic `except Exception`. `check_anchor()` itself should not perform status validation.
+
+Handlers and behavior that must remain unchanged
+-----------------------------------------------
+- The outer `except HTTPError as err` block must remain unchanged:
+  - 401 -> `('working', ' - unauthorized', 0)`
+  - 503 -> `('ignored', str(err), 0)`
+  - all other HTTP errors -> `('broken', str(err), 0)`
+- The subsequent `except Exception as err` block must remain unchanged, including `is_ssl_error(err)` handling and reporting other exceptions as broken. This still handles a genuine missing anchor on a successful response.
+- On a successful status and found anchor, execution must continue to the existing `response.url`/`req_url` comparison and redirect handling, including appending `#anchor` to the redirected URL and using `response.history[-1].status_code`.
+- The non-anchor path must remain exactly as-is: try `HEAD` with `response.raise_for_status()`, retry with streaming `GET` on `HTTPError`, and call `response.raise_for_status()` on the GET. Links with `linkcheck_anchors=False`, ignored anchors, or no anchor continue through this HEAD path.
+- A successful 2xx anchor response without the anchor must still produce `Anchor '...' not found`.
+
+Test integration approach
+-------------------------
+Existing network-free tests in `tests/test_build_linkcheck.py` patch the requests module with:
+
+    mock_req = mock.MagicMock()
+    mock_req.return_value = 'fake-response'
+    with mock.patch.multiple('requests', get=mock_req, head=mock_req):
+        app.builder.build_all()
+
+This pattern is used by `test_auth` and `test_linkcheck_request_headers` and is suitable for a regression test, but a new test must return configured response objects rather than bare strings because the anchor branch will now call `response.raise_for_status()`.
+
+A regression test can:
+- Use `@pytest.mark.sphinx('linkcheck', testroot='linkcheck', freshenv=True)` with `linkcheck_anchors=True`.
+- Patch both `requests.get` and `requests.head` so no network access occurs.
+- Dispatch by URL and, for an existing anchor URI such as `http://www.sphinx-doc.org/en/1.7/intro.html#does-not-exist`, return a response mock whose `raise_for_status` raises `requests.exceptions.HTTPError` with `err.response.status_code` set to 404 or 500. No `iter_content` body is needed because the status check occurs first. Other mocked responses should have `raise_for_status` succeed and provide `url`, `history`, and, where needed, `iter_content`.
+- After `app.builder.build_all()`, assert that `output.txt` and/or the corresponding `output.json` row reports the HTTP error (for example `404 Client Error`/`500 Server Error`) rather than `Anchor '...' not found`.
+- The existing `test_defaults`/`test_defaults_json` checks for genuine missing anchors remain valid for successful HTTP responses; the new test specifically covers HTTP error responses in the anchor-checking branch.

@@ -1,0 +1,86 @@
+File to change
+-------------
+
+Only sphinx/writers/latex.py is required. The relevant logic is in LaTeXTranslator.visit_literal(), in the highlighted inline-code branch guarded by:
+
+    if 'code' not in node['classes'] or not lang:
+        ...
+
+No change is needed in sphinx/roles.py, sphinx/transforms/post_transforms/code.py, or sphinx/highlighting.py.
+
+Root cause
+----------
+
+The role implementation in sphinx/roles.py (code_role) creates a normal nodes.literal with classes such as "code", "highlight", and the language name. It does not add any whitespace. The post-transform code only handles literal_block nodes, so it is not involved.
+
+In LaTeXTranslator.visit_literal(), the highlighted branch calls:
+
+    hlcode = self.highlighter.highlight_block(node.astext(), lang, ...)
+
+sphinx/highlighting.py delegates this to Pygments' LatexFormatter. The formatter returns a verbatim-wrapped string of the shape:
+
+    \begin{Verbatim}[commandchars=\\\{\}]
+    <tokens>
+    \end{Verbatim}
+
+The writer then does:
+
+    hlcode = hlcode.replace(
+        r'\begin{Verbatim}[commandchars=\\\{\}]',
+        r'\sphinxcode{\sphinxupquote{')
+    hlcode = hlcode.rstrip()[:-14]  # strip \end{Verbatim}
+    self.body.append(hlcode)
+    self.body.append('}}')
+
+The replacement of the opening marker leaves the formatter-generated newline immediately after \sphinxupquote{. The trailer handling removes \end{Verbatim} and the final newline after it, but leaves the newline immediately before \end{Verbatim}. The result is therefore:
+
+    \sphinxcode{\sphinxupquote{
+    <tokens>
+    }}
+
+In ordinary LaTeX a bare newline is a space, so both newlines render as unwanted leading/trailing spaces. This is not a lexer or role-whitespace problem; it is introduced entirely by the marker replacement and the trailer slicing in visit_literal().
+
+Minimal fix
+-----------
+
+Suppress only the formatter-generated wrapper newlines in the highlighted inline-code branch. One minimal change matching the markup in the report is to make the generated newline after the opening macro a TeX comment, and likewise convert the generated newline immediately before the closing Verbatim marker into a commented newline:
+
+    hlcode = hlcode.replace(
+        r'\begin{Verbatim}[commandchars=\\\{\}]',
+        r'\sphinxcode{\sphinxupquote{%', 1)
+    hlcode = hlcode.replace(
+        '\n' + r'\end{Verbatim}',
+        '%\n' + r'\end{Verbatim}', 1)
+    hlcode = hlcode.rstrip()[:-14]  # strip \end{Verbatim}
+    self.body.append(hlcode)
+    self.body.append('}}')
+
+This yields:
+
+    \sphinxcode{\sphinxupquote{%
+    <PYG tokens>%
+    }}
+
+The '%' characters comment only the wrapper line breaks, not the code. Any newlines or spaces that are actually part of the source text remain before/after the generated wrapper newlines and are not deliberately stripped. In particular, avoid calling .strip() on node.astext() or on the entire highlighted content, since that would remove intentional user whitespace.
+
+An equivalent alternative, closer to what Pygments' nowrap mode would produce, is to remove exactly the formatter-generated newlines rather than commenting them:
+
+    hlcode = hlcode.replace(
+        r'\begin{Verbatim}[commandchars=\\\{\}]' + '\n',
+        r'\sphinxcode{\sphinxupquote{', 1)
+    hlcode = hlcode.replace(
+        '\n' + r'\end{Verbatim}',
+        r'\end{Verbatim}', 1)
+    hlcode = hlcode.rstrip()[:-14]  # strip \end{Verbatim}
+
+That emits no boundary newlines at all. Either variant leaves internal newlines and spaces from the source untouched.
+
+Regression scope and risks
+--------------------------
+
+- Only the highlighted inline literal path should change: the branch where 'code' is in node['classes'] and lang is non-empty. Plain literals, kbd literals, title literals, desc_inline, and especially visit_literal_block() must remain unchanged.
+- Block code rendering is unaffected because it goes through visit_literal_block() and uses sphinxVerbatim/sphinxVerbatimintable, not this branch.
+- tests/test_build_latex.py::test_latex_code_role currently asserts the old boundary-newline output and must be updated to assert the suppressed output. It is the primary regression test for this bug.
+- Do not use a blanket .strip() or remove all newlines; either would alter intentional whitespace or internal line handling in highlighted inline code.
+- The fix relies on the existing Pygments LatexFormatter wrapper format, which the writer already assumes. If Pygments gains LaTeX nowrap support (the TODO references pygments/pygments#1343), this workaround can be replaced by requesting nowrap directly and then wrapping the result.
+- With the '%' variant, ensure the closing '}}' remains on the next line after the '%' comment; putting it on the same line would comment out the group closers. The explicit newline-removal variant avoids that particular risk.

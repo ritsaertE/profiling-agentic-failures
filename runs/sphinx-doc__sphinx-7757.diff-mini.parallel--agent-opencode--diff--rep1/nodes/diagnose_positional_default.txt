@@ -1,0 +1,40 @@
+The defect is in sphinx/util/inspect.py:signature_from_str(), not in _parse_arglist().
+
+How the example is converted:
+
+1. signature_from_str("(a, b=0, /, c=1)") parses a Python function definition and receives:
+   - args.posonlyargs = [a, b]
+   - args.args = [c]
+   - args.defaults = [0, 1]
+
+   In Python's AST, args.defaults is not scoped only to args.args. It corresponds to the trailing portion of the combined positional parameter list posonlyargs + args.
+
+2. The current posonlyargs loop creates every POSITIONAL_ONLY Parameter with only arg.name and annotation:
+   Parameter(arg.arg, Parameter.POSITIONAL_ONLY, annotation=annotation)
+   It never assigns a default. Therefore b is created with Parameter.empty as its default.
+
+3. The args.args loop later tries to assign defaults using len(args.args) and args.defaults:
+   len(args.args) - i <= len(args.defaults)
+   default = ast_unparse(args.defaults[-len(args.args) + i])
+
+   This is also misaligned because it ignores the positional-only parameters when indexing the shared defaults list. In this specific example, c happens to receive defaults[-1] == 1 correctly, but b's default 0 is already lost.
+
+4. _parse_arglist() receives the resulting Signature. Its parameter-kind and separator logic is correct: it inserts "/" when moving from POSITIONAL_ONLY to another kind. Its default rendering is also correct: it emits desc_sig_operator "=" and an inline node with classes=["default_value"] only when param.default is not Parameter.empty. Because b's default is Parameter.empty, b is rendered as just "b", producing "foo(a, b, /, c=1)" instead of "foo(a, b=0, /, c=1)".
+
+Minimal correction:
+
+Treat posonlyargs and args as one combined positional parameter sequence and align args.defaults against the end of that combined sequence. Conceptually:
+
+- posargs = list(args.posonlyargs) + list(args.args)
+- default_start = len(posargs) - len(args.defaults)
+- for each positional parameter at index i:
+  - if i >= default_start, use ast_unparse(args.defaults[i - default_start]) as its default;
+  - otherwise use Parameter.empty;
+  - use POSITIONAL_ONLY for parameters from posonlyargs and POSITIONAL_OR_KEYWORD for parameters from args;
+  - preserve the existing annotation handling.
+
+This fixes the missing positional-only default and also prevents misalignment for positional-or-keyword parameters when some positional-only parameters have defaults.
+
+Best existing test location:
+
+Add a case to tests/test_domain_py.py::test_pyfunction_signature_full_py38. That test is already skipped on Python < 3.8 and specifically covers positional-only separators. For ".. py:function:: hello(a, b=0, /, c=1)", assert that b's desc_parameter contains [desc_sig_name, "b"], [desc_sig_operator, "="], [nodes.inline, "0"], while the "/" separator and c=1 remain intact.

@@ -1,0 +1,104 @@
+Diagnosis
+
+The whitespace defects occur in two related code paths:
+
+1. django.db.backends.ddl_references.Columns.__str__
+
+Current behavior is:
+
+    return self.quote_name(column) + self.col_suffixes[idx]
+
+When the suffix is non-empty, such as 'DESC', it is concatenated directly to the quoted column. That produces:
+
+    "name"DESC
+
+The suffix must be separated by exactly one space. An empty suffix string must not add a space at all. Also, a missing suffix (IndexError because col_suffixes is shorter than columns) must behave the same as an empty suffix.
+
+2. django.db.backends.ddl_references.IndexColumns.__str__
+
+IndexColumns overrides Columns.__str__. It first unconditionally adds the opclass:
+
+    col = '{} {}'.format(self.quote_name(column), self.opclasses[idx])
+
+It then assumes that if self.col_suffixes[idx] exists, it should also append a space plus that value:
+
+    col = '{} {}'.format(col, self.col_suffixes[idx])
+
+Index.create_sql passes col_suffixes for every indexed field, using '' for ascending order and 'DESC' for descending order. Therefore, for ascending order, the suffix lookup succeeds and returns ''. The try/except catches only IndexError, not an empty value, so the result becomes:
+
+    "name" text_pattern_ops 
+
+with a trailing space. The empty string is falsy; formatting decisions must check its truthiness, not merely whether an element exists at that index.
+
+The correct token order must remain:
+
+    quoted column, optional opclass, optional suffix/order
+
+For example, DESC remains after the opclass; it must not be moved before it.
+
+Minimal robust formatting
+
+For Columns, obtain the suffix by index, defaulting to '' on IndexError, and append ' ' + suffix only when suffix is truthy. Conceptually:
+
+    col = self.quote_name(column)
+    try:
+        suffix = self.col_suffixes[idx]
+    except IndexError:
+        suffix = ''
+    if suffix:
+        col = '{} {}'.format(col, suffix)
+    return col
+
+For IndexColumns, the same conditional rule is needed for the suffix, and defensively for the opclass as well:
+
+    col = self.quote_name(column)
+    try:
+        opclass = self.opclasses[idx]
+    except IndexError:
+        opclass = ''
+    if opclass:
+        col = '{} {}'.format(col, opclass)
+    try:
+        suffix = self.col_suffixes[idx]
+    except IndexError:
+        suffix = ''
+    if suffix:
+        col = '{} {}'.format(col, suffix)
+    return col
+
+The required condition for the reported bugs is checking `if suffix`; checking `if opclass` as well makes the formatter robust against empty or absent opclasses without introducing extra spaces. Do not use stripping after joining, and do not rely on IndexError alone, because Index.create_sql supplies explicit empty strings.
+
+Expected fragments
+
+Using a quoted column such as `"name"`:
+
+(a) No opclasses, col_suffixes=['']:
+    `"name"`
+No trailing space. For descending order with col_suffixes=['DESC'], the result must be:
+    `"name" DESC`
+
+(b) Opclasses with col_suffixes=['']:
+    `"name" text_pattern_ops`
+Exactly one space between the column and opclass, and no trailing space after the opclass.
+
+(c) Opclasses with a non-empty DESC suffix:
+    `"name" text_pattern_ops DESC`
+Exactly one space between each present token.
+
+(d) Multiple columns:
+For Columns with suffixes ['', 'DESC']:
+    `"first", "second" DESC`
+
+For IndexColumns with opclasses and mixed suffixes, for example opclasses ['text_pattern_ops', 'varchar_pattern_ops'] and col_suffixes ['', 'DESC']:
+    `"first" text_pattern_ops, "second" varchar_pattern_ops DESC`
+
+The comma-space separator is supplied by ', '.join(...); individual column fragments must not carry trailing spaces before that separator.
+
+Test placement
+
+Focused unit tests belong in tests/backends/test_ddl_references.py. Import IndexColumns alongside the existing Column classes. Add assertions to Columns-related tests for empty versus non-empty col_suffixes, including the no-opclass DESC spacing case and multiple columns. Add an IndexColumns test class near ColumnsTests covering:
+- empty suffix with an opclass, asserting no trailing space;
+- DESC suffix with an opclass, asserting `column opclass DESC`;
+- multiple columns with mixed empty/DESC suffixes, asserting correct comma-space separation.
+
+These tests exercise the formatter directly; higher-level index SQL tests may also cover Index.create_sql integration, but the focused regression tests for the spacing logic belong in tests/backends/test_ddl_references.py.

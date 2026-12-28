@@ -1,0 +1,156 @@
+=== CURRENT CONTENTS OF django/db/models/enums.py ===
+import enum
+
+from django.utils.functional import Promise
+
+__all__ = ['Choices', 'IntegerChoices', 'TextChoices']
+
+
+class ChoicesMeta(enum.EnumMeta):
+    """A metaclass for creating a enum choices."""
+
+    def __new__(metacls, classname, bases, classdict):
+        labels = []
+        for key in classdict._member_names:
+            value = classdict[key]
+            if (
+                isinstance(value, (list, tuple)) and
+                len(value) > 1 and
+                isinstance(value[-1], (Promise, str))
+            ):
+                *value, label = value
+                value = tuple(value)
+            else:
+                label = key.replace('_', ' ').title()
+            labels.append(label)
+            # Use dict.__setitem__() to suppress defenses against double
+            # assignment in enum's classdict.
+            dict.__setitem__(classdict, key, value)
+        cls = super().__new__(metacls, classname, bases, classdict)
+        cls._value2label_map_ = dict(zip(cls._value2member_map_, labels))
+        # Add a label property to instances of enum which uses the enum member
+        # that is passed in as "self" as the value to use when looking up the
+        # label in the choices.
+        cls.label = property(lambda self: cls._value2label_map_.get(self.value))
+        return enum.unique(cls)
+
+    def __contains__(cls, member):
+        if not isinstance(member, enum.Enum):
+            # Allow non-enums to match against member values.
+            return any(x.value == member for x in cls)
+        return super().__contains__(member)
+
+    @property
+    def names(cls):
+        empty = ['__empty__'] if hasattr(cls, '__empty__') else []
+        return empty + [member.name for member in cls]
+
+    @property
+    def choices(cls):
+        empty = [(None, cls.__empty__)] if hasattr(cls, '__empty__') else []
+        return empty + [(member.value, member.label) for member in cls]
+
+    @property
+    def labels(cls):
+        return [label for _, label in cls.choices]
+
+    @property
+    def values(cls):
+        return [value for value, _ in cls.choices]
+
+
+class Choices(enum.Enum, metaclass=ChoicesMeta):
+    """Class for creating enumerated choices."""
+
+    def __str__(self):
+        """
+        Use value when cast to str, so that Choices set as model instance
+        attributes are rendered as expected in templates and similar contexts.
+        """
+        return str(self.value)
+
+
+class IntegerChoices(int, Choices):
+    """Class for creating enumerated integer choices."""
+    pass
+
+
+class TextChoices(str, Choices):
+    """Class for creating enumerated string choices."""
+
+    def _generate_next_value_(name, start, count, last_values):
+        return name
+
+=== END OF django/db/models/enums.py ===
+
+=== OUTPUT OF UPSTREAM NODE analyze_choices_template_behavior ===
+Template resolution confirms the hook: in Variable._resolve_lookup(), when a resolved object is callable, it checks
+
+    getattr(current, 'do_not_call_in_templates', False)
+
+and skips calling the object when that attribute is true. Therefore, an enum class such as YearInSchool is currently called with no arguments because EnumMeta.__call__ is callable, which fails for value-based enum construction. Setting do_not_call_in_templates on the enum class prevents the call and allows normal attribute lookup such as YearInSchool.FRESHMAN.
+
+Safe implementation guidance:
+
+Do not declare do_not_call_in_templates in the Choices class body. In an enum class body, an ordinary non-descriptor attribute can be interpreted as an enum member. Instead, assign it after the enum class is created, inside ChoicesMeta.__new__:
+
+    cls = super().__new__(metacls, classname, bases, classdict)
+    ...
+    cls.do_not_call_in_templates = True
+    return enum.unique(cls)
+
+This is safe because:
+- The assignment occurs after enum member collection, so it does not create a member.
+- ChoicesMeta.__new__ runs for Choices-based subclasses, including TextChoices, IntegerChoices, and functional API classes such as TextChoices('Medal', ...).
+- The attribute is inherited by all Choices-based enum classes and is visible to template getattr().
+- Existing label and value processing remains unchanged.
+
+Regression-test design:
+
+Add template-based tests to tests/model_enums/tests.py. Test both enum kinds and ensure the attribute is present and is not an enum member:
+
+    from django.template import Context, Template
+    from types import SimpleNamespace
+
+    def test_choices_do_not_call_in_templates(self):
+        for enum_cls in (YearInSchool, Suit):
+            with self.subTest(enum_cls=enum_cls):
+                self.assertIs(enum_cls.do_not_call_in_templates, True)
+                self.assertNotIn('do_not_call_in_templates', enum_cls.__members__)
+
+    def test_textchoices_in_template(self):
+        template = Template(
+            "{% if student.year_in_school == YearInSchool.FRESHMAN %}"
+            "yes{% else %}no{% endif %}"
+        )
+        rendered = template.render(Context({
+            'student': SimpleNamespace(year_in_school=YearInSchool.FRESHMAN),
+            'YearInSchool': YearInSchool,
+        }))
+        self.assertEqual(rendered, 'yes')
+
+    def test_integerchoices_in_template(self):
+        template = Template(
+            "{% if student.suit == Suit.HEART %}"
+            "yes{% else %}no{% endif %}"
+        )
+        rendered = template.render(Context({
+            'student': SimpleNamespace(suit=Suit.HEART),
+            'Suit': Suit,
+        }))
+        self.assertEqual(rendered, 'yes')
+
+These tests fail before the fix because resolving YearInSchool or Suit attempts to call the enum class, yielding the invalid value and a false comparison. They pass after setting do_not_call_in_templates on the class after creation.
+=== END OF analyze_choices_template_behavior ===
+
+YOUR INSTRUCTION:
+Modify django/db/models/enums.py so classes created through ChoicesMeta are not invoked by Django's template variable resolver. Add do_not_call_in_templates = True as a class attribute on ChoicesMeta itself (inside the ChoicesMeta class definition), so it is found for Choices, IntegerChoices, TextChoices, and user-defined subclasses without becoming an Enum member. Do not place this assignment in an Enum class body and do not alter unrelated behavior.
+
+OUTPUT CONTRACT: output your changes as a unified diff against the repository root, with a header for EVERY file you modify or create:
+--- a/<repo/relative/path>
++++ b/<repo/relative/path>
+@@ -<old line>,<old count> +<new line>,<new count> @@
+ <unchanged context line>
+-<removed line>
++<added line>
+Copy context and removed lines exactly from the current contents above, indentation included, with 3 unchanged context lines around each change. Hunks are located by those lines, so line numbers may be approximate. For a new file, use --- /dev/null. Do not output whole files. You may add brief analysis text outside the diff.

@@ -1,0 +1,234 @@
+diff --git a/sphinx/builders/linkcheck.py b/sphinx/builders/linkcheck.py
+index dd5317087..55c782647 100644
+--- a/sphinx/builders/linkcheck.py
++++ b/sphinx/builders/linkcheck.py
+@@ -9,6 +9,7 @@
+ """
+ 
+ import json
++import posixpath
+ import queue
+ import re
+ import socket
+@@ -92,6 +93,7 @@ class CheckExternalLinksBuilder(Builder):
+         self.good = set()       # type: Set[str]
+         self.broken = {}        # type: Dict[str, str]
+         self.redirected = {}    # type: Dict[str, Tuple[str, int]]
++        self.anchors = {}       # type: Dict[str, Set[str]]
+         # set a timeout for non-responding servers
+         socket.setdefaulttimeout(5.0)
+         # create output file
+@@ -109,6 +111,181 @@ class CheckExternalLinksBuilder(Builder):
+             thread.start()
+             self.workers.append(thread)
+ 
++    def _get_anchor_ids(self, docname: str, doctree: Node = None) -> Set[str]:
++        """Return the set of anchor IDs in *doctree*, caching per docname."""
++        if docname in self.anchors:
++            return self.anchors[docname]
++
++        anchors = set()  # type: Set[str]
++        if doctree is None:
++            try:
++                doctree = self.env.get_doctree(docname)
++            except Exception:
++                doctree = None
++
++        if doctree is not None:
++            for node in doctree.traverse(nodes.Element):
++                anchors.update(node.get('ids', []))
++
++        try:
++            std = self.env.get_domain('std')
++            for label in std.data.get('labels', {}).values():
++                if label[0] == docname and label[1]:
++                    anchors.add(label[1])
++            for label in std.data.get('anonlabels', {}).values():
++                if label[0] == docname and label[1]:
++                    anchors.add(label[1])
++        except Exception:
++            pass
++
++        self.anchors[docname] = anchors
++        return anchors
++
++    def _resolve_local_path(self, raw_path: str, docname: str) -> Tuple[str, bool]:
++        """Resolve a local path relative to the current document or source root."""
++        trailing_slash = raw_path.endswith('/')
++        decoded = unquote(raw_path)
++        if decoded.startswith('/'):
++            resolved = decoded.lstrip('/')
++        else:
++            resolved = posixpath.join(posixpath.dirname(docname), decoded)
++
++        if resolved:
++            resolved = posixpath.normpath(resolved)
++            if resolved == '.':
++                resolved = ''
++        else:
++            resolved = ''
++
++        return resolved, trailing_slash
++
++    def _find_target_docname(self, rel_path: str, trailing_slash: bool) -> str:
++        """Find a document name corresponding to a normalized local path."""
++        candidates = []  # type: List[str]
++        if trailing_slash:
++            if rel_path:
++                candidates.append(posixpath.join(rel_path, 'index'))
++            else:
++                candidates.append('index')
++        elif rel_path:
++            candidates.append(rel_path)
++
++        expanded = []  # type: List[str]
++        for candidate in candidates:
++            candidate = candidate.strip('/')
++            if not candidate:
++                continue
++            expanded.append(candidate)
++            if candidate.endswith('.html'):
++                expanded.append(candidate[:-5])
++            elif candidate.endswith('.htm'):
++                expanded.append(candidate[:-4])
++            elif candidate.endswith('.rst'):
++                expanded.append(candidate[:-4])
++
++        checked = set()  # type: Set[str]
++        for candidate in expanded:
++            if candidate in checked:
++                continue
++            checked.add(candidate)
++            if candidate in self.env.found_docs:
++                return candidate
++
++        for candidate in expanded:
++            try:
++                filename = path.join(self.srcdir, *candidate.split('/'))
++                docname = self.env.path2doc(filename)
++            except Exception:
++                docname = None
++            if docname in self.env.found_docs:
++                return docname
++
++        return None
++
++    def _is_physical_target(self, raw_path: str, rel_path: str) -> bool:
++        """Check whether a local path exists in the source tree."""
++        decoded = unquote(raw_path)
++        candidates = []  # type: List[str]
++        if decoded.startswith('/'):
++            candidates.append(rel_path)
++        else:
++            if rel_path:
++                candidates.append(rel_path)
++            root_path = posixpath.normpath(decoded) if decoded else ''
++            if root_path == '.':
++                root_path = ''
++            candidates.append(root_path)
++
++        for candidate in candidates:
++            if candidate.startswith('../') or candidate == '..':
++                continue
++            if candidate:
++                filename = path.join(self.srcdir, *candidate.split('/'))
++            else:
++                filename = self.srcdir
++            if path.exists(filename):
++                return True
++
++        return False
++
++    def _is_generated_target(self, raw_path: str, rel_path: str) -> bool:
++        """Check for Sphinx-generated paths not present in the source tree."""
++        decoded = unquote(raw_path).lstrip('/')
++        root_path = posixpath.normpath(decoded) if decoded else ''
++        if root_path == '.':
++            root_path = ''
++
++        prefixes = ('_downloads/', '_images/', '_sources/')
++        for target in (rel_path, root_path):
++            if target in ('_downloads', '_images', '_sources') or target.startswith(prefixes):
++                return True
++        return False
++
++    def _check_local_link(self, uri: str, docname: str, lineno: int,
++                          doctree: nodes.document) -> None:
++        """Validate a local link or fragment-only link."""
++        parsed = urlparse(uri)
++        raw_path = parsed.path
++        fragment = unquote(parsed.fragment)
++
++        if raw_path:
++            rel_path, trailing_slash = self._resolve_local_path(raw_path, docname)
++            target_docname = self._find_target_docname(rel_path, trailing_slash)
++        else:
++            rel_path = ''
++            target_docname = docname
++            if not fragment and uri.startswith('#'):
++                self.process_result((uri, docname, lineno, 'unchecked', '', 0))
++                return
++
++        if target_docname:
++            if fragment and self.app.config.linkcheck_anchors:
++                ignored = any(rex.match(fragment) for rex in self.anchors_ignore)
++                if not ignored:
++                    if target_docname == docname:
++                        anchors = self._get_anchor_ids(target_docname, doctree)
++                    else:
++                        anchors = self._get_anchor_ids(target_docname)
++                    if fragment not in anchors:
++                        info = __("Anchor '%s' not found") % fragment
++                        self.broken[uri] = info
++                        self.process_result((uri, docname, lineno, 'broken', info, 0))
++                        return
++            self.process_result((uri, docname, lineno, 'local', '', 0))
++            return
++
++        if self._is_generated_target(raw_path, rel_path):
++            self.process_result((uri, docname, lineno, 'local', '', 0))
++            return
++
++        if self._is_physical_target(raw_path, rel_path):
++            self.process_result((uri, docname, lineno, 'local', '', 0))
++            return
++
++        info = __('local file not found')
++        self.broken[uri] = info
++        self.process_result((uri, docname, lineno, 'broken', info, 0))
++
+     def check_thread(self) -> None:
+         kwargs = {
+             'allow_redirects': True,
+@@ -300,7 +477,7 @@ class CheckExternalLinksBuilder(Builder):
+             self.write_linkstat(linkstat)
+ 
+     def get_target_uri(self, docname: str, typ: str = None) -> str:
+-        return ''
++        return docname
+ 
+     def get_outdated_docs(self) -> Set[str]:
+         return self.env.found_docs
+@@ -317,9 +494,19 @@ class CheckExternalLinksBuilder(Builder):
+             if 'refuri' not in refnode:
+                 continue
+             uri = refnode['refuri']
+-            lineno = get_node_line(refnode)
+-            self.wqueue.put((uri, docname, lineno), False)
+-            n += 1
++            try:
++                lineno = get_node_line(refnode)
++            except Exception:
++                lineno = None
++            try:
++                parsed = urlparse(uri) if uri else None
++            except Exception:
++                parsed = None
++            if uri and parsed and not parsed.scheme and not parsed.netloc:
++                self._check_local_link(uri, docname, lineno, doctree)
++            else:
++                self.wqueue.put((uri, docname, lineno), False)
++                n += 1
+ 
+         # image nodes
+         for imgnode in doctree.traverse(nodes.image):

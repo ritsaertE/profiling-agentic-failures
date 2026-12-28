@@ -1,0 +1,31 @@
+Implementation findings:
+
+1. Numeric-literal token rules
+- Defined in sphinx/util/cfamily.py: `float_literal_re`, `binary_literal_re`, `hex_literal_re`, `integer_literal_re`, `octal_literal_re`, `char_literal_re`, and `identifier_re`.
+- Matching uses `BaseParser.match()`; character peeking uses `BaseParser.current_char`.
+- `float_literal_re` already handles decimal exponents such as `e-34` and hex `p` exponents. Keep it first in the numeric-regex list so `6.62607015e-34` is consumed as one floating literal before any suffix parsing.
+- Do not reuse `identifier_re` directly for a suffix immediately adjacent to a digit: it begins with `~?\b...`, and there is no word boundary between `1`/`0`/`4` and `q` in `1q_s` or `6.62607015e-34q_J`. The same problem affects `skip_word()` because it adds `\b` boundaries. Use a dedicated no-leading-boundary suffix regex equivalent to `[a-zA-Z_][a-zA-Z0-9_]*` (for example a local `_udl_suffix_re` in cpp.py, or a shared `udl_suffix_re` if desired). It must allow `q_J`/`q_s`, not only standard underscore-prefixed suffixes, and must preserve case.
+
+2. Parsing point
+- `DefinitionParser._parse_literal()` in sphinx/domains/cpp.py is the exact place, currently containing `# TODO: user-defined lit`.
+- Its numeric branch tries float, binary, hex, integer, octal regexes in that order, then consumes built-in suffix characters with `while self.current_char in 'uUlLfF'`, then returns `ASTNumberLiteral(self.definition[pos:self.pos])`.
+- Minimal change: after the existing built-in-suffix loop, try the dedicated suffix regex without making failure fatal. Continue to return `ASTNumberLiteral` with `self.definition[pos:self.pos]`; the raw slice then contains the complete numeric token plus suffix, e.g. `6.62607015e-34q_J` and `1q_s`.
+- This interacts correctly with `_parse_primary_expression()` -> `_parse_literal()`, and with initializers through `_parse_initializer()` / `_parse_assignment_expression()` / `ASTInitializer`.
+- No changes are needed to string/character literal parsing for the requested numeric-literal scope; leave those as the remaining UDL TODO if desired.
+
+3. AST, stringification, ID, and rendering
+- Existing class is `ASTNumberLiteral` in sphinx/domains/cpp.py.
+- `ASTNumberLiteral._stringify()` returns `self.data` unchanged, so including the suffix in `data` preserves exact spelling and exponent text.
+- `ASTNumberLiteral.get_id()` returns `"L%sE" % self.data`, so `1q_s` naturally gets `L1q_sE` and the combined `*` expression is mangle-able through `ASTBinOpExpr` (`_id_operator_v2['*'] == 'ml'`).
+- `ASTNumberLiteral.describe_signature()` emits one plain `nodes.Text(txt, txt)`, so the suffix renders verbatim and does not accidentally become a pending xref.
+- No new AST class is required for the minimal numeric fix. `ASTBinOpExpr` and `ASTInitializer` already stringify and render the surrounding expression.
+
+4. Regression cases and helpers
+- Main helpers in tests/test_domain_cpp.py: `parse()`, `_check()`, `check()`, and the inner `exprCheck()` in `test_expressions()`. `exprCheck` disables fallback expression parsing and validates both stringification and IDs.
+- Add expression cases near the existing `# TODO: user-defined lit`:
+  - `exprCheck('1q_s', 'L1q_sE')`
+  - `exprCheck('6.62607015e-34q_J', 'L6.62607015e-34q_JE')`
+  - `exprCheck('6.62607015e-34q_J * 1q_s', 'mlL6.62607015e-34q_JEL1q_sE')`
+  - Additional edge cases: `1_km`, a signed decimal exponent and a hex-float exponent such as `1e-3q_J` / `0x1p-2q_J`, and `0x1eq_J` to ensure `e` in a hex integer remains part of the literal rather than an exponent.
+- Existing integer/float suffix loops in `test_expressions()` should continue to pass unchanged, covering built-in `u/U/l/L/f/F` suffixes.
+- Declaration/initializer coverage: either extend `test_initializers()` using its `idsMember`/`idsFunction` patterns, e.g. `check('member', 'T v = 6.62607015e-34q_J * 1q_s', {1: 'v__T', 2: '1v'})`, or add the issue-shaped case `check('member', 'constexpr auto planck_constant = 6.62607015e-34q_J * 1q_s', {1: 'planck_constant__auto', 2: '15planck_constant'})`.

@@ -1,0 +1,47 @@
+Diagnosis
+
+The source analyzer is not the problem. For all three assignments, `VariableCommentPicker.visit_Assign()` records the variable name, and `visit_Expr()` sees that the previous AST node is an `Assign` whose value is an `ast.Str`, then calls `add_variable_comment()` with `dedent_docstring()`. `Parser.parse_comments()` copies those into `comments`, and `ModuleAnalyzer.analyze()` turns them into `attr_docs` entries such as `('', 'ScaffoldOpts')`, `('', 'FileContents')`, and `('', 'FileOp')`. `ModuleDocumenter.get_module_members()` also copies them into `ObjectMember.docstring`. `ModuleDocumenter.filter_members()` therefore marks all three as `isattr=True`.
+
+The difference is Python 3.6 typing object shape and documenter selection:
+
+- On Python 3.6, `Dict[str, Any]` and `Callable[...]` are created through `typing.GenericMeta`. They are class-like objects, so `isinstance(obj, type)` is true.
+- `Union[str, None]` is a `typing._Union` object, not a class-like `type`.
+
+In `ModuleDocumenter.document_members()`/`Documenter.document_members()`, the selected documenter is the highest-priority class whose `can_document_member()` returns true. `isattr` is passed, but:
+
+- `ClassDocumenter.can_document_member()` ignores `isattr` and simply returns `isinstance(member, type)`.
+- `DataDocumenter.can_document_member()` requires `isinstance(parent, ModuleDocumenter) and isattr`.
+- `ClassDocumenter.priority` is 20 versus `DataDocumenter.priority` -10.
+
+Thus `ScaffoldOpts` and `FileOp` are claimed by `ClassDocumenter`, while `FileContents` is claimed by `DataDocumenter`.
+
+Why the docstrings differ:
+
+- `ClassDocumenter.import_object()` sets `self.doc_as_attr = True` because the alias name differs from the object’s `__name__` (or no valid `__name__` exists). `ClassDocumenter.get_doc()` then returns `None` when `doc_as_attr` is true, and `ClassDocumenter.add_content()` replaces the content with `alias of ...`. Although inherited `Documenter.add_content()` can consult `self.analyzer.attr_docs`, `ClassDocumenter.generate()` deliberately drops `real_modname`, so for these typing objects the analyzer is for `typing`, not the defining module; the alias’s `('', name)` attr-doc entry is not found. The source docstring is lost.
+- `DataDocumenter.get_doc()` calls `get_module_comment()`, which uses `ModuleAnalyzer.for_module(self.modname)` and looks up `('', attrname)` in `attr_docs`. That finds `FileContents`’s docstring, so it is displayed.
+
+Also, `sphinx.util.inspect.isgenericalias()` has no Python 3.6 `typing.GenericMeta` branch, so `GenericAliasMixin` is not used for those class-like py36 aliases. This both prevents routing them as generic aliases and prevents appending `alias of ...` in the normal data/attribute path.
+
+Minimal source changes
+
+1. In `sphinx/util/inspect.py`, extend `isgenericalias()` for Python 3.6 class-like typing aliases, e.g. recognize `typing.GenericMeta` when it belongs to `typing` (avoid classifying user `Generic[T]` classes):
+
+       elif (hasattr(typing, 'GenericMeta') and
+             isinstance(obj, typing.GenericMeta) and
+             getattr(obj, '__module__', None) == 'typing'):
+           return True
+
+   Recognize `typing.TupleMeta` too if it is not a subclass in the relevant py36 runtime. Optionally recognize `typing._Union` if alias-of output is also desired for `Union` objects; that is not required to make the `Union` docstring appear, since `DataDocumenter` already finds it.
+
+2. In `sphinx/ext/autodoc/__init__.py`, change `ClassDocumenter.can_document_member()` so it does not claim generic aliases:
+
+       return isinstance(member, type) and not inspect.isgenericalias(member)
+
+3. In `AttributeDocumenter.can_document_member()`, allow generic aliases in class scope despite them being `isinstance(..., type)` on py36:
+
+       elif (not isinstance(parent, ModuleDocumenter) and
+             not inspect.isroutine(member) and
+             (not isinstance(member, type) or inspect.isgenericalias(member))):
+           return True
+
+With those changes, module-level py36 typing aliases route to `DataDocumenter` and class-level aliases route to `AttributeDocumenter`; both use their analyzer/attr-doc lookup and `GenericAliasMixin`, so the source docstring is retained alongside the alias description.

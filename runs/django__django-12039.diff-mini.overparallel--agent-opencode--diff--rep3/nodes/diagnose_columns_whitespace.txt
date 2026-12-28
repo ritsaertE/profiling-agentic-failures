@@ -1,0 +1,70 @@
+Root cause
+
+Index.__init__() records every field as a (field_name, order) pair. Ascending fields use an empty string for order, while descending fields use 'DESC'. Index.create_sql() then passes col_suffixes = [order for field_name, order in fields_orders] to the schema editor. Therefore col_suffixes is normally the same length as columns and contains '' placeholders for ascending columns; an ascending column does not make the corresponding col_suffixes element absent.
+
+There are two related formatting problems in ddl_references.py:
+
+1. Columns.__str__() formats a column as:
+       self.quote_name(column) + self.col_suffixes[idx]
+   This concatenates without a separator. An empty suffix happens to be harmless, but a non-empty suffix such as 'DESC' produces:
+       "name"DESC
+   instead of:
+       "name" DESC
+   An IndexError suppresses a suffix only when the suffix tuple is actually shorter than the columns list.
+
+2. IndexColumns.__str__() first formats column plus opclass as:
+       col = '{} {}'.format(self.quote_name(column), self.opclasses[idx])
+   It then always formats the suffix when an element exists:
+       col = '{} {}'.format(col, self.col_suffixes[idx])
+   Because Index.create_sql() supplies '' for ascending columns, self.col_suffixes[idx] exists and does not raise IndexError. The format operation still inserts a literal space before the empty string, producing:
+       "name" text_pattern_ops 
+   with a trailing space. A non-empty 'DESC' suffix looks correct only because that same inserted space is needed before 'DESC'. The original assumption that an empty col_suffixes element meant "no suffix element" was incorrect.
+
+The fix must cover both classes: fixing Columns alone does not affect IndexColumns because IndexColumns overrides __str__.
+
+Minimal robust formatting
+
+Treat a suffix as present only when it is truthy after checking for IndexError. Add a separator only for non-empty parts. Equivalently, build the parts in order and join them with one space:
+
+    quoted column
+    opclass, if non-empty/present
+    suffix, if non-empty/present
+
+This preserves the required ordering: column, opclass, order suffix. Columns should join quoted column and suffix only when the suffix is non-empty. IndexColumns should join quoted column, opclass, and suffix with single spaces, omitting empty strings. The comma-space join between multiple columns must remain unchanged. Handling a missing suffix with IndexError should remain supported. Filtering a falsy opclass as well is harmless and more robust, although valid opclasses are normally non-empty.
+
+Expected fragments
+
+Using a quote_name function that produces double quotes:
+
+(a) No opclasses, col_suffixes=['']:
+    "name"
+    There must be no trailing space. For comparison, a non-empty suffix must now produce "name" DESC rather than "name"DESC.
+
+(b) Opclasses=['text_pattern_ops'], col_suffixes=['']:
+    "name" text_pattern_ops
+    There must be one space between the column and opclass and no trailing space after the opclass.
+
+(c) Opclasses=['text_pattern_ops'], col_suffixes=['DESC']:
+    "name" text_pattern_ops DESC
+
+(d) Multiple columns:
+    Columns with columns ['name', 'age'] and col_suffixes ['', 'DESC']:
+        "name", "age" DESC
+    IndexColumns with the same columns, opclasses ['text_pattern_ops', 'text_pattern_ops'], and suffixes ['', 'DESC']:
+        "name" text_pattern_ops, "age" text_pattern_ops DESC
+    All ascending with opclasses:
+        "name" text_pattern_ops, "age" text_pattern_ops
+    A descending first column and ascending second:
+        "name" text_pattern_ops DESC, "age" text_pattern_ops
+
+The separator between columns is always comma plus one space. There should be no duplicate or trailing spaces within a column expression.
+
+Test location
+
+In tests/backends/test_ddl_references.py:
+
+- Import IndexColumns at the top; it is not currently imported or directly tested.
+- Add suffix-formatting tests around ColumnsTests for empty suffix, non-empty DESC suffix, and mixed multiple-column suffixes. Because ColumnsTests.setUp() creates an instance without suffixes, these cases need a dedicated Columns instance in the test.
+- Add a focused IndexColumnsTests class after ColumnsTests / near the other columns-reference tests. It should cover opclasses with an empty suffix (no trailing whitespace), opclasses with DESC, and multiple columns with mixed empty/non-empty suffixes. A separate class is preferable to inheriting all ColumnsTests expectations because the representation and opclass formatting differ.
+
+These unit tests directly isolate the formatting bug; model/schema-level SQL regression tests can additionally verify generated CREATE INDEX statements, but the core regression belongs beside ColumnsTests in tests/backends/test_ddl_references.py.

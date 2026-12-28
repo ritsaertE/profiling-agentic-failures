@@ -1,0 +1,61 @@
+Root cause
+----------
+The failure is in `CheckExternalLinksBuilder.check_thread()` -> inner `check_uri()` -> the branch:
+
+```python
+if anchor and self.app.config.linkcheck_anchors:
+    response = requests.get(req_url, stream=True, ...)
+    found = check_anchor(response, unquote(anchor))
+    if not found:
+        raise Exception(__("Anchor '%s' not found") % anchor)
+```
+
+`requests.get()` does not raise for HTTP error status codes, and this anchor branch never calls `response.raise_for_status()`. Therefore, for a 404/500 response, `check_anchor()` parses the server’s error body, typically does not find the anchor, and raises a generic `Exception("Anchor ... not found")`.
+
+That generic exception bypasses the `except HTTPError as err:` handler and is caught by `except Exception as err:`. Unless it is an SSL error, it is returned as broken with the anchor message. The same path also risks falsely reporting “working” if an error page happens to contain a matching `id`/`name`.
+
+Required source change
+----------------------
+Immediately after the anchor-branch GET and before parsing the body, validate the response status:
+
+```python
+response = requests.get(req_url, stream=True, config=self.app.config,
+                        auth=auth_info, **kwargs)
+response.raise_for_status()
+found = check_anchor(response, unquote(anchor))
+if not found:
+    raise Exception(__("Anchor '%s' not found") % anchor)
+```
+
+This makes an HTTP error raise `requests.exceptions.HTTPError`, which is already handled correctly by the enclosing exception logic.
+
+Things that must remain unchanged
+---------------------------------
+- Keep `except HTTPError as err:` before `except Exception as err:`.
+- Preserve special HTTP status handling:
+  - 401 -> `working` with `' - unauthorized'`
+  - 503 -> `ignored` with `str(err)`
+  - other HTTP errors -> `broken` with `str(err)`, e.g. `404 Client Error: ...`
+- Preserve the generic handler for anchor-not-found and other errors, including `is_ssl_error(err)` -> `ignored`.
+- Preserve the successful anchor path: 2xx response -> `check_anchor()` -> if found, continue to existing redirect/working logic.
+- Preserve the non-anchor/HEAD path exactly: HEAD -> `raise_for_status()`, fallback to GET on `HTTPError`, then `raise_for_status()`. Do not move or remove those checks.
+- A successful response that genuinely lacks the anchor must still produce `Anchor '...' not found`.
+
+Test integration approach
+-------------------------
+Existing tests in `tests/test_build_linkcheck.py` already demonstrate network-free mocking via:
+
+```python
+mock.patch.multiple('requests', get=mock_req, head=mock_req)
+```
+
+used by `test_auth` and `test_linkcheck_request_headers`, with `@pytest.mark.sphinx('linkcheck', testroot='linkcheck', freshenv=True)` and assertions against `output.txt` / `output.json`.
+
+A regression test can use the same pattern with a configured mock response:
+- set `response.status_code = 404` (or parameterize 500),
+- set `response.raise_for_status.side_effect` to an `HTTPError` carrying that response,
+- patch `requests.get` and `requests.head` so no network access occurs,
+- call `app.builder.build_all()`,
+- assert the output contains the HTTP error message (e.g. `404 Client Error...`) and does not contain `Anchor '...' not found`.
+
+For isolation, dispatch mocked responses by URL or use `linkcheck_ignore`/a minimal test document so only the anchored URL is relevant. Also ensure any mock response reaching the successful anchor path has a working `iter_content()` implementation containing the expected anchor.

@@ -1,0 +1,66 @@
+Analysis of the inline-code highlighting path:
+
+1. The Sphinx `code` role in `sphinx/roles.py` constructs a `nodes.literal` node with classes including `code`, `highlight`, and the language. It does not add leading or trailing whitespace.
+
+2. Post-transform code handling in `sphinx/transforms/post_transforms/code.py` only adjusts `literal_block` nodes (language/linenos and doctest flags). It does not affect inline `literal` nodes.
+
+3. The actual whitespace is introduced in the LaTeX writer, specifically in `LaTeXTranslator.visit_literal()` in `sphinx/writers/latex.py`, in the highlighted-inline-code branch:
+
+       lang = node.get("language", None)
+       if 'code' not in node['classes'] or not lang:
+           ...
+       opts = self.config.highlight_options.get(lang, {})
+       hlcode = self.highlighter.highlight_block(
+           node.astext(), lang, opts=opts, location=node)
+       # TODO: Use nowrap option once LaTeX formatter supports it
+       # https://github.com/pygments/pygments/pull/1343
+       hlcode = hlcode.replace(r'\begin{Verbatim}[commandchars=\\\{\}]',
+                               r'\sphinxcode{\sphinxupquote{')
+       # get consistent trailer
+       hlcode = hlcode.rstrip()[:-14]  # strip \end{Verbatim}
+       self.body.append(hlcode)
+       self.body.append('}}')
+
+   `PygmentsBridge.highlight_block()` in `sphinx/highlighting.py` delegates to Pygments' `LatexFormatter`. That formatter emits its highlighted body inside a `Verbatim` wrapper with newlines at both ends:
+
+       \begin{Verbatim}[commandchars=\\\{\}]
+       ...highlighted tokens...
+       \end{Verbatim}
+
+   The current replacement only replaces the opening `\begin{Verbatim}...` text, so the newline immediately following it remains after `\sphinxcode{\sphinxupquote{`. Similarly, `hlcode.rstrip()[:-14]` strips the final newline after `\end{Verbatim}` and the 14-character `\end{Verbatim}` token, but leaves the newline immediately before `\end{Verbatim}`. Appending `}}` therefore produces:
+
+       \sphinxcode{\sphinxupquote{
+       ...tokens...
+       }}
+
+   Those two newlines are whitespace tokens in LaTeX and render as visible spaces at the start and end of the inline code.
+
+Recommended minimal fix:
+
+- Change only `LaTeXTranslator.visit_literal()` in `sphinx/writers/latex.py`.
+- Consume/comment only the formatter-added framing newlines around the highlighted inline body, for example by changing the opening replacement to include the trailing newline and inserting a TeX comment marker, and by replacing the one retained newline before the closing wrapper with `%` plus newline:
+
+  - Replace `\begin{Verbatim}[commandchars=\\\{\}]` followed by `CR` with `\sphinxcode{\sphinxupquote{%` followed by `CR`.
+  - After `hlcode.rstrip()[:-14]`, replace the single trailing `CR` with `%` plus `CR` before appending `}}`.
+
+  The resulting inline output is:
+
+       \sphinxcode{\sphinxupquote{%
+       ...highlighted tokens...%
+       }}
+
+  The `%` characters comment out the framing newlines in TeX, so no space is emitted at either end.
+
+- Do not strip `node.astext()` or globally strip highlighted output, because that would remove intentional user whitespace inside the inline code.
+- Do not modify `PygmentsBridge.highlight_block()` or the `visit_literal_block()` path. Block literals legitimately rely on the `Verbatim`/`sphinxVerbatim` framing newlines; changing the shared bridge output would affect block rendering.
+
+Regression test update:
+
+- Update `tests/test_build_latex.py::test_latex_code_role` to expect the `%`-commented boundaries:
+  `\sphinxcode{\sphinxupquote{%` followed by the highlighted content and `%\n}} code block`.
+
+Regression risks:
+
+- The fix relies on Pygments' `LatexFormatter` framing format, which the existing writer already assumes via the exact `\begin{Verbatim}...` replacement and fixed-length `[:-14]` trailer removal. A Pygments formatter change or switching to a nowrap mode would require revisiting this code.
+- Removing only the formatter delimiter newline preserves any intentional leading/trailing spaces or newlines originating from the user's inline code text.
+- The change is isolated to highlighted inline `literal` nodes; titles, `kbd`, non-code literals, HTML output, and block literal rendering remain unaffected.

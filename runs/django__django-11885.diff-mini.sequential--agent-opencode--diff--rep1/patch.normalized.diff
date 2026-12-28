@@ -1,0 +1,93 @@
+--- a/django/db/models/deletion.py
++++ b/django/db/models/deletion.py
+@@ -328,9 +328,20 @@ class Collector:
+                     signals.pre_delete.send(
+                         sender=model, instance=obj, using=self.using
+                     )
+ 
+             # fast deletes
+-            for qs in self.fast_deletes:
+-                count = qs._raw_delete(using=self.using)
+-                deleted_counter[qs.model._meta.label] += count
++            fast_deletes = {}
++            for qs in self.fast_deletes:
++                if hasattr(qs, '_meta'):
++                    model = qs._meta.model
++                    qs = model._base_manager.using(self.using).filter(pk=qs.pk)
++                else:
++                    model = qs.model
++                fast_deletes.setdefault(model, []).append(qs)
++            for model, qs_list in fast_deletes.items():
++                combined = qs_list[0]
++                for qs in qs_list[1:]:
++                    combined = combined | qs
++                count = combined._raw_delete(using=self.using)
++                deleted_counter[model._meta.label] += count
+ 
+             # update fields
+             for model, instances_for_fieldvalues in self.field_updates.items():
+--- a/tests/delete/models.py
++++ b/tests/delete/models.py
+@@ -145,5 +145,18 @@
+ class SecondReferrer(models.Model):
+     referrer = models.ForeignKey(Referrer, models.CASCADE)
+     other_referrer = models.ForeignKey(
+         Referrer, models.CASCADE, to_field='unique_field', related_name='+'
+     )
++
++
++class FastDeletePerson(models.Model):
++    friends = models.ManyToManyField('self')
++
++
++class FastDeleteUser(models.Model):
++    pass
++
++
++class FastDeleteEntry(models.Model):
++    created_by = models.ForeignKey(FastDeleteUser, models.CASCADE)
++    updated_by = models.ForeignKey(FastDeleteUser, models.CASCADE)
+--- a/tests/delete/tests.py
++++ b/tests/delete/tests.py
+@@ -4,9 +4,11 @@
+ from django.db.models.deletion import Collector
+ from django.db.models.sql.constants import GET_ITERATOR_CHUNK_SIZE
+ from django.test import TestCase, skipIfDBFeature, skipUnlessDBFeature
++from django.test.utils import CaptureQueriesContext
+ 
+ from .models import (
+     MR, A, Avatar, Base, Child, HiddenUser, HiddenUserProfile, M, M2MFrom,
++    FastDeleteEntry, FastDeletePerson, FastDeleteUser,
+     M2MTo, MRNull, Origin, Parent, R, RChild, RChildChild, Referrer, S, T,
+     User, create_a, get_default_r,
+ )
+@@ -480,5 +482,29 @@
+         with self.assertNumQueries(1):
+             self.assertEqual(
+                 User.objects.filter(avatar__desc='missing').delete(),
+                 (0, {'delete.User': 0})
+             )
++
++    def test_fast_delete_combined_relationships(self):
++        person1 = FastDeletePerson.objects.create()
++        person2 = FastDeletePerson.objects.create()
++        person1.friends.add(person2)
++        with CaptureQueriesContext(connection) as ctx:
++            person1.delete()
++        delete_statements = [
++            query['sql'] for query in ctx.captured_queries
++            if query['sql'].strip().upper().startswith('DELETE')
++        ]
++        self.assertEqual(len(delete_statements), 2)
++
++        user1 = FastDeleteUser.objects.create()
++        user2 = FastDeleteUser.objects.create()
++        FastDeleteEntry.objects.create(created_by=user1, updated_by=user2)
++        FastDeleteEntry.objects.create(created_by=user2, updated_by=user1)
++        with CaptureQueriesContext(connection) as ctx:
++            user1.delete()
++        delete_statements = [
++            query['sql'] for query in ctx.captured_queries
++            if query['sql'].strip().upper().startswith('DELETE')
++        ]
++        self.assertEqual(len(delete_statements), 2)

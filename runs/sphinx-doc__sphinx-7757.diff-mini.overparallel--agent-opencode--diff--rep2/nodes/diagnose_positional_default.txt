@@ -1,0 +1,48 @@
+Trace for `.. py:function:: foo(a, b=0, /, c=1)`:
+
+1. `PyObject.handle_signature` extracts `arglist = "a, b=0, /, c=1"` with `py_sig_re` and calls `_parse_arglist(arglist)`.
+
+2. `_parse_arglist` calls `signature_from_str('(a, b=0, /, c=1)')`.
+
+3. `signature_from_str` parses `def func(a, b=0, /, c=1): pass`. For this AST, `arguments` has:
+   - `posonlyargs = [a, b]`
+   - `args = [c]`
+   - `defaults = [0, 1]`
+
+   Python stores positional defaults as one right-aligned list for the combined positional-parameter sequence `posonlyargs + args`; there is no separate `posonlydefaults` list. Thus with `N = len(posonlyargs) + len(args) == 3` and `D = len(defaults) == 2`, defaults apply to the last two positional parameters: `b -> defaults[0]` and `c -> defaults[1]`.
+
+4. The defect is in the `posonlyargs` loop of `signature_from_str` in `sphinx/util/inspect.py`:
+
+       if hasattr(args, "posonlyargs"):
+           for arg in args.posonlyargs:
+               annotation = ast_unparse(arg.annotation) or Parameter.empty
+               params.append(Parameter(arg.arg, Parameter.POSITIONAL_ONLY,
+                                       annotation=annotation))
+
+   This loop never checks `args.defaults` and never passes `default=...` to `Parameter`. Therefore `b` becomes a `POSITIONAL_ONLY` parameter with `default=Parameter.empty`, dropping `=0`.
+
+   The following `args.args` loop does map `c` correctly here because its index calculation uses the trailing defaults (`defaults[-1] == 1`). It therefore consumes the last default for `c` while the earlier default `0` that belongs to the last positional-only parameter is simply ignored.
+
+5. `_parse_arglist` then iterates the resulting `Signature.parameters`. Since `b.default` is empty, it emits only `desc_sig_name("b")`, with no `desc_sig_operator("=")` and no inline default node. When it reaches `c`, it inserts the `/` separator because `c` is `POSITIONAL_OR_KEYWORD` following `POSITIONAL_ONLY` parameters. The rendered signature becomes `foo(a, b, /, c=1)`.
+
+Minimal correction:
+
+In `signature_from_str`, when constructing `POSITIONAL_ONLY` parameters, align each positional-only parameter against the combined positional count and `args.defaults`. For positional-only index `i`, the combined positional index is `i`; it has a default when `len(posonlyargs) + len(args) - i <= len(defaults)`, and the corresponding default is at `defaults[-(len(posonlyargs) + len(args)) + i]`. Pass that value as `default=default` to `Parameter(...)`.
+
+Conceptually:
+
+    total = len(args.posonlyargs) + len(args.args)
+    for i, arg in enumerate(args.posonlyargs):
+        if total - i <= len(args.defaults):
+            default = ast_unparse(args.defaults[-total + i])
+        else:
+            default = Parameter.empty
+        annotation = ast_unparse(arg.annotation) or Parameter.empty
+        params.append(Parameter(arg.arg, Parameter.POSITIONAL_ONLY,
+                                default=default, annotation=annotation))
+
+For `foo(a, b=0, /, c=1)`, this gives `b` the default `0`, while the existing `args.args` logic continues to give `c` the default `1`.
+
+Best existing test location:
+
+`tests/test_domain_py.py`, inside `test_pyfunction_signature_full_py38`. That is the existing pytest test gated by `@pytest.mark.skipif(sys.version_info < (3, 8), ...)` and already contains the PEP-570 separator cases. Add a case there for `.. py:function:: hello(a, b=0, /, c=1)` and assert that the `b` parameter node contains `desc_sig_name("b")`, `desc_sig_operator("=")`, and `nodes.inline("0")`, in addition to the existing `/` and `c=1` nodes.

@@ -1,0 +1,109 @@
+The whitespace is introduced in the LaTeX writer, not in the code role or the highlighting bridge.
+
+Trace:
+
+1. `sphinx/roles.py` (`code_role`) only creates a `nodes.literal` with `classes=['code', 'highlight', <lang>]` and `language=<lang>`. It preserves the role text as supplied.
+
+2. `sphinx/directives/code.py` and `sphinx/transforms/post_transforms/code.py` apply to `literal_block` nodes and do not modify inline `literal` nodes.
+
+3. `sphinx/highlighting.py` (`PygmentsBridge.highlight_block`) simply forwards the source to Pygments' `LatexFormatter`. It does not add or remove inline-code whitespace.
+
+4. The problematic code is in `sphinx/writers/latex.py`, in `LaTeXTranslator.visit_literal()`, in the branch that handles inline code with a language:
+
+       hlcode = self.highlighter.highlight_block(
+           node.astext(), lang, opts=opts, location=node)
+       hlcode = hlcode.replace(r'\begin{Verbatim}[commandchars=\\\{\}]',
+                               r'\sphinxcode{\sphinxupquote{')
+       hlcode = hlcode.rstrip()[:-14]  # strip \end{Verbatim}
+       self.body.append(hlcode)
+       self.body.append('}}')
+
+   Pygments' LaTeX formatter emits approximately:
+
+       \begin{Verbatim}[commandchars=\\\{\}]
+       ...highlighted tokens...
+       \end{Verbatim}
+
+   The replacement removes only `\begin{Verbatim}[commandchars=\\\{\}]` and `\end{Verbatim}`, but leaves two formatter-generated newline characters:
+   - one immediately after the opening wrapper, and
+   - one immediately before the closing wrapper.
+
+   In TeX, a bare newline is an interword space. Therefore the generated
+   `\sphinxcode{\sphinxupquote{...}}` contains a leading and trailing space.
+   `rstrip()[:-14]` only removes the final newline after `\end{Verbatim}`; it
+   does not remove the newline before `\end{Verbatim}`.
+
+Recommended minimal fix:
+
+Only consume or comment the two newlines that belong to Pygments' `Verbatim`
+wrapper. Do not call `strip()` on the highlighted content or on `node.astext()`,
+because that could delete intentional leading or trailing spaces inside the
+inline code.
+
+A suitable change in `LaTeXTranslator.visit_literal()` is:
+
+    hlcode = self.highlighter.highlight_block(
+        node.astext(), lang, opts=opts, location=node)
+    hlcode = hlcode.replace(
+        r'\begin{Verbatim}[commandchars=\\\{\}]' + '\n',
+        r'\sphinxcode{\sphinxupquote{%' + '\n')
+    hlcode = hlcode.rstrip()[:-14]  # strip \end{Verbatim}
+    if hlcode.endswith('\n'):
+        hlcode = hlcode[:-1] + '%\n'
+    self.body.append(hlcode)
+    self.body.append('}}')
+
+This produces essentially:
+
+    \sphinxcode{\sphinxupquote{%
+    ...highlighted tokens...%
+    }}
+
+The `%` at the end of the opening line comments out the formatter newline, and
+the `%` after the tokens comments out the newline before the closing braces.
+The closing braces remain on the next line so they are not commented out. Any
+intentional leading/trailing spaces in the user's code remain before the `%`
+or after the opening line and are therefore preserved.
+
+An equivalent minimal variant is to remove exactly those two wrapper newlines
+instead of commenting them:
+
+    hlcode = hlcode.replace(
+        r'\begin{Verbatim}[commandchars=\\\{\}]' + '\n',
+        r'\sphinxcode{\sphinxupquote{')
+    hlcode = hlcode.rstrip()[:-14]
+    if hlcode.endswith('\n'):
+        hlcode = hlcode[:-1]
+    self.body.append(hlcode)
+    self.body.append('}}')
+
+The important point is to remove/comment only the newline adjacent to the
+Pygments wrapper, not arbitrary whitespace from the code content.
+
+Files to change:
+
+- `sphinx/writers/latex.py`: only the inline highlighted-code branch of
+  `LaTeXTranslator.visit_literal()`.
+- `tests/test_build_latex.py`: update `test_latex_code_role` to assert the
+  new wrapper markup with the formatter newlines suppressed/comment-marked.
+
+No change is needed in `sphinx/highlighting.py`, `sphinx/roles.py`,
+`sphinx/directives/code.py`, or `sphinx/transforms/post_transforms/code.py`.
+Do not modify `visit_literal_block()`: block literal rendering legitimately
+uses the `Verbatim`/`sphinxVerbatim` wrapper newlines.
+
+Regression risks:
+
+- Be careful not to emit `%}}` on the same line after a retained newline;
+  `%` would comment out the closing braces and break LaTeX output. The `%`
+  must be at the end of the code line, followed by a newline, then `}}`.
+- Do not use global `.strip()` or `.rstrip()` on the code content; that would
+  remove intentional user-provided leading/trailing spaces.
+- Handle only one formatter-inserted newline at each boundary, so extra
+  newlines/spaces that are part of the role text are preserved.
+- The fix should be confined to inline `visit_literal()`; changing
+  `highlight_block()` or the literal-block writer would risk changing block
+  code formatting and verbatim environments.
+- Pygments formatter output is version-dependent; if `nowrap=True` is later
+  supported, that would be the cleaner replacement, but the minimal fix above
+  does not require a new Pygments feature.

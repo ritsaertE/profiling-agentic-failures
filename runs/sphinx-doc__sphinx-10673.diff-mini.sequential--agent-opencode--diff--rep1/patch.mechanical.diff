@@ -1,0 +1,187 @@
+diff --git a/sphinx/builders/__init__.py b/sphinx/builders/__init__.py
+index 2aede5c24..4c27ece5f 100644
+--- a/sphinx/builders/__init__.py
++++ b/sphinx/builders/__init__.py
+@@ -166,6 +166,10 @@ class Builder:
+         return relative_uri(self.get_target_uri(from_),
+                             self.get_target_uri(to, typ))
+ 
++    def get_generated_docname(self, name: str) -> Optional[str]:
++        """Return the canonical output docname for a generated page, or None."""
++        return None
++
+     def get_outdated_docs(self) -> Union[str, Iterable[str]]:
+         """Return an iterable of output files that are outdated, or a string
+         describing what an update build will build.
+diff --git a/sphinx/builders/html/__init__.py b/sphinx/builders/html/__init__.py
+index c75338d8f..d8b266d08 100644
+--- a/sphinx/builders/html/__init__.py
++++ b/sphinx/builders/html/__init__.py
+@@ -1022,6 +1022,17 @@ class StandaloneHTMLBuilder(Builder):
+     def get_target_uri(self, docname: str, typ: str = None) -> str:
+         return quote(docname) + self.link_suffix
+ 
++    def get_generated_docname(self, name: str) -> Optional[str]:
++        if name == 'genindex' and self.use_index:
++            return 'genindex'
++        elif name == 'modindex':
++            for indexname, _cls, _content, _collapse in self.domain_indices:
++                if indexname == 'py-modindex':
++                    return 'py-modindex'
++        elif name == 'search' and self.search:
++            return 'search'
++        return None
++
+     def handle_page(self, pagename: str, addctx: Dict, templatename: str = 'page.html',
+                     outfilename: Optional[str] = None, event_arg: Any = None) -> None:
+         ctx = self.globalcontext.copy()
+diff --git a/sphinx/builders/singlehtml.py b/sphinx/builders/singlehtml.py
+index 9930e150e..6b39fdceb 100644
+--- a/sphinx/builders/singlehtml.py
++++ b/sphinx/builders/singlehtml.py
+@@ -39,6 +39,9 @@ class SingleFileHTMLBuilder(StandaloneHTMLBuilder):
+             # chances are this is a html_additional_page
+             return docname + self.out_suffix
+ 
++    def get_generated_docname(self, name: str) -> Optional[str]:
++        return None
++
+     def get_relative_uri(self, from_: str, to: str, typ: Optional[str] = None) -> str:
+         # ignore source
+         return self.get_target_uri(to, typ)
+diff --git a/sphinx/directives/other.py b/sphinx/directives/other.py
+index 35e16e623..ac16d4c9a 100644
+--- a/sphinx/directives/other.py
++++ b/sphinx/directives/other.py
+@@ -14,7 +14,7 @@ from sphinx.locale import _, __
+ from sphinx.util import docname_join, logging, url_re
+ from sphinx.util.docutils import SphinxDirective
+ from sphinx.util.matching import Matcher, patfilter
+-from sphinx.util.nodes import explicit_title_re
++from sphinx.util.nodes import SPECIAL_TOCTREE_DOCS, explicit_title_re
+ from sphinx.util.typing import OptionSpec
+ 
+ if TYPE_CHECKING:
+@@ -118,7 +118,20 @@ class TocTree(SphinxDirective):
+                 docname = docname_join(self.env.docname, docname)
+                 if url_re.match(ref) or ref == 'self':
+                     toctree['entries'].append((title, ref))
+-                elif docname not in self.env.found_docs:
++                elif docname in self.env.found_docs:
++                    if docname in all_docnames:
++                        all_docnames.remove(docname)
++                    else:
++                        logger.warning(__('duplicated entry found in toctree: %s'), docname,
++                                       location=toctree)
++
++                    toctree['entries'].append((title, docname))
++                    toctree['includefiles'].append(docname)
++                elif ref in SPECIAL_TOCTREE_DOCS:
++                    # Generated/virtual page. It is a valid entry, but it is not a document.
++                    toctree['entries'].append((title, ref))
++                    # Deliberately do NOT append to toctree['includefiles'].
++                else:
+                     if excluded(self.env.doc2path(docname, False)):
+                         message = __('toctree contains reference to excluded document %r')
+                         subtype = 'excluded'
+@@ -129,15 +142,6 @@ class TocTree(SphinxDirective):
+                     logger.warning(message, docname, type='toc', subtype=subtype,
+                                    location=toctree)
+                     self.env.note_reread()
+-                else:
+-                    if docname in all_docnames:
+-                        all_docnames.remove(docname)
+-                    else:
+-                        logger.warning(__('duplicated entry found in toctree: %s'), docname,
+-                                       location=toctree)
+-
+-                    toctree['entries'].append((title, docname))
+-                    toctree['includefiles'].append(docname)
+ 
+         # entries contains all entries (self references, external links etc.)
+         if 'reversed' in self.options:
+diff --git a/sphinx/environment/adapters/toctree.py b/sphinx/environment/adapters/toctree.py
+index 9678e3c7c..01f62f703 100644
+--- a/sphinx/environment/adapters/toctree.py
++++ b/sphinx/environment/adapters/toctree.py
+@@ -6,10 +6,10 @@ from docutils import nodes
+ from docutils.nodes import Element, Node
+ 
+ from sphinx import addnodes
+-from sphinx.locale import __
++from sphinx.locale import _, __
+ from sphinx.util import logging, url_re
+ from sphinx.util.matching import Matcher
+-from sphinx.util.nodes import clean_astext, process_only_nodes
++from sphinx.util.nodes import SPECIAL_TOCTREE_DOCS, clean_astext, process_only_nodes
+ 
+ if TYPE_CHECKING:
+     from sphinx.builders import Builder
+@@ -139,6 +139,29 @@ class TocTree:
+                         item = nodes.list_item('', para)
+                         # don't show subitems
+                         toc = nodes.bullet_list('', item)
++                    elif (ref in SPECIAL_TOCTREE_DOCS and
++                          ref not in self.env.found_docs):
++                        get_generated_docname = getattr(builder, 'get_generated_docname', None)
++                        target = get_generated_docname(ref) if get_generated_docname else None
++                        if target is None:
++                            # Recognized virtual entry, but this builder does not generate it.
++                            # Drop it rather than warning or producing a dead link.
++                            continue
++
++                        if title is None:
++                            if ref == 'genindex':
++                                title = _('Index')
++                            elif ref == 'modindex':
++                                title = _('Module Index')
++                            else:
++                                title = _('Search Page')
++
++                        reference = nodes.reference('', '', internal=True,
++                                                    refuri=target, anchorname='',
++                                                    *[nodes.Text(title)])
++                        para = addnodes.compact_paragraph('', '', reference)
++                        item = nodes.list_item('', para)
++                        toc = nodes.bullet_list('', item)
+                     else:
+                         if ref in parents:
+                             logger.warning(__('circular toctree references '
+diff --git a/sphinx/environment/collectors/toctree.py b/sphinx/environment/collectors/toctree.py
+index 52a8fd8d1..5e0eecfee 100644
+--- a/sphinx/environment/collectors/toctree.py
++++ b/sphinx/environment/collectors/toctree.py
+@@ -175,6 +175,9 @@ class TocTreeCollector(EnvironmentCollector):
+                 if url_re.match(ref) or ref == 'self':
+                     # don't mess with those
+                     continue
++                elif ref not in env.found_docs:
++                    # skip non-document entries (e.g. generated pages)
++                    continue
+                 elif ref in assigned:
+                     logger.warning(__('%s is already assigned section numbers '
+                                       '(nested numbered toctree?)'), ref,
+@@ -259,6 +262,9 @@ class TocTreeCollector(EnvironmentCollector):
+                         if url_re.match(subdocname) or subdocname == 'self':
+                             # don't mess with those
+                             continue
++                        if subdocname not in env.found_docs:
++                            # Generated virtual page (or stale/non-document entry)
++                            continue
+ 
+                         _walk_doc(subdocname, secnum)
+                 elif isinstance(subnode, nodes.Element):
+diff --git a/sphinx/util/nodes.py b/sphinx/util/nodes.py
+index 0646b44e6..4cbccda86 100644
+--- a/sphinx/util/nodes.py
++++ b/sphinx/util/nodes.py
+@@ -24,6 +24,9 @@ if TYPE_CHECKING:
+ logger = logging.getLogger(__name__)
+ 
+ 
++SPECIAL_TOCTREE_DOCS = ('genindex', 'modindex', 'search')
++
++
+ # \x00 means the "<" was backslash-escaped
+ explicit_title_re = re.compile(r'^(.+?)\s*(?<!\x00)<([^<]*?)>$', re.DOTALL)
+ caption_ref_re = explicit_title_re  # b/w compat alias

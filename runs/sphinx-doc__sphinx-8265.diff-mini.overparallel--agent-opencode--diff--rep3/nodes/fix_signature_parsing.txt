@@ -1,0 +1,190 @@
+The autodoc-generated signature reaches `PyObject.handle_signature()` in `sphinx/domains/python.py`, where `_parse_arglist()` calls `signature_from_str()`. The AST unparser loses tuple parentheses for defaults such as `(1, 1, 1)`, so the domain renders `color=1, 1, 1` instead of `color=(1, 1, 1)`. I’ll preserve the original default text when it contains a tuple literal, while scanning argument lists without splitting on commas inside strings or matched delimiters.
+
+```diff
+--- a/sphinx/domains/python.py
++++ b/sphinx/domains/python.py
+@@ -153,6 +153,131 @@ def _parse_annotation(annotation: str, env: BuildEnvironment = None) -> List[Nod
+     except SyntaxError:
+         return [type_to_xref(annotation, env)]
+ 
+ 
++def _split_arglist(arglist: str) -> List[str]:
++    """Split an argument list at top-level commas."""
++    args = []  # type: List[str]
++    current = []  # type: List[str]
++    stack = []  # type: List[str]
++    quote = None
++    triple = False
++    escaped = False
++    lambda_depth = 0
++    i = 0
++    while i < len(arglist):
++        char = arglist[i]
++        if quote:
++            current.append(char)
++            if escaped:
++                escaped = False
++                i += 1
++            elif char == '\\':
++                escaped = True
++                i += 1
++            elif char == quote:
++                if triple and arglist[i:i + 3] == quote * 3:
++                    current.append(arglist[i + 1:i + 3])
++                    quote = None
++                    triple = False
++                    i += 3
++                else:
++                    quote = None
++                    i += 1
++            else:
++                i += 1
++            continue
++
++        if char in '"\'':
++            if arglist[i:i + 3] == char * 3:
++                quote = char
++                triple = True
++                current.append(arglist[i:i + 3])
++                i += 3
++            else:
++                quote = char
++                triple = False
++                current.append(char)
++                i += 1
++            continue
++
++        if char.isalpha() or char == '_':
++            j = i + 1
++            while j < len(arglist) and (arglist[j].isalnum() or arglist[j] == '_'):
++                j += 1
++            word = arglist[i:j]
++            if word == 'lambda' and not stack:
++                lambda_depth += 1
++            current.append(word)
++            i = j
++            continue
++
++        if char in '([{':
++            stack.append(char)
++        elif char in ')]}':
++            if stack:
++                stack.pop()
++        elif char == ':' and not stack and lambda_depth:
++            lambda_depth -= 1
++        elif char == ',' and not stack and lambda_depth == 0:
++            args.append(''.join(current).strip())
++            current = []
++            i += 1
++            continue
++
++        current.append(char)
++        i += 1
++
++    args.append(''.join(current).strip())
++    return args
++
++
++def _find_default(arg: str) -> Any:
++    """Return the default value text of a single argument, if any."""
++    stack = []  # type: List[str]
++    quote = None
++    triple = False
++    escaped = False
++    i = 0
++    while i < len(arg):
++        char = arg[i]
++        if quote:
++            if escaped:
++                escaped = False
++            elif char == '\\':
++                escaped = True
++            elif char == quote:
++                if triple and arg[i:i + 3] == quote * 3:
++                    quote = None
++                    triple = False
++                    i += 2
++                else:
++                    quote = None
++            i += 1
++            continue
++
++        if char in '"\'':
++            if arg[i:i + 3] == char * 3:
++                quote = char
++                triple = True
++                i += 3
++                continue
++            quote = char
++            triple = False
++            i += 1
++            continue
++
++        if char in '([{':
++            stack.append(char)
++        elif char in ')]}':
++            if stack:
++                stack.pop()
++        elif char == '=' and not stack:
++            prev = arg[i - 1] if i else ''
++            nxt = arg[i + 1] if i + 1 < len(arg) else ''
++            if prev not in '<>!=:' and nxt != '=':
++                return arg[i + 1:].strip()
++        i += 1
++
++    return None
++
++
++def _extract_defaults(arglist: str) -> Dict[str, str]:
++    """Extract raw default values from an argument list."""
++    defaults = {}  # type: Dict[str, str]
++    for arg in _split_arglist(arglist):
++        if not arg or arg in ('/', '*'):
++            continue
++        matched = re.match(r'^\*{0,2}\s*(\w+)', arg)
++        if not matched:
++            continue
++        default = _find_default(arg)
++        if default is not None:
++            defaults[matched.group(1)] = default
++    return defaults
++
++
++def _has_tuple_default(default: str) -> bool:
++    """Check whether a default value expression contains a tuple literal."""
++    try:
++        tree = ast_parse(default)
++        return any(isinstance(node, ast.Tuple) for node in ast.walk(tree))
++    except (SyntaxError, ValueError):
++        return False
++
++
+ def _parse_arglist(arglist: str, env: BuildEnvironment = None) -> addnodes.desc_parameterlist:
+     """Parse a list of arguments using AST parser"""
+     params = addnodes.desc_parameterlist(arglist)
+     sig = signature_from_str('(%s)' % arglist)
++    raw_defaults = _extract_defaults(arglist)
+     last_kind = None
+     for param in sig.parameters.values():
+         if param.kind != param.POSITIONAL_ONLY and last_kind == param.POSITIONAL_ONLY:
+@@ -199,6 +324,11 @@ def _parse_arglist(arglist: str, env: BuildEnvironment = None) -> addnodes.desc_
+             node += nodes.Text(' ')
+             node += addnodes.desc_sig_name('', '', *children)  # type: ignore
+         if param.default is not param.empty:
++            default = param.default
++            raw_default = raw_defaults.get(param.name)
++            if raw_default is not None and _has_tuple_default(raw_default):
++                default = raw_default
++
+             if param.annotation is not param.empty:
+                 node += nodes.Text(' ')
+                 node += addnodes.desc_sig_operator('', '=')
+@@ -206,7 +336,7 @@ def _parse_arglist(arglist: str, env: BuildEnvironment = None) -> addnodes.desc_
+             else:
+                 node += addnodes.desc_sig_operator('', '=')
+-            node += nodes.inline('', param.default, classes=['default_value'],
++            node += nodes.inline('', default, classes=['default_value'],
+                                  support_smartquotes=False)
+ 
+         params += node
+```

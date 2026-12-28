@@ -1,0 +1,148 @@
+Root cause summary
+-------------------
+
+Explicit Python cross-references and implicit info-field type references do not build their pending xref nodes through the same path.
+
+Explicit `:py:class:` (and related roles) go through `PyXRefRole.process_link`, which attaches `py:module` and `py:class` from `env.ref_context`, and only attaches `refspecific` when the target begins with `.`.
+
+Implicit `:type:`, `:rtype:`, and `:param type name:` references go through `PyXrefMixin` and `sphinx.util.docfields.Field.make_xref`. In the supplied snapshot, that path unconditionally attaches `refspecific=True`, but the Python-specific `py:module` and `py:class` context is not attached: `PythonDomain` has no `process_field_xref` override even though `Field.make_xref` calls that domain hook. Consequently `PythonDomain.resolve_xref` sees `modname=None` and a `refspecific` node, enters `searchmode == 1`, and falls through to the global suffix match `endswith('.' + name)`. That searches every documented object whose full name ends in `.A`, producing both `mod.A` and `mod.submod.A`, the ambiguity warning, and selection of `matches[0]` (`mod.A`).
+
+Explicit cross-reference path
+-----------------------------
+
+`PythonDomain.roles` maps `class`, `exc`, `func`, etc. to `PyXRefRole`.
+
+`PyXRefRole.process_link` does:
+
+    refnode['py:module'] = env.ref_context.get('py:module')
+    refnode['py:class'] = env.ref_context.get('py:class')
+    ...
+    if target[0:1] == '.':
+        target = target[1:]
+        refnode['refspecific'] = True
+
+`XRefRole.create_xref_node` creates the `pending_xref` with `refdomain='py'`, `reftype`, and later sets `refnode['reftarget'] = target`. Thus a normal unqualified `:py:class:`A`` has `py:module`/`py:class` but no `refspecific`.
+
+Implicit info-field path
+------------------------
+
+`PyObject.doc_field_types` defines:
+
+    PyTypedField('parameter', ...,
+                 typerolename='class', typenames=('paramtype', 'type'),
+                 can_collapse=True),
+    ...
+    PyField('returntype', ...,
+            names=('rtype',), bodyrolename='class'),
+
+`DocFieldTransformer.transform` collects type strings from `:type:`, from the shorthand `:param SomeType name:`, and from `:rtype:`. `TypedField.make_field` and `Field.make_field` then call `self.make_xrefs(...)` with the type string and `env`.
+
+`PyXrefMixin.make_xrefs` splits composite annotations and calls `PyXrefMixin.make_xref`. That method does:
+
+    result = super().make_xref(rolename, domain, target,
+                               innernode, contnode, env)
+    result['refspecific'] = True
+    if target.startswith(('.', '~')):
+        ...
+
+The `super().make_xref` call reaches `sphinx.util.docfields.Field.make_xref`:
+
+    refnode = addnodes.pending_xref('', refdomain=domain, refexplicit=False,
+                                    reftype=rolename, reftarget=target)
+    refnode += contnode or innernode(target, target)
+    if env:
+        env.get_domain(domain).process_field_xref(refnode)
+    return refnode
+
+So the shared field code deliberately delegates Python-specific context attachment to `PythonDomain.process_field_xref`. In the supplied `PythonDomain` there is no such method. Nothing in `PyXrefMixin.make_xref` adds `py:module` or `py:class`. The result for `:param A a:` / `:type a: A` / `:rtype: A` is therefore a `pending_xref` with `reftarget='A'`, `reftype='class'`, `refspecific=True`, and no `py:module`/`py:class`.
+
+By contrast, signature annotations and `py:variable`/`py:attribute` type options use `_parse_annotation`, whose helper `type_to_xref` does attach context:
+
+    kwargs = {'py:module': env.ref_context.get('py:module'),
+              'py:class': env.ref_context.get('py:class')}
+    return pending_xref('', nodes.Text(text),
+                        refdomain='py', reftype=reftype, reftarget=text, **kwargs)
+
+Thus annotations and explicit roles carry module context, while info-field type references in this snapshot do not.
+
+Resolution and search mode
+--------------------------
+
+`PythonDomain.resolve_xref` computes:
+
+    modname = node.get('py:module')
+    clsname = node.get('py:class')
+    searchmode = 1 if node.hasattr('refspecific') else 0
+    matches = self.find_obj(env, modname, clsname, target, type, searchmode)
+
+Note that `hasattr('refspecific')` checks presence, not its value.
+
+`PythonDomain.find_obj` with `searchmode == 1` tries, for the matching role object types:
+
+    if modname and classname:
+        fullname = modname + '.' + classname + '.' + name
+        ...
+    if not newname:
+        if modname and modname + '.' + name in self.objects and ...:
+            newname = modname + '.' + name
+        elif name in self.objects and ...:
+            newname = name
+        else:
+            searchname = '.' + name
+            matches = [(oname, self.objects[oname]) for oname in self.objects
+                       if oname.endswith(searchname) and
+                       self.objects[oname].objtype in objtypes]
+
+With `modname == None`, the current-module test is skipped. For `name='A'`, `A` itself is not a key in `objects`, so the code enters the suffix scan and finds both `mod.A` and `mod.submod.A`.
+
+For `searchmode == 0`, the relevant path is:
+
+    if name in self.objects:
+        newname = name
+    elif type == 'mod':
+        return []
+    elif classname and classname + '.' + name in self.objects:
+        newname = classname + '.' + name
+    elif modname and modname + '.' + name in self.objects:
+        newname = modname + '.' + name
+    elif modname and classname and ...:
+
+Because explicit `:py:class:`A`` has `py:module` and usually no `refspecific`, it uses `searchmode == 0` and selects `modname + '.A'`: `mod.A` under `currentmodule:: mod`, and `mod.submod.A` under `currentmodule:: mod.submod`.
+
+When `find_obj` returns more than one match, `resolve_xref` emits:
+
+    logger.warning(__('more than one target found for cross-reference %r: %s'),
+                   target, ', '.join(match[0] for match in matches),
+                   type='ref', subtype='python', location=node)
+    name, obj = matches[0]
+
+Since `objects` preserves insertion order and `mod.A` was inserted before `mod.submod.A`, the warning is followed by selection of `mod.A`. This explains all four warnings: the unqualified `A` in both `currentmodule` sections is processed without module context and always enters the fuzzy suffix scan. Qualified targets such as `mod.A` and `mod.submod.A` bypass the fuzzy branch because they are exact keys in `self.objects`, so they do not warn.
+
+Why `refspecific` matters
+-------------------------
+
+Even if module context were present, `PyXrefMixin.make_xref` setting `refspecific=True` for every info-field type means these references always use `searchmode == 1`, unlike an explicit unqualified role. The search mode prefers current-module/current-class candidates before falling back to global suffix matching, so with correct `py:module` context the example resolves locally before reaching the fuzzy branch. Without the context, however, `refspecific=True` turns every unqualified type name into a global suffix search across all documented modules, exactly matching the reported behavior.
+
+Candidate minimal fixes
+-----------------------
+
+1. Restore Python-specific context attachment for field xrefs by implementing `PythonDomain.process_field_xref`, mirroring `PyXRefRole.process_link`:
+
+       def process_field_xref(self, pnode: pending_xref) -> None:
+           pnode.attributes['py:module'] = self.env.ref_context.get('py:module')
+           pnode.attributes['py:class'] = self.env.ref_context.get('py:class')
+
+   `Field.make_xref` already calls this hook with the domain instance. During `DocFieldTransformer`, the directive's `ref_context` still contains the active module/class, so the pending xref receives the same context as an explicit role. In the example, `find_obj` then checks `mod.A` and `mod.submod.A` before the fuzzy suffix branch, eliminating the warnings and selecting the current module's `A`.
+
+2. Equivalently, attach the context in `PyXrefMixin.make_xref` when `env` is available, for example after the `super().make_xref(...)` call:
+
+       result['py:module'] = env.ref_context.get('py:module')
+       result['py:class'] = env.ref_context.get('py:class')
+
+   This is Python-domain-specific but avoids relying on the domain hook. It should be done in only one place to avoid duplication.
+
+3. Consider aligning implicit field xrefs with explicit roles by not setting `refspecific=True` unconditionally in `PyXrefMixin.make_xref`; set it only for targets that actually request relative searching (for example, targets beginning with `.`). However, removing `refspecific` alone is insufficient here: without `py:module`/`py:class`, an unqualified `A` in `searchmode == 0` would not find `mod.A` at all rather than resolving to the current module. Context restoration is the necessary primary change.
+
+4. Optionally harden `PythonDomain.find_obj` so `searchmode == 1` prefers the current module and parent module prefixes deterministically before the global `endswith('.' + name)` scan, rather than treating all suffix matches in arbitrary insertion order as equal candidates. This addresses the broader “current module then parent modules, not every submodule” concern when the current module does not directly contain the name.
+
+`sphinx.util.docfields` itself already provides the generic mechanism (`Field.make_xref` calling the domain hook and passing `env`); embedding `py:*` attributes there would be a layering violation. `sphinx/util/typing.py` is not involved in creating these info-field `pending_xref` nodes; `type_to_xref` and `_parse_annotation` affect signature/variable annotations and already attach module/class context when `env` is supplied.

@@ -1,0 +1,110 @@
+Root cause
+
+`Index.create_sql()` always builds `col_suffixes` from `fields_orders`:
+- ascending field -> `''`
+- descending field -> `'DESC'`
+
+So `col_suffixes` is present for every column and has the same length as the columns/opclasses. It is not omitted for ascending columns; it contains empty strings.
+
+There are two related formatting defects:
+
+1. In `Columns.__str__`, the suffix is concatenated directly:
+
+       return self.quote_name(column) + self.col_suffixes[idx]
+
+   For an empty suffix this happens to produce the quoted column with no trailing space, which is fine. For a non-empty suffix it produces no separator at all, e.g. `"name"DESC` instead of `"name" DESC`.
+
+2. `IndexColumns.__str__` is used with opclasses. It first formats:
+
+       '{} {}'.format(self.quote_name(column), self.opclasses[idx])
+
+   and then always appends another space plus `self.col_suffixes[idx]` whenever that index exists:
+
+       col = '{} {}'.format(col, self.col_suffixes[idx])
+
+   Because `self.col_suffixes[idx]` exists and is `''` for ascending columns, the `IndexError` handler is not entered. The result is `"name" text_pattern_ops ` with a trailing space before the next comma or end of string. With `'DESC'`, the result is correct because the unconditional space is needed.
+
+Thus the empty string in `col_suffixes` is being treated as though a suffix were present. The existing `try/except IndexError` only detects an absent list element, not a present-but-empty suffix.
+
+Minimal robust formatting
+
+Each optional token should be appended only when non-empty, while preserving the order:
+
+    column quote -> opclass (if applicable) -> suffix
+
+For `Columns`, retrieve the suffix defensively, then format with a separating space only if the suffix is truthy:
+
+    col = self.quote_name(column)
+    try:
+        suffix = self.col_suffixes[idx]
+    except IndexError:
+        suffix = ''
+    if suffix:
+        col = '{} {}'.format(col, suffix)
+    return col
+
+For `IndexColumns`, start with the quoted column and opclass, then conditionally append the suffix:
+
+    col = '{} {}'.format(self.quote_name(column), self.opclasses[idx])
+    try:
+        suffix = self.col_suffixes[idx]
+    except IndexError:
+        suffix = ''
+    if suffix:
+        col = '{} {}'.format(col, suffix)
+    return col
+
+The important point is to check the individual suffix value (`if suffix:`), not `if self.col_suffixes:`, because a list such as `['']` is itself truthy. This also avoids double spaces and avoids relying on post-hoc stripping. If desired for extra robustness, an empty opclass could be guarded similarly, but the required defect is the suffix handling. Token ordering must remain column, opclass, then `DESC`.
+
+Expected output fragments
+
+Using quoted column names for illustration:
+
+(a) No opclasses and `col_suffixes=['']`:
+
+    "name"
+
+No trailing space. For multiple columns with empty suffixes:
+
+    "first", "second"
+
+(b) Opclasses with `col_suffixes=['']`:
+
+    "name" text_pattern_ops
+
+No trailing space after `text_pattern_ops`. For multiple columns with empty suffixes:
+
+    "first" text_pattern_ops, "second" text_pattern_ops
+
+(c) Opclasses with a non-empty `DESC` suffix:
+
+    "name" text_pattern_ops DESC
+
+The ordering must remain `"name"`, then opclass, then `DESC`. For completeness, without opclasses the same suffix should produce:
+
+    "name" DESC
+
+rather than the current `"name"DESC`.
+
+(d) Multiple columns:
+
+    "name" text_pattern_ops, "other" text_pattern_ops DESC
+
+for `col_suffixes=['', 'DESC']` with opclasses, or without opclasses:
+
+    "name", "other" DESC
+
+Columns are joined with `', '`, and no column may acquire a trailing space because its suffix is `''`.
+
+Regression-test placement
+
+The focused tests belong in `tests/backends/test_ddl_references.py`:
+
+- Add `IndexColumns` to the imports from `django.db.backends.ddl_references`.
+- Extend `ColumnsTests` with tests using non-empty `col_suffixes`, especially `''` and `'DESC'`/mixed values, to cover the `"name"DESC` case and ensure empty suffixes add no whitespace.
+- Add a sibling `IndexColumnsTests` class (for example based on `SimpleTestCase`) that constructs `IndexColumns` with equal-length `opclasses` and `col_suffixes` and asserts exact strings for:
+  - an empty suffix with an opclass,
+  - a `DESC` suffix with an opclass,
+  - multiple columns with mixed empty/`DESC` suffixes.
+
+Existing `ColumnsTests.test_str` uses the default empty `col_suffixes=()` and therefore does not exercise either empty-string or non-empty suffix behavior. No files were modified.

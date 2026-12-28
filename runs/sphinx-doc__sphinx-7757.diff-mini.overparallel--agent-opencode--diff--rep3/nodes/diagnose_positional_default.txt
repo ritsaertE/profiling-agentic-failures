@@ -1,0 +1,71 @@
+Trace of `foo(a, b=0, /, c=1)`:
+
+1. `_parse_arglist` in `sphinx/domains/python.py` calls
+   `signature_from_str('(a, b=0, /, c=1)')`.
+
+2. In `signature_from_str` in `sphinx/util/inspect.py`, Python's AST represents this as:
+   - `args.posonlyargs = [a, b]`
+   - `args.args = [c]`
+   - `args.defaults = [0, 1]`
+
+   Python AST stores defaults for all positional parameters together in
+   `arguments.defaults`, right-aligned over the combined sequence
+   `posonlyargs + args`. Thus `0` belongs to `b`, and `1` belongs to `c`.
+
+3. The defective logic is the `posonlyargs` loop:
+
+       for arg in args.posonlyargs:
+           annotation = ast_unparse(arg.annotation) or Parameter.empty
+           params.append(Parameter(arg.arg, Parameter.POSITIONAL_ONLY,
+                                   annotation=annotation))
+
+   It never supplies a `default` argument, so all positional-only parameters
+   get `Parameter.empty` as their default. The following `args.args` loop only
+   aligns defaults against `args.args`:
+
+       if len(args.args) - i <= len(args.defaults):
+           default = ast_unparse(args.defaults[-len(args.args) + i])
+
+   For this example that still yields `c=1`, because `c` is the last positional
+   argument and `1` is the last default. But the earlier default `0` that belongs
+   to positional-only parameter `b` is never associated with it.
+
+4. Back in `_parse_arglist`, each `Parameter` is rendered into a
+   `desc_parameter`. A default is emitted only when
+   `param.default is not param.empty`. Since `b` has an empty default after
+   `signature_from_str`, the `=0` operator and inline default node are omitted.
+   The `/` separator is still inserted when moving from the positional-only
+   parameters to `c`, so the rendered signature loses only `b`'s default.
+
+Minimal correction:
+
+Compute the combined positional-parameter default offset and use it when
+creating positional-only `Parameter` objects. For example, in the
+`posonlyargs` branch:
+
+    posonlyargs = getattr(args, 'posonlyargs', [])
+    first_default = len(posonlyargs) + len(args.args) - len(args.defaults)
+    for i, arg in enumerate(posonlyargs):
+        if i >= first_default:
+            default = ast_unparse(args.defaults[i - first_default])
+        else:
+            default = Parameter.empty
+
+        annotation = ast_unparse(arg.annotation) or Parameter.empty
+        params.append(Parameter(arg.arg, Parameter.POSITIONAL_ONLY,
+                                default=default, annotation=annotation))
+
+Equivalently, the two positional-parameter loops can share the same combined
+indexing rule, `combined_index = len(posonlyargs) + i`, with default index
+`combined_index - (total_positional - len(defaults))`. The existing `args.args`
+alignment happens to work for valid ASTs because normal args are at the end of
+the combined positional list, but the positional-only branch must account for
+defaults that occur before the normal-argument defaults.
+
+Best existing test location in `tests/test_domain_py.py`:
+`test_pyfunction_signature_full_py38`. That test already exercises PEP 570 `/`
+separators and is guarded by `sys.version_info < (3, 8)`, which matches the
+syntax requirement. Add a case for a signature such as
+`.. py:function:: hello(a, b=0, /, c=1)` and assert that the `b` parameter node
+contains `desc_sig_name("b")`, `desc_sig_operator("=")`, and
+`nodes.inline("0")`, while `c` still contains its `=1` default.

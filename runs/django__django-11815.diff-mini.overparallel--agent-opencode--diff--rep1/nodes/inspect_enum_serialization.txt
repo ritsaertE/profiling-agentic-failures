@@ -1,0 +1,63 @@
+Current behavior in `django/db/migrations/serializer.py`:
+
+`EnumSerializer.serialize()` currently works as follows:
+
+1. It gets `enum_class = self.value.__class__` and `module = enum_class.__module__`.
+2. It serializes the member’s underlying value with `serializer_factory(self.value.value).serialize()`.
+3. It adds the returned value imports to `{"import %s" % module}`.
+4. It emits:
+
+   `%s.%s(%s)` with the module, enum class name, and serialized value.
+
+So `TextEnum.A` with value `'a-value'` becomes:
+
+`migrations.test_writer.TextEnum('a-value')`
+
+with imports `{'import migrations.test_writer'}`. If the enum value is a `gettext_lazy`/`Promise` object, `serializer_factory()` converts it with `str(value)`, forcing translation at migration-writing time. That is the root cause of the reported migration failure after language changes.
+
+This only applies to plain `enum.Enum`/`enum.IntEnum` members handled by `EnumSerializer`. `models.Choices` and its subclasses are caught earlier in `Serializer._registry` by `ChoicesSerializer`, which intentionally serializes `.value`; existing `test_serialize_choices` expectations should remain unchanged.
+
+The precise change needed in `EnumSerializer` is to stop serializing `.value` and instead serialize the member name with bracket lookup:
+
+    class EnumSerializer(BaseSerializer):
+        def serialize(self):
+            enum_class = self.value.__class__
+            module = enum_class.__module__
+            return (
+                "%s.%s[%r]" % (module, enum_class.__name__, self.value.name),
+                {"import %s" % module},
+            )
+
+Important conventions:
+
+- Use bracket lookup on the enum class, not constructor lookup by value: `Status['GOOD']`, not `Status('Good')`.
+- Use `%r`/`repr()` for the member name so quoting and escaping are valid Python, producing single-quoted names for ordinary identifiers.
+- Emit the fully qualified enum class (`module.EnumClass`).
+- Imports should contain only `{"import %s" % module}`. Value-dependent imports previously returned by `serializer_factory(self.value.value)` must no longer be included.
+- Never access or serialize `self.value.value`, so a lazy/translated value is never evaluated during migration serialization.
+
+Expected serialization now includes:
+
+- `migrations.test_writer.TextEnum['A']`
+- `migrations.test_writer.BinaryEnum['A']`
+- `migrations.test_writer.IntEnum['B']`
+- The issue example: `Status['GOOD']`
+
+The existing `WriterTests.test_serialize_enums` expectations in `tests/migrations/test_writer.py` must be updated from constructor/value form such as `TextEnum('a-value')` and `IntEnum(2)` to member-name form such as `TextEnum['A']` and `IntEnum['B']`, including the nested `choices=[...]` and `default=...` field strings.
+
+The appropriate test class is `WriterTests(SimpleTestCase)` in `tests/migrations/test_writer.py`. Existing helpers:
+
+- `assertSerializedResultEqual(value, expected)` compares the exact `(source, imports)` tuple returned by `MigrationWriter.serialize(value)`.
+- `assertSerializedEqual(value)` / `serialize_round_trip(value)` execute the generated imports and expression via `safe_exec()` and compare the result.
+
+Because the enum classes in `test_serialize_enums` are defined locally inside the test method and are not module attributes, exact-output assertions should use `assertSerializedResultEqual`, as the existing enum tests do. A regression test can be added in `WriterTests` or included in `test_serialize_enums`, using the already-imported lazy translation helper `_`, for example a locally defined enum with a lazy value and an assertion of the form:
+
+    class LazyEnum(enum.Enum):
+        A = _('a-value')
+
+    self.assertSerializedResultEqual(
+        LazyEnum.A,
+        ("migrations.test_writer.LazyEnum['A']", {'import migrations.test_writer'}),
+    )
+
+A field-level assertion can likewise use `MigrationWriter.serialize(field)[0]`, matching the existing `test_serialize_enums` pattern. If a module-level enum is used instead, `assertSerializedEqual` can additionally verify round-trip execution.

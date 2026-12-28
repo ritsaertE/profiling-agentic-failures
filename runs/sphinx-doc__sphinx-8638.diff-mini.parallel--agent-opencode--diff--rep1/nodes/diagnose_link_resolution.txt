@@ -1,0 +1,62 @@
+The reported link is produced by `PythonDomain.find_obj()` when resolving the pending xref generated for a doc field such as `:ivar limit:`.
+
+How the xref is created
+- `PyObject.doc_field_types` defines the `variable` field with `rolename='obj'` and names `var`, `ivar`, `cvar`.
+- `PyXrefMixin.make_xref()` marks every doc-field xref with `refspecific=True` and records `py:module` and `py:class` from the current context.
+- `PythonDomain.resolve_xref()` therefore calls `find_obj(..., type='obj', searchmode=1)`.
+- For role `obj`, `objtypes_for_role('obj')` contains every Python object type, so type filtering does not prevent matching a `data`, `attribute`, `function`, `module`, etc.
+
+Branches responsible
+1. Primary branch for the reported bug: the `searchmode == 1` fallbacks in `PythonDomain.find_obj()`:
+   - It first checks `modname + '.' + classname + '.' + name`, which is correct.
+   - If that is absent, it checks `modname + '.' + name` and then bare `name`. For `:ivar limit:` inside `pkg.Foo`, this can link a class-scoped field name to `pkg.limit` or a top-level object `limit`, although no class object `pkg.Foo.limit` exists.
+   - Finally it enters the fuzzy branch:
+     ```python
+     searchname = '.' + name
+     matches = [(oname, self.objects[oname]) for oname in self.objects
+                if oname.endswith(searchname)
+                and self.objects[oname].objtype in objtypes]
+     ```
+     This has no module/class restriction. It matches `otherpkg.mod.limit` or `otherpkg.OtherClass.limit` merely because the full name ends in `.limit`. When several such objects exist, `resolve_xref()` logs the “more than one target found” warning and then uses `matches[0]`, whose order depends on object insertion/document order. That explains both cross-package links and the seemingly random choice among duplicates.
+   - In `searchmode == 1`, there is also no class-only candidate check (`classname + '.' + name`) when `modname` is absent. A bare global can therefore win over an actual class-only object.
+
+2. Secondary precedence bug affecting generic `obj` references and annotations: the `searchmode == 0` branch checks exact names in the worst order:
+   ```python
+   if name in self.objects: ...
+   elif classname and classname + '.' + name in self.objects: ...
+   elif modname and modname + '.' + name in self.objects: ...
+   elif modname and classname and modname + '.' + classname + '.' + name in self.objects: ...
+   ```
+   Bare `name` is tried first, and `modname + '.' + classname + '.' + name` is tried last. Also, object type is explicitly ignored in this branch. Thus an unqualified `:obj:` reference, or a `type_to_xref()` generic-`obj` reference, inside a class can resolve to a global/module object or even an object of the wrong object type before the in-context `module.Class.name` object. `resolve_xref(type='attr')` can likewise accept a non-attribute object here instead of falling through to its property/method fallback.
+
+3. `resolve_xref()` contains no shortest-name or relevance ranking. Its only ambiguity handling is to warn and take `matches[0]`. Its only additional fallback is `attr` -> `meth`. Therefore there is no “shortest match” logic to blame; the wrong result comes from the unscoped fuzzy search and the inverted exact-match ordering.
+
+Minimal behavior-preserving fix
+- Compute `objtypes` in both search modes (`list(self.object_types)` for `type is None`, otherwise `self.objtypes_for_role(type)`; return `[]` when it is `None`).
+- Test exact candidates in most-specific-first order and require the candidate's `objtype` to be in `objtypes`:
+  1. `modname + '.' + classname + '.' + name`
+  2. `classname + '.' + name`
+  3. `modname + '.' + name`
+  4. bare `name`
+  This makes an in-context object win for generic `obj` as well as typed roles, while preserving the later module/bare fallback needed for references such as module-level types used inside a class.
+- Do not let suffix/fuzzy matching cross an explicit scope. At minimum, the `oname.endswith('.' + name)` fallback must be restricted to the active module/class, or used only when no module/class context is present; when a class scope is active, an unrelated `other.Class.name` or `othermodule.name` must not be accepted. Module references (`type == 'mod'`) can retain the exact-match-only rule.
+- Keep the existing `attr` -> `meth` fallback and the duplicate warning for genuinely ambiguous unscoped references.
+
+Concrete regression scenario
+```rst
+.. py:module:: pkg.a
+
+.. py:data:: limit
+
+
+.. py:module:: pkg.b
+
+.. py:data:: limit
+
+.. py:class:: Foo
+
+   :ivar limit: an unrelated instance variable
+```
+For `Foo`’s `:ivar limit:` xref, `py:module == 'pkg.b'`, `py:class == 'Foo'`, `reftype == 'obj'`, `refspecific == True`. With the current code, `pkg.b.Foo.limit` is absent, the resolver selects `pkg.b.limit` through the `modname + '.' + name` branch (or `pkg.a.limit` via the unscoped suffix branch if the module-level name is absent). It should not link to either; it should only link if an actual `pkg.b.Foo.limit` object is documented.
+
+A second regression check for generic `obj` is to document both `pkg.b.limit` and `pkg.b.Foo.limit`, then place `:obj:`limit`` inside `Foo`’s description. Because no leading dot is used, this has `searchmode == 0`; the current bare/module-first ordering can return `pkg.b.limit` before the in-context `pkg.b.Foo.limit`. After the ordering and objtype filtering fix, `pkg.b.Foo.limit` is returned first.

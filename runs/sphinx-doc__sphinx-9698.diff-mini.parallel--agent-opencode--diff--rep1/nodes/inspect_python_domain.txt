@@ -1,0 +1,126 @@
+Findings
+--------
+
+1. Index-entry generation path
+
+`sphinx/domains/python.py`
+
+- `PyObject.add_target_and_index()` appends the primary index entry:
+
+```python
+if 'noindexentry' not in self.options:
+    indextext = self.get_index_text(modname, name_cls)
+    if indextext:
+        self.indexnode['entries'].append(('single', indextext, node_id, '', None))
+```
+
+- `PyMethod` inherits this method and supplies the text through `PyMethod.get_index_text()`.
+- `PyFunction` overrides `add_target_and_index()` and adds its own `name()` entries, so it is unaffected.
+- `PyProperty.get_index_text()` already returns entries without parentheses:
+  - `'%s (%s property)'`
+  - `'%s (in module %s)'`
+  - bare `name`
+
+2. Why `py:method` + `:property:` gets parentheses
+
+`PyMethod.get_index_text()` in `sphinx/domains/python.py` unconditionally formats the name with `()`:
+
+```python
+name, cls = name_cls
+try:
+    clsname, methname = name.rsplit('.', 1)
+    if modname and self.env.config.add_module_names:
+        clsname = '.'.join([modname, clsname])
+except ValueError:
+    if modname:
+        return _('%s() (in module %s)') % (name, modname)
+    else:
+        return '%s()' % name
+
+if 'classmethod' in self.options:
+    return _('%s() (%s class method)') % (methname, clsname)
+elif 'property' in self.options:
+    return _('%s() (%s property)') % (methname, clsname)
+elif 'staticmethod' in self.options:
+    return _('%s() (%s static method)') % (methname, clsname)
+else:
+    return _('%s() (%s method)') % (methname, clsname)
+```
+
+The `:property:` option suppresses the argument list in the signature via `PyMethod.needs_arglist()`, and changes the signature prefix via `get_signature_prefix()`, but `get_index_text()` still hardcodes `()` for the property branch. In contrast, `PyProperty.get_index_text()` never adds `()`.
+
+3. Required edit
+
+In `PyMethod.get_index_text()`, suppress parentheses only in the `property` branches, leaving methods, functions, classmethods, staticmethods, and `PyProperty` unchanged. One consistent implementation:
+
+```python
+def get_index_text(self, modname: str, name_cls: Tuple[str, str]) -> str:
+    name, cls = name_cls
+    try:
+        clsname, methname = name.rsplit('.', 1)
+        if modname and self.env.config.add_module_names:
+            clsname = '.'.join([modname, clsname])
+    except ValueError:
+        if modname:
+            if 'property' in self.options:
+                return _('%s (in module %s)') % (name, modname)
+            else:
+                return _('%s() (in module %s)') % (name, modname)
+        else:
+            if 'property' in self.options:
+                return name
+            else:
+                return '%s()' % name
+
+    if 'classmethod' in self.options:
+        return _('%s() (%s class method)') % (methname, clsname)
+    elif 'property' in self.options:
+        return _('%s (%s property)') % (methname, clsname)
+    elif 'staticmethod' in self.options:
+        return _('%s() (%s static method)') % (methname, clsname)
+    else:
+        return _('%s() (%s method)') % (methname, clsname)
+```
+
+Notes:
+- The dotted-name case `Foo.bar` (the reported reproduction) goes through the `try` block, so changing the `elif 'property'` branch fixes the main issue.
+- The `ValueError` branches handle unqualified top-level `py:method` names with `:property:`; making these parenthesized-free keeps behavior consistent with `PyProperty`.
+- `self.objtype` remains `'method'` for `py:method` with `:property:`; this fix only changes index text.
+- `PyProperty.get_index_text()` already produces `'baz (Foo property)'`, so no change there.
+
+4. Existing tests and best regression-test location
+
+`tests/test_domain_py.py` uses:
+
+- `restructuredtext.parse(app, text)` to parse reStructuredText into a doctree.
+- `assert_node(...)` and `addnodes.index` inspection to verify index entries, e.g.:
+
+```python
+assert_node(doctree[1][1][8], addnodes.index,
+            entries=[('single', 'meth5() (Class property)', 'Class.meth5', '', None)])
+```
+
+The existing `test_pymethod_options()` already contains a `:property:` case (`meth5`) and is the natural place to update the expected entry:
+
+```python
+# :property:
+assert_node(doctree[1][1][8], addnodes.index,
+            entries=[('single', 'meth5 (Class property)', 'Class.meth5', '', None)])
+```
+
+Recommended additional focused regression test near the method/property tests, using the same style:
+
+```python
+def test_pymethod_property_index(app):
+    text = (".. py:method:: Foo.bar\n"
+            "   :property:\n"
+            "\n"
+            ".. py:property:: Foo.baz\n")
+    doctree = restructuredtext.parse(app, text)
+    assert_node(doctree[0], addnodes.index,
+                entries=[('single', 'bar (Foo property)', 'Foo.bar', '', None)])
+    assert_node(doctree[2], addnodes.index,
+                entries=[('single', 'baz (Foo property)', 'Foo.baz', '', None)])
+```
+
+If also covering module-level/unqualified properties, assert that `py:method` + `:property:` entries contain no `()` in both module and bare-name cases, while a normal `py:method` assertion such as `meth1() (Class method)` remains unchanged.

@@ -1,0 +1,326 @@
+diff --git a/sphinx/builders/linkcheck.py b/sphinx/builders/linkcheck.py
+index dd5317087..ae220d5d5 100644
+--- a/sphinx/builders/linkcheck.py
++++ b/sphinx/builders/linkcheck.py
+@@ -9,6 +9,7 @@
+ """
+ 
+ import json
++import posixpath
+ import queue
+ import re
+ import socket
+@@ -92,6 +93,8 @@ class CheckExternalLinksBuilder(Builder):
+         self.good = set()       # type: Set[str]
+         self.broken = {}        # type: Dict[str, str]
+         self.redirected = {}    # type: Dict[str, Tuple[str, int]]
++        self._anchors = {}      # type: Dict[str, Set[str]]
++        self._local_links = {}  # type: Dict[Tuple[str, str], Tuple[str, str, int]]
+         # set a timeout for non-responding servers
+         socket.setdefaulttimeout(5.0)
+         # create output file
+@@ -246,6 +249,252 @@ class CheckExternalLinksBuilder(Builder):
+             status, info, code = check()
+             self.rqueue.put((uri, docname, lineno, status, info, code))
+ 
++    def _is_docname(self, docname: str) -> bool:
++        if (not docname or docname.startswith('/') or docname == '..' or
++                docname.startswith('../')):
++            return False
++        if '..' in docname.split('/'):
++            return False
++        if docname in self.env.found_docs or docname in self.env.all_docs:
++            return True
++
++        # Fall back to checking whether a source file exists for this docname.
++        try:
++            filename = self.env.doc2path(docname, base=True)
++            if path.isfile(filename):
++                return True
++        except Exception:
++            pass
++
++        # Also accept a plain .rst source file even if it was not discovered.
++        try:
++            parts = docname.split('/')
++            filename = path.join(self.srcdir, *(parts[:-1] + [parts[-1] + '.rst']))
++            return path.isfile(filename)
++        except Exception:
++            return False
++
++    def _is_generated_path(self, pathname: str) -> bool:
++        if not pathname:
++            return False
++        lower = pathname.lower()
++        if lower.endswith('.html'):
++            pathname = pathname[:-5]
++        elif lower.endswith('.htm'):
++            pathname = pathname[:-4]
++        top_level = pathname.split('/')[0] if pathname else ''
++        if top_level in ('_downloads', '_images', '_static', '_sources'):
++            return True
++        return pathname in ('genindex', 'py-modindex', 'modindex', 'search')
++
++    def _get_anchor_ids(self, docname: str,
++                        doctree: Node = None) -> Tuple[Set[str], bool]:
++        if doctree is None and docname in self._anchors:
++            return self._anchors[docname], True
++
++        anchors = set(self._anchors.get(docname, set()))
++        loaded = False
++
++        if doctree is None:
++            try:
++                doctree = self.env.get_doctree(docname)
++            except Exception:
++                doctree = None
++
++        if doctree is not None:
++            try:
++                for node in doctree.traverse(nodes.Element):
++                    ids = getattr(node, 'attributes', {}).get('ids')
++                    if ids:
++                        anchors.update(ids)
++                loaded = True
++            except Exception:
++                loaded = False
++
++        # Include labels registered in the standard domain for this document.
++        try:
++            std_domain = self.env.domains.get('std')
++        except Exception:
++            std_domain = None
++        if std_domain is not None:
++            label_sets = []  # type: List[Dict]
++            try:
++                labels = getattr(std_domain, 'labels', None)
++                if labels is None:
++                    labels = getattr(std_domain, 'data', {}).get('labels', {})
++                if labels:
++                    label_sets.append(labels)
++            except Exception:
++                pass
++            try:
++                anonlabels = getattr(std_domain, 'anonlabels', None)
++                if anonlabels is None:
++                    anonlabels = getattr(std_domain, 'data', {}).get('anonlabels', {})
++                if anonlabels:
++                    label_sets.append(anonlabels)
++            except Exception:
++                pass
++            for labels in label_sets:
++                try:
++                    items = labels.items()
++                except Exception:
++                    continue
++                for label, value in items:
++                    try:
++                        label_docname, labelid = value[0], value[1]
++                    except Exception:
++                        continue
++                    if label_docname == docname:
++                        anchors.add(labelid)
++
++        if loaded:
++            self._anchors[docname] = anchors
++        return anchors, loaded
++
++    def _is_valid_anchor(self, docname: str, doctree: Node,
++                         raw_fragment: str, fragment: str) -> bool:
++        if not self.app.config.linkcheck_anchors:
++            return True
++        for rex in self.anchors_ignore:
++            if rex.match(raw_fragment):
++                return True
++
++        anchors, loaded = self._get_anchor_ids(docname, doctree)
++        if not loaded:
++            # Do not turn an unreadable target doctree into a false failure.
++            return True
++        return fragment in anchors
++
++    def _check_local_link(self, uri: str, docname: str,
++                          doctree: Node) -> Tuple[str, str, int]:
++        cache_key = (docname, uri)
++        if cache_key in self._local_links:
++            return self._local_links[cache_key]
++
++        try:
++            parsed = urlparse(uri)
++        except ValueError:
++            result = ('local', '', 0)
++            self._local_links[cache_key] = result
++            return result
++
++        raw_path = unquote(parsed.path)
++        raw_fragment = parsed.fragment
++        fragment = unquote(raw_fragment)
++
++        # A fragment-only URI refers to the current document.
++        if not raw_path:
++            if not fragment:
++                if uri.startswith('#'):
++                    result = ('unchecked', '', 0)
++                else:
++                    result = ('local', '', 0)
++                self._local_links[cache_key] = result
++                return result
++
++            if not self._is_valid_anchor(docname, doctree,
++                                         raw_fragment, fragment):
++                result = ('broken', __("Anchor '%s' not found") % fragment, 0)
++                self._local_links[cache_key] = result
++                return result
++
++            result = ('local', '', 0)
++            self._local_links[cache_key] = result
++            return result
++
++        trailing_slash = raw_path.endswith('/')
++
++        # Normalize the path relative to the current document directory, or the
++        # source root if it starts with a leading slash.
++        if raw_path.startswith('/'):
++            stripped = raw_path.lstrip('/')
++            rel_path = posixpath.normpath(stripped) if stripped else ''
++        else:
++            docdir = posixpath.dirname(docname)
++            joined = posixpath.join(docdir, raw_path) if docdir else raw_path
++            rel_path = posixpath.normpath(joined)
++
++        if rel_path == '.':
++            rel_path = ''
++
++        root_raw = raw_path.lstrip('/')
++        root_rel = posixpath.normpath(root_raw) if root_raw else ''
++        if root_rel == '.':
++            root_rel = ''
++
++        # Sphinx-generated output files/directories are not present in the
++        # source tree; do not report them as broken.
++        if (self._is_generated_path(rel_path) or
++                self._is_generated_path(root_rel)):
++            result = ('local', '', 0)
++            self._local_links[cache_key] = result
++            return result
++
++        # Build candidate docnames for generated document targets.
++        target = rel_path
++        lower_target = target.lower()
++        if lower_target.endswith('.html'):
++            target = target[:-5]
++        elif lower_target.endswith('.htm'):
++            target = target[:-4]
++
++        candidates = []  # type: List[str]
++        if target:
++            candidates.append(target)
++        if trailing_slash:
++            if target:
++                candidates.append(posixpath.join(target, 'index'))
++            else:
++                candidates.append('index')
++                if self.config.master_doc not in candidates:
++                    candidates.append(self.config.master_doc)
++
++        target_docname = None
++        for candidate in candidates:
++            if self._is_docname(candidate):
++                target_docname = candidate
++                break
++
++        if target_docname is not None:
++            if fragment:
++                target_doctree = doctree if target_docname == docname else None
++                if not self._is_valid_anchor(target_docname, target_doctree,
++                                             raw_fragment, fragment):
++                    result = ('broken', __("Anchor '%s' not found") % fragment, 0)
++                    self._local_links[cache_key] = result
++                    return result
++            result = ('local', '', 0)
++            self._local_links[cache_key] = result
++            return result
++
++        # Check for a physical source/static/download target relative to the
++        # document directory or the source root.
++        physical_paths = []  # type: List[str]
++        if rel_path and rel_path != '..' and not rel_path.startswith('../'):
++            physical_paths.append(rel_path)
++        if (root_rel and root_rel != '..' and
++                not root_rel.startswith('../') and
++                root_rel not in physical_paths):
++            physical_paths.append(root_rel)
++
++        srcdir = path.abspath(self.srcdir)
++        srcdir_prefix = srcdir if srcdir.endswith(path.sep) else srcdir + path.sep
++        for physical_path in physical_paths:
++            try:
++                abs_path = path.abspath(path.join(srcdir, physical_path))
++                if abs_path != srcdir and not abs_path.startswith(srcdir_prefix):
++                    continue
++                if path.exists(abs_path):
++                    result = ('local', '', 0)
++                    self._local_links[cache_key] = result
++                    return result
++            except (OSError, ValueError):
++                continue
++
++        result = ('broken', __('local link not found: %s') % uri, 0)
++        self._local_links[cache_key] = result
++        return result
++
+     def process_result(self, result: Tuple[str, str, int, str, str, int]) -> None:
+         uri, docname, lineno, status, info, code = result
+ 
+@@ -300,7 +549,7 @@ class CheckExternalLinksBuilder(Builder):
+             self.write_linkstat(linkstat)
+ 
+     def get_target_uri(self, docname: str, typ: str = None) -> str:
+-        return ''
++        return docname
+ 
+     def get_outdated_docs(self) -> Set[str]:
+         return self.env.found_docs
+@@ -317,9 +566,40 @@ class CheckExternalLinksBuilder(Builder):
+             if 'refuri' not in refnode:
+                 continue
+             uri = refnode['refuri']
++            if not isinstance(uri, str):
++                uri = '' if uri is None else str(uri)
+             lineno = get_node_line(refnode)
+-            self.wqueue.put((uri, docname, lineno), False)
+-            n += 1
++
++            if not uri or uri.startswith(('mailto:', 'ftp:', 'http:', 'https:')):
++                # Keep non-local and explicitly non-checked URIs on the
++                # existing worker path unchanged.
++                self.wqueue.put((uri, docname, lineno), False)
++                n += 1
++                continue
++
++            status = info = code = None
++            for rex in self.to_ignore:
++                if rex.match(uri):
++                    status, info, code = 'ignored', '', 0
++                    break
++
++            if status is None:
++                try:
++                    parsed = urlparse(uri)
++                except ValueError:
++                    status, info, code = 'local', '', 0
++                else:
++                    if parsed.scheme or parsed.netloc:
++                        # Unsupported schemes and network-path references retain
++                        # the existing informational 'local' status.
++                        status, info, code = 'local', '', 0
++                    else:
++                        status, info, code = \
++                            self._check_local_link(uri, docname, doctree)
++
++            if status == 'broken':
++                self.broken[uri] = info
++            self.process_result((uri, docname, lineno, status, info, code))
+ 
+         # image nodes
+         for imgnode in doctree.traverse(nodes.image):

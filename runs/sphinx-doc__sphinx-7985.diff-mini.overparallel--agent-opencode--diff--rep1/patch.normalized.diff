@@ -1,0 +1,190 @@
+--- a/sphinx/builders/linkcheck.py
++++ b/sphinx/builders/linkcheck.py
+@@ -11,6 +11,7 @@
+ import json
+ import queue
+ import re
++import posixpath
+ import socket
+ import threading
+ from html.parser import HTMLParser
+@@ -84,7 +85,8 @@
+         self.auth = [(re.compile(pattern), auth_info) for pattern, auth_info
+                      in self.app.config.linkcheck_auth]
+         self.good = set()       # type: Set[str]
+         self.broken = {}        # type: Dict[str, str]
+         self.redirected = {}    # type: Dict[str, Tuple[str, int]]
++        self._anchors = {}      # type: Dict[str, Any]
+         # set a timeout for non-responding servers
+         socket.setdefaulttimeout(5.0)
+@@ -216,9 +218,18 @@
+         def check() -> Tuple[str, str, int]:
+             # check for various conditions without bothering the network
+-            if len(uri) == 0 or uri.startswith(('#', 'mailto:', 'ftp:')):
++            if len(uri) == 0:
+                 return 'unchecked', '', 0
++            elif uri.startswith('#'):
++                return 'local', '', 0
++            elif uri.startswith('//'):
++                return 'unchecked', '', 0
++            elif urlparse(uri).scheme.lower() not in ('', 'http', 'https'):
++                if urlparse(uri).scheme.lower() == 'data':
++                    return 'working', 'data uri', 0
++                else:
++                    return 'unchecked', '', 0
+             elif not uri.startswith(('http:', 'https:')):
+                 return 'local', '', 0
+             elif uri in self.good:
+                 return 'working', 'old', 0
+             elif uri in self.broken:
+@@ -259,6 +270,11 @@
+     def process_result(self, result: Tuple[str, str, int, str, str, int]) -> None:
+         uri, docname, lineno, status, info, code = result
+ 
++        if status == 'local':
++            status, info = self.check_local_link(docname, uri)
++            if status == 'broken':
++                self.broken[uri] = info
++
+         filename = self.env.doc2path(docname, None)
+         linkstat = dict(filename=filename, lineno=lineno,
+                         status=status, code=code, uri=uri,
+@@ -305,7 +321,7 @@
+             self.write_linkstat(linkstat)
+ 
+     def get_target_uri(self, docname: str, typ: str = None) -> str:
+-        return ''
++        return docname + '.html'
+ 
+     def get_outdated_docs(self) -> Set[str]:
+         return self.env.found_docs
+@@ -317,6 +333,7 @@
+     def write_doc(self, docname: str, doctree: Node) -> None:
+         logger.info('')
+         n = 0
+ 
++        self._anchors[docname] = self._collect_anchors(doctree)
+         # reference nodes
+         for refnode in doctree.traverse(nodes.reference):
+             if 'refuri' not in refnode:
+@@ -342,7 +359,120 @@
+         if self.broken:
+             self.app.statuscode = 1
+ 
++    def _collect_anchors(self, doctree: Node) -> Set[str]:
++        anchors = set()  # type: Set[str]
++        for node in doctree.traverse(nodes.Element):
++            anchors.update(node.get('ids') or [])
++            anchors.update(node.get('names') or [])
++        return anchors
++
++    def _get_document_anchors(self, docname: str) -> Any:
++        if docname in self._anchors:
++            return self._anchors[docname]
++
++        try:
++            doctree = self.env.get_doctree(docname)
++            anchors = self._collect_anchors(doctree)
++        except Exception:
++            anchors = None
++
++        self._anchors[docname] = anchors
++        return anchors
++
++    def _find_document(self, relpath: str, is_dir: bool = False) -> Any:
++        found_docs = self.env.found_docs
++        if relpath in found_docs:
++            return relpath
++
++        for suffix in ('.html', '.htm'):
++            if relpath.endswith(suffix):
++                candidate = relpath[:-len(suffix)]
++                if candidate in found_docs:
++                    return candidate
++
++        suffixes = self.config.source_suffix
++        if suffixes is None:
++            suffixes = []
++        if isinstance(suffixes, dict):
++            suffixes = list(suffixes)
++        elif isinstance(suffixes, str):
++            suffixes = [suffixes]
++        for suffix in suffixes:
++            if suffix and relpath.endswith(suffix):
++                candidate = relpath[:-len(suffix)]
++                if candidate in found_docs:
++                    return candidate
++
++        if is_dir:
++            candidate = posixpath.join(relpath, 'index') if relpath else 'index'
++            if candidate in found_docs:
++                return candidate
++
++        return None
++
++    def check_local_link(self, docname: str, uri: str) -> Tuple[str, str]:
++        parsed = urlparse(uri)
++        if parsed.scheme and parsed.scheme.lower() not in ('http', 'https'):
++            return 'local', ''
++
++        raw_path = parsed.path
++        anchor = unquote(parsed.fragment) if parsed.fragment else ''
++
++        if raw_path == '':
++            target_doc = docname
++        else:
++            decoded_path = unquote(raw_path)
++            is_dir = decoded_path.endswith('/')
++
++            if decoded_path.startswith('/'):
++                relpath = decoded_path.lstrip('/')
++            else:
++                docdir = posixpath.dirname(docname)
++                relpath = posixpath.join(docdir, decoded_path) if docdir else decoded_path
++
++            relpath = posixpath.normpath(relpath)
++            if relpath == '.':
++                relpath = ''
++            if relpath == '..' or relpath.startswith('../') or relpath.startswith('/'):
++                return 'broken', 'local file not found'
++
++            if any(part in ('_downloads', '_images', '_static', '_sources')
++                   for part in relpath.split('/')):
++                return 'local', ''
++
++            target_doc = self._find_document(relpath, is_dir)
++            if target_doc is None:
++                if relpath == '':
++                    exists = path.isdir(self.srcdir)
++                else:
++                    filename = path.join(self.srcdir, *relpath.split('/'))
++                    exists = path.exists(filename)
++
++                if not exists and not decoded_path.startswith('/'):
++                    root_rel = posixpath.normpath(decoded_path)
++                    if (root_rel not in ('', '.', '..') and
++                            not root_rel.startswith('../')):
++                        filename = path.join(self.srcdir, *root_rel.split('/'))
++                        exists = path.exists(filename)
++
++                if not exists:
++                    return 'broken', 'local file not found'
++                return 'local', ''
++
++        if anchor and self.app.config.linkcheck_anchors:
++            for rex in self.anchors_ignore:
++                if rex.match(anchor):
++                    return 'local', ''
++
++            anchors = self._get_document_anchors(target_doc)
++            if anchors is None:
++                return 'local', ''
++            if anchor not in anchors:
++                return 'broken', __("Anchor '%s' not found") % anchor
++
++        return 'local', ''
++
+     def write_entry(self, what: str, docname: str, filename: str, line: int,
+                     uri: str) -> None:
+         with open(path.join(self.outdir, 'output.txt'), 'a') as output:
+             output.write("%s:%s: [%s] %s\n" % (filename, line, what, uri))

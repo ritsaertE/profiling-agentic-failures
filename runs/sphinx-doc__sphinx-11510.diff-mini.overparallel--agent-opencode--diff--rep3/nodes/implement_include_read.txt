@@ -1,0 +1,110 @@
+```diff
+--- a/sphinx/events.py
++++ b/sphinx/events.py
+@@ -29,6 +29,7 @@ core_events = {
+     'env-before-read-docs': 'env, docnames',
+     'env-check-consistency': 'env',
+     'source-read': 'docname, source text',
++    'include-read': 'relative_path, parent_docname, content',
+     'doctree-read': 'the doctree before being pickled',
+     'env-merge-info': 'env, read docnames, other env instance',
+     'missing-reference': 'env, node, contnode',
+--- a/sphinx/directives/other.py
++++ b/sphinx/directives/other.py
+@@ -1,12 +1,14 @@
+ from __future__ import annotations
+ 
++import io
++import os
+ import re
+ from typing import TYPE_CHECKING, Any, cast
+ 
+ from docutils import nodes
+ from docutils.parsers.rst import directives
++from docutils.parsers.rst.directives import misc
+ from docutils.parsers.rst.directives.admonitions import BaseAdmonition
+ from docutils.parsers.rst.directives.misc import Class
+ from docutils.parsers.rst.directives.misc import Include as BaseInclude
+@@ -438,6 +440,77 @@ class Include(BaseInclude, SphinxDirective):
+         rel_filename, filename = self.env.relfn2path(self.arguments[0])
+         self.arguments[0] = filename
+         self.env.note_included(filename)
+-        return super().run()
++
++        env = self.state_machine.document.settings.env
++        original_include_file = misc.include_file
++
++        def include_file_wrapper(path: str, *args: Any, **kwargs: Any) -> Any:
++            # Resolve the path to the included file.
++            if not os.path.isabs(path):
++                source = self.state_machine.input_lines.source(
++                    self.lineno - self.state_machine.input_offset - 1)
++                source_dir = os.path.dirname(os.path.abspath(source))
++                included_path = os.path.normpath(os.path.join(source_dir, path))
++            else:
++                included_path = os.path.normpath(path)
++
++            # Read the included file to emit the include-read event.
++            settings = self.state_machine.document.settings
++            encoding = self.options.get('encoding', settings.input_encoding)
++            error_handler = settings.input_encoding_error_handler
++            try:
++                if encoding:
++                    with open(included_path, 'r', encoding=encoding,
++                              errors=error_handler) as f:
++                        content = f.read()
++                else:
++                    with open(included_path, 'r', errors=error_handler) as f:
++                        content = f.read()
++            except OSError:
++                # Let docutils report the error.
++                return original_include_file(path, *args, **kwargs)
++
++            relative_path = os.path.relpath(included_path, env.srcdir)
++            arg = [content]
++            env.events.emit('include-read', relative_path, env.docname, arg)
++
++            if arg[0] == content:
++                return original_include_file(path, *args, **kwargs)
++
++            # The included content was modified.  Use a fake ``open`` to make
++            # docutils read the modified content while preserving all the
++            # processing of docutils include options.
++            sentinel = object()
++            previous_open = getattr(misc, 'open', sentinel)
++            real_open = open
++            included_path_norm = os.path.normcase(
++                os.path.abspath(os.fsdecode(included_path))
++            )
++
++            def _open(file: Any, *open_args: Any, **open_kwargs: Any) -> Any:
++                try:
++                    file_path = os.path.normcase(
++                        os.path.abspath(os.fsdecode(os.fspath(file)))
++                    )
++                except (TypeError, ValueError):
++                    file_path = None
++                if file_path == included_path_norm:
++                    return io.StringIO(arg[0])
++                if previous_open is sentinel:
++                    return real_open(file, *open_args, **open_kwargs)
++                return previous_open(file, *open_args, **open_kwargs)
++
++            setattr(misc, 'open', _open)
++            try:
++                return original_include_file(path, *args, **kwargs)
++            finally:
++                if previous_open is sentinel:
++                    delattr(misc, 'open')
++                else:
++                    setattr(misc, 'open', previous_open)
++
++        misc.include_file = include_file_wrapper
++        try:
++            return super().run()
++        finally:
++            misc.include_file = original_include_file
+ 
+ 
+ def setup(app: Sphinx) -> dict[str, Any]:
+```

@@ -1,0 +1,169 @@
+diff --git a/sphinx/ext/autodoc/__init__.py b/sphinx/ext/autodoc/__init__.py
+--- a/sphinx/ext/autodoc/__init__.py
++++ b/sphinx/ext/autodoc/__init__.py
+@@ -319,7 +319,15 @@ class Documenter:
+ 
+     def get_attr(self, obj: Any, name: str, *defargs: Any) -> Any:
+         """getattr() override for types such as Zope interfaces."""
+-        return autodoc_attrgetter(self.env.app, obj, name, *defargs)
++        if isinstance(obj, type):
++            return inspect.get_class_member(
++                obj, name,
++                lambda cls, name: autodoc_attrgetter(self.env.app, cls, name, *defargs)
++            )
++        else:
++            return autodoc_attrgetter(self.env.app, obj, name, *defargs)
+ 
+     @classmethod
+     def can_document_member(cls, member: Any, membername: str, isattr: bool, parent: Any
+diff --git a/sphinx/ext/autodoc/importer.py b/sphinx/ext/autodoc/importer.py
+--- a/sphinx/ext/autodoc/importer.py
++++ b/sphinx/ext/autodoc/importer.py
+@@ -18,8 +18,8 @@ from sphinx.deprecation import RemovedInSphinx50Warning
+ from sphinx.ext.autodoc.mock import ismock, undecorate
+ from sphinx.pycode import ModuleAnalyzer, PycodeError
+ from sphinx.util import logging
+-from sphinx.util.inspect import (getannotations, getmro, getslots, isclass, isenumclass,
+-                                 safe_getattr)
++from sphinx.util.inspect import (getannotations, get_class_member, getmro, getslots,
++                                 isclass, isenumclass, safe_getattr)
+ 
+ if False:
+     # For type annotation
+@@ -225,7 +225,7 @@ def get_object_members(subject: Any, objpath: List[str], attrgetter: Callable,
+     # other members
+     for name in dir(subject):
+         try:
+-            value = attrgetter(subject, name)
++            value = get_class_member(subject, name, attrgetter)
+             directly_defined = name in obj_dict
+             name = unmangle(subject, name)
+             if name and name not in members:
+@@ -274,7 +274,7 @@ def get_class_members(subject: Any, objpath: List[str], attrgetter: Callable
+     # other members
+     for name in dir(subject):
+         try:
+-            value = attrgetter(subject, name)
++            value = get_class_member(subject, name, attrgetter)
+             if ismock(value):
+                 value = undecorate(value)
+ 
+diff --git a/sphinx/util/inspect.py b/sphinx/util/inspect.py
+--- a/sphinx/util/inspect.py
++++ b/sphinx/util/inspect.py
+@@ -427,7 +427,32 @@ def safe_getattr(obj: Any, name: str, *defargs: Any) -> Any:
+         if defargs:
+             return defargs[0]
+ 
+         raise AttributeError(name) from exc
+ 
+ 
++def get_class_member(cls: Any, name: str, attrgetter: Callable = safe_getattr,
++                     *defargs: Any) -> Any:
++    """Get a class member, including inherited member.
++
++    :param cls: A class to get the member from
++    :param name: A name of the member
++    :param attrgetter: A function to get an attribute
++    """
++    for basecls in getmro(cls):
++        if name in basecls.__dict__:
++            member = basecls.__dict__[name]
++            if isinstance(member, classmethod):
++                member = member.__func__
++
++            if isinstance(member, property):
++                return member
++            else:
++                break
++
++    if callable(attrgetter):
++        return attrgetter(cls, name, *defargs)
++    else:
++        return safe_getattr(cls, name, attrgetter, *defargs)
++
++
+ def object_description(object: Any) -> str:
+     """A repr() implementation that returns text safe to use in reST context."""
+     if isinstance(object, dict):
+diff --git a/tests/test_ext_autodoc_autoproperty.py b/tests/test_ext_autodoc_autoproperty.py
+--- a/tests/test_ext_autodoc_autoproperty.py
++++ b/tests/test_ext_autodoc_autoproperty.py
+@@ -9,6 +9,8 @@
+     :license: BSD, see LICENSE for details.
+ """
+ 
++import sys
++
+ import pytest
+ 
+ from .test_ext_autodoc import do_autodoc
+@@ -25,3 +27,30 @@ def test_properties(app):
+         '   docstring',
+         '',
+     ]
++
++
++@pytest.mark.skipif(sys.version_info < (3, 9),
++                    reason='classmethod cannot wrap property descriptors before Python 3.9')
++@pytest.mark.sphinx('html', testroot='root')
++def test_classmethod_wrapped_property(app):
++    options = {'members': None, 'inherited-members': None}
++
++    actual = do_autodoc(app, 'class', 'autodoc_class_property.BaseClass', options)
++    text = '\n'.join(actual)
++    assert '.. py:property:: BaseClass.baseclass_class_property' in text
++    assert 'Documented base class property.' in text
++    assert '.. py:property:: BaseClass.baseclass_abstract_class_property' in text
++    assert 'Documented abstract base class property.' in text
++
++    actual = do_autodoc(app, 'class', 'autodoc_class_property.SubClass', options)
++    text = '\n'.join(actual)
++    assert '.. py:property:: SubClass.baseclass_class_property' in text
++    assert 'Overridden base class property.' in text
++    assert '.. py:property:: SubClass.subclass_class_property' in text
++    assert 'Documented subclass class property.' in text
++    assert ('.. py:property:: SubClass.baseclass_abstract_class_property'
++            in text)
++    assert 'Documented abstract base class property.' in text
+diff --git a/tests/roots/test-root/autodoc_class_property.py b/tests/roots/test-root/autodoc_class_property.py
+new file mode 100644
+--- /dev/null
++++ b/tests/roots/test-root/autodoc_class_property.py
+@@ -0,0 +1,36 @@
++"""Test module for classmethod-wrapped properties."""
++
++from abc import abstractmethod
++
++
++class BaseClass:
++    """Base class with class properties."""
++
++    @classmethod
++    @property
++    def baseclass_class_property(cls):
++        """Documented base class property."""
++        return 'baseclass_class_property'
++
++    @classmethod
++    @property
++    @abstractmethod
++    def baseclass_abstract_class_property(cls):
++        """Documented abstract base class property."""
++        return 'baseclass_abstract_class_property'
++
++
++class SubClass(BaseClass):
++    """Subclass exercising inherited and overridden class properties."""
++
++    @classmethod
++    @property
++    def baseclass_class_property(cls):
++        """Overridden base class property."""
++        return 'overridden_baseclass_class_property'
++
++    @classmethod
++    @property
++    def subclass_class_property(cls):
++        """Documented subclass class property."""
++        return 'subclass_class_property'

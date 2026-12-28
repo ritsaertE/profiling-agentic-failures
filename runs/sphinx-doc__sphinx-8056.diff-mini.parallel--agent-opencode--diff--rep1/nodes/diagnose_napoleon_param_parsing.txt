@@ -1,0 +1,35 @@
+ROOT CAUSE
+
+The NumPy and Google parsers retain a multi-name parameter as one logical field until formatting:
+
+- `_parse()` maps the Parameters section to `_parse_parameters_section`.
+- `_parse_parameters_section()` calls `_consume_fields()`.
+- `_consume_fields()` repeatedly calls `_consume_field()` and appends one tuple `(_name, _type, _desc)` per source line.
+- For `x1, x2 : array_like, optional`, `NumpyDocstring._consume_field()` produces `_name == "x1, x2"` and `_type == converted "array_like, optional"`. `NumpyDocstring._escape_args_and_kwargs()` only escapes individual comma-separated names and rejoins them; it does not split the returned tuple. Google’s `_consume_field()` likewise returns a comma-containing `_name`.
+- When `napoleon_use_param` is true, `_parse_parameters_section()` calls `_format_docutils_params(fields)`. That method iterates once per tuple and emits `:param x1, x2:` and `:type x1, x2: ...`. The Python domain therefore receives one field whose argument is the literal string `x1, x2`, not separate `x1` and `x2` parameter fields. The converted optional/type information is attached to that same combined field, which is why it is not represented correctly for individual parameters.
+
+The defect is at the docutils-field emission boundary, not in `_convert_numpy_type_spec()`: the type spec has already been converted, but it is emitted once under the combined field name.
+
+CONCRETE EDIT LIST
+
+1. Change `GoogleDocstring._format_docutils_params()` (shared by Google and inherited by NumPy):
+   - After computing/cleaning `_desc`, derive a list of names from `_name`.
+   - If `_name` is nonempty and contains a comma, split on comma and strip/filter the parts; e.g. `[n.strip() for n in _name.split(',') if n.strip()]`.
+   - Otherwise use `[_name]`, including the `_name == ''` case so unnamed fields are emitted exactly once as before.
+   - Wrap the existing `:param`/`:type` emission in a loop over those names. Emit the full `:field_role name:` block and, if present, `:type_role name: _type` for each split name, reusing the same description and type. Preserve the existing `_strip_empty`, `_fix_field_desc`, `_format_block`, and trailing-blank-line behavior.
+   - This produces separate docutils fields such as `:param x1:` / `:type x1:` and `:param x2:` / `:type x2:`.
+
+2. Verify the gating call site:
+   - `_parse_parameters_section()` already calls `_format_docutils_params()` only when `napoleon_use_param` is true; its false branch calls `_format_fields()` and must remain unchanged, preserving the combined `**x1, x2** ...` behavior.
+
+3. Account for the other direct call site:
+   - `_parse_keyword_arguments_section()` also calls `_format_docutils_params()` when `napoleon_use_keyword` is true. Splitting inside `_format_docutils_params()` will therefore also split comma-separated keyword names. If the change must be restricted strictly to the `napoleon_use_param` path, either split the fields in `_parse_parameters_section()` immediately before calling `_format_docutils_params()`, or gate the new splitting with `field_role == 'param'`.
+
+4. Do not change:
+   - `_consume_field()` in either GoogleDocstring or NumpyDocstring,
+   - `_consume_fields()`,
+   - `NumpyDocstring._escape_args_and_kwargs()`,
+   - `_format_fields()` / `_format_field()`,
+   - `_convert_numpy_type_spec()`.
+
+   Those methods deliberately keep one combined logical field for sections that use the non-docutils formatter (`napoleon_use_param=False`, Other Parameters, Raises, Attributes, etc.). Splitting in `_consume_fields()` would alter those paths and break the requirement to preserve behavior when `napoleon_use_param` is disabled.

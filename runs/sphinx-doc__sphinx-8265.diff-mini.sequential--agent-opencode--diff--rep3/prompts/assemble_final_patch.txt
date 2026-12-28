@@ -1,0 +1,237 @@
+=== OUTPUT OF UPSTREAM NODE fix_signature_parsing ===
+Trace: autodoc first renders defaults via `object_description()` (so `color=(1, 1, 1)` arrives intact), then the Python domain parses the generated signature in `_parse_arglist()`. The existing implementation relies on AST-unparsed parameter defaults, which can drop tuple parentheses; additionally its fallback splitter is not aware of nested delimiters or quoted strings. The patch preserves the original top-level default text when building signature nodes, and also makes tuple defaults retain parentheses when reconstructing signatures from AST.
+
+```diff
+--- a/sphinx/domains/python.py
++++ b/sphinx/domains/python.py
+@@ -144,10 +144,67 @@
+     except SyntaxError:
+         return [type_to_xref(annotation, env)]
+ 
+ 
++def _split_arglist(arglist: str) -> List[str]:
++    """Split an argument list into arguments at top-level commas."""
++    args = []
++    current = []
++    depth = 0
++    quote = None
++    escaped = False
++    for char in arglist:
++        if escaped:
++            current.append(char)
++            escaped = False
++        elif quote:
++            current.append(char)
++            if char == '\\':
++                escaped = True
++            elif char == quote:
++                quote = None
++        elif char in ('"', "'"):
++            current.append(char)
++            quote = char
++        elif char in '([{':
++            current.append(char)
++            depth += 1
++        elif char in ')]}':
++            current.append(char)
++            if depth:
++                depth -= 1
++        elif char == ',' and depth == 0:
++            args.append(''.join(current))
++            current = []
++        else:
++            current.append(char)
++    args.append(''.join(current))
++    return args
++
++
++def _parse_default_value(argument: str) -> str:
++    """Extract the default value from an argument."""
++    depth = 0
++    quote = None
++    escaped = False
++    for i, char in enumerate(argument):
++        if escaped:
++            escaped = False
++        elif quote:
++            if char == '\\':
++                escaped = True
++            elif char == quote:
++                quote = None
++        elif char in ('"', "'"):
++            quote = char
++        elif char in '([{':
++            depth += 1
++        elif char in ')]}':
++            if depth:
++                depth -= 1
++        elif char == '=' and depth == 0:
++            if (i + 1 < len(argument) and argument[i + 1] == '=') or \
++               (i > 0 and argument[i - 1] in '<>!='):
++                continue
++            return argument[i + 1:].strip()
++    return None
++
++
+ def _parse_arglist(arglist: str, env: BuildEnvironment = None) -> addnodes.desc_parameterlist:
+     """Parse a list of arguments using AST parser"""
+     params = addnodes.desc_parameterlist(arglist)
+     sig = signature_from_str('(%s)' % arglist)
++    argdefs = [arg.strip() for arg in _split_arglist(arglist)]
++    argdefs = [arg for arg in argdefs if arg and arg not in ('/', '*')]
+     last_kind = None
+     for param in sig.parameters.values():
+         if param.kind != param.POSITIONAL_ONLY and last_kind == param.POSITIONAL_ONLY:
+@@ -176,6 +233,7 @@
+             else:
+                 node += addnodes.desc_sig_operator('', '=')
+             node += nodes.inline('', param.default, classes=['default_value'],
+                                  support_smartquotes=False)
+ 
+         params += node
+         last_kind = param.kind
+@@ -182,7 +240,7 @@
+             params += addnodes.desc_parameter('', '', addnodes.desc_sig_operator('', '/'))
+ 
+     return params
+ 
+@@ -195,7 +253,7 @@
+     paramlist = addnodes.desc_parameterlist()
+     stack = [paramlist]  # type: List[Element]
+     try:
+-        for argument in arglist.split(','):
++        for argument in _split_arglist(arglist):
+             argument = argument.strip()
+             ends_open = ends_close = 0
+             while argument.startswith('['):
+--- a/sphinx/util/inspect.py
++++ b/sphinx/util/inspect.py
+@@ -553,6 +553,21 @@
+     return signature_from_ast(function)
+ 
+ 
++def _unparse_default(node: ast.AST) -> str:
++    """Unparse a default value while preserving tuple parentheses."""
++    if isinstance(node, ast.Tuple):
++        elts = [_unparse_default(elt) for elt in node.elts]
++        if not elts:
++            return '()'
++        elif len(elts) == 1:
++            return '(%s,)' % elts[0]
++        else:
++            return '(%s)' % ', '.join(elts)
++    else:
++        return ast_unparse(node)
++
++
+ def signature_from_ast(node: ast.FunctionDef) -> inspect.Signature:
+     """Create a Signature object from AST *node*."""
+     args = node.args
+@@ -573,7 +588,7 @@
+         for i, arg in enumerate(args.posonlyargs):  # type: ignore
+             if defaults[i] is Parameter.empty:
+                 default = Parameter.empty
+             else:
+-                default = ast_unparse(defaults[i])
++                default = _unparse_default(defaults[i])
+ 
+             annotation = ast_unparse(arg.annotation) or Parameter.empty
+             params.append(Parameter(arg.arg, Parameter.POSITIONAL_ONLY,
+@@ -584,7 +599,7 @@
+     for i, arg in enumerate(args.args):
+         if defaults[i + posonlyargs] is Parameter.empty:
+             default = Parameter.empty
+         else:
+-            default = ast_unparse(defaults[i + posonlyargs])
++            default = _unparse_default(defaults[i + posonlyargs])
+ 
+         annotation = ast_unparse(arg.annotation) or Parameter.empty
+         params.append(Parameter(arg.arg, Parameter.POSITIONAL_OR_KEYWORD,
+@@ -598,7 +613,7 @@
+                                 annotation=annotation))
+ 
+     for i, arg in enumerate(args.kwonlyargs):
+-        default = ast_unparse(args.kw_defaults[i]) or Parameter.empty
++        default = _unparse_default(args.kw_defaults[i]) or Parameter.empty
+         annotation = ast_unparse(arg.annotation) or Parameter.empty
+         params.append(Parameter(arg.arg, Parameter.KEYWORD_ONLY, default=default,
+                                 annotation=annotation))
+```
+=== END OF fix_signature_parsing ===
+
+=== OUTPUT OF UPSTREAM NODE add_domain_regression_tests ===
+Added focused regression coverage for tuple defaults in Python domain signatures, including the reported `add_lines` signature and a nested tuple default.
+
+```diff
+--- a/tests/test_domain_py.py
++++ b/tests/test_domain_py.py
+@@ -311,6 +311,37 @@
+                     [nodes.inline, pending_xref, "str"])])
+ 
+ 
++def test_pyfunction_signature_with_tuple_default(app):
++    text = (".. py:function:: add_lines(lines, color=(1, 1, 1), width=5, "
++            "label=None, name=None)")
++    doctree = restructuredtext.parse(app, text)
++    assert_node(doctree[1][0][1],
++                [desc_parameterlist, ([desc_parameter, desc_sig_name, "lines"],
++                                      [desc_parameter, ([desc_sig_name, "color"],
++                                                        [desc_sig_operator, "="],
++                                                        [nodes.inline, "(1, 1, 1)"])],
++                                      [desc_parameter, ([desc_sig_name, "width"],
++                                                        [desc_sig_operator, "="],
++                                                        [nodes.inline, "5"])],
++                                      [desc_parameter, ([desc_sig_name, "label"],
++                                                        [desc_sig_operator, "="],
++                                                        [nodes.inline, "None"])],
++                                      [desc_parameter, ([desc_sig_name, "name"],
++                                                        [desc_sig_operator, "="],
++                                                        [nodes.inline, "None"])])])
++    assert doctree[1][0][1].astext() == ('(lines, color=(1, 1, 1), width=5, '
++                                         'label=None, name=None)')
++
++    text = ".. py:function:: func(bounds=((0, 0), (1, 1)))"
++    doctree = restructuredtext.parse(app, text)
++    assert_node(doctree[1][0][1],
++                [desc_parameterlist, desc_parameter,
++                 ([desc_sig_name, "bounds"],
++                  [desc_sig_operator, "="],
++                  [nodes.inline, "((0, 0), (1, 1))"])])
++
++
+ def test_pyfunction_signature_full(app):
+     text = (".. py:function:: hello(a: str, b = 1, *args: str, "
+             "c: bool = True, **kwargs: str) -> str")
+```
+=== END OF add_domain_regression_tests ===
+
+=== OUTPUT OF UPSTREAM NODE add_autodoc_regression_test ===
+```diff
+--- a/tests/test_ext_autodoc.py
++++ b/tests/test_ext_autodoc.py
+@@ -1911,3 +1911,13 @@
+         '      name of Foo',
+         '',
+     ]
++
++
++@pytest.mark.sphinx('html', testroot='root')
++def test_autodoc_tuple_default(app):
++    from sphinx.testing import restructuredtext
++
++    actual = do_autodoc(app, 'function', 'autodoc_tuple_default.add_lines')
++    doctree = restructuredtext.parse(app, '\n'.join(actual))
++    signode = doctree.traverse(addnodes.desc_signature)[0]
++    assert signode.astext() == 'autodoc_tuple_default.add_lines(color=(1, 1, 1))'
+--- /dev/null
++++ b/tests/roots/test-root/autodoc_tuple_default.py
+@@ -0,0 +1,2 @@
++def add_lines(color=(1, 1, 1)):
++    """Function with tuple default."""
+```
+=== END OF add_autodoc_regression_test ===
+
+YOUR INSTRUCTION:
+Combine the successful dependency changes into the single final deliverable patch against the original repository root. Include the production fix and both sets of regression tests, preserve all dependency changes exactly, and make sure the result applies cleanly with `git apply` and contains no unrelated modifications.
+
+OUTPUT CONTRACT: output a single raw unified diff against the repository root, applying cleanly with git apply. No prose, no fences, no markers.

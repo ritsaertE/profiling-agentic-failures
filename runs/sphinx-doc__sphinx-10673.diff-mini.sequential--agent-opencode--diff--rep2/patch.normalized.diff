@@ -1,0 +1,217 @@
+--- a/sphinx/environment/adapters/toctree.py
++++ b/sphinx/environment/adapters/toctree.py
+@@ -8,15 +8,22 @@
+ from sphinx import addnodes
+-from sphinx.locale import __
++from sphinx.locale import _, __
+ from sphinx.util import logging, url_re
+ from sphinx.util.matching import Matcher
+ from sphinx.util.nodes import clean_astext, process_only_nodes
+ 
+ if TYPE_CHECKING:
+     from sphinx.builders import Builder
+     from sphinx.environment import BuildEnvironment
+ 
+ 
+ logger = logging.getLogger(__name__)
+ 
++SPECIAL_TOCTREE_ENTRIES = frozenset(('genindex', 'modindex', 'search'))
++SPECIAL_TOCTREE_TITLES = {
++    'genindex': 'Index',
++    'modindex': 'Module Index',
++    'search': 'Search Page',
++}
++
+ 
+ class TocTree:
+@@ -145,7 +152,38 @@
+                         para = addnodes.compact_paragraph('', '', reference)
+                         item = nodes.list_item('', para)
+                         # don't show subitems
+                         toc = nodes.bullet_list('', item)
++                    elif (ref in SPECIAL_TOCTREE_ENTRIES and
++                          ref not in self.env.tocs):
++                        get_special_page = getattr(builder, 'get_special_page', None)
++                        if get_special_page is not None:
++                            pagename = get_special_page(ref)
++                        elif (getattr(builder, 'format', None) == 'html' and
++                              getattr(builder, 'name', None) != 'singlehtml'):
++                            # fallback for HTML builders lacking get_special_page()
++                            pagename = None
++                            if ref == 'genindex' and getattr(builder, 'use_index', False):
++                                pagename = 'genindex'
++                            elif ref == 'search' and getattr(builder, 'search', False):
++                                pagename = 'search'
++                            elif ref == 'modindex':
++                                for index_info in getattr(builder, 'domain_indices', []):
++                                    if index_info[0] == 'py-modindex':
++                                        pagename = 'py-modindex'
++                                        break
++                        else:
++                            pagename = None
++
++                        if pagename is None:
++                            continue
++                        if title is None:
++                            title = _(SPECIAL_TOCTREE_TITLES[ref])
++                        reference = nodes.reference('', '', internal=True,
++                                                    refuri=pagename, anchorname='',
++                                                    *[nodes.Text(title)])
++                        para = addnodes.compact_paragraph('', '', reference)
++                        item = nodes.list_item('', para)
++                        toc = nodes.bullet_list('', item)
+                     else:
+                         if ref in parents:
+                             logger.warning(__('circular toctree references '
+--- a/sphinx/directives/other.py
++++ b/sphinx/directives/other.py
+@@ -11,6 +11,7 @@
+ from sphinx import addnodes
+ from sphinx.domains.changeset import VersionChange  # NOQA  # for compatibility
++from sphinx.environment.adapters.toctree import SPECIAL_TOCTREE_ENTRIES
+ from sphinx.locale import _, __
+ from sphinx.util import docname_join, logging, url_re
+ from sphinx.util.docutils import SphinxDirective
+ from sphinx.util.matching import Matcher, patfilter
+@@ -113,12 +114,17 @@
+                 # remove suffixes (backwards compatibility)
+                 for suffix in suffixes:
+                     if docname.endswith(suffix):
+                         docname = docname[:-len(suffix)]
+                         break
++                # remember the unjoined name for special toctree entries
++                stripped_docname = docname
+                 # absolutize filenames
+                 docname = docname_join(self.env.docname, docname)
+                 if url_re.match(ref) or ref == 'self':
+                     toctree['entries'].append((title, ref))
++                elif (stripped_docname in SPECIAL_TOCTREE_ENTRIES and
++                      docname not in self.env.found_docs):
++                    toctree['entries'].append((title, stripped_docname))
+                 elif docname not in self.env.found_docs:
+                     if excluded(self.env.doc2path(docname, False)):
+                         message = __('toctree contains reference to excluded document %r')
+--- a/sphinx/environment/collectors/toctree.py
++++ b/sphinx/environment/collectors/toctree.py
+@@ -9,5 +9,5 @@
+ from sphinx.application import Sphinx
+ from sphinx.environment import BuildEnvironment
+-from sphinx.environment.adapters.toctree import TocTree
++from sphinx.environment.adapters.toctree import SPECIAL_TOCTREE_ENTRIES, TocTree
+ from sphinx.environment.collectors import EnvironmentCollector
+ from sphinx.locale import __
+@@ -183,5 +183,8 @@
+             for (_title, ref) in toctreenode['entries']:
+                 if url_re.match(ref) or ref == 'self':
+                     # don't mess with those
+                     continue
++                elif ref in SPECIAL_TOCTREE_ENTRIES and ref not in env.tocs:
++                    # special pages do not have section numbers
++                    continue
+                 elif ref in assigned:
+@@ -262,7 +265,11 @@
+                 elif isinstance(subnode, addnodes.toctree):
+                     for _title, subdocname in subnode['entries']:
+                         if url_re.match(subdocname) or subdocname == 'self':
+                             # don't mess with those
+                             continue
++                        elif (subdocname in SPECIAL_TOCTREE_ENTRIES and
++                              subdocname not in env.tocs):
++                            # special pages are not source documents
++                            continue
+ 
+                         _walk_doc(subdocname, secnum)
+--- a/sphinx/builders/__init__.py
++++ b/sphinx/builders/__init__.py
+@@ -175,11 +175,15 @@
+     def get_target_uri(self, docname: str, typ: str = None) -> str:
+         """Return the target URI for a document name.
+ 
+         *typ* can be used to qualify the link characteristic for individual
+         builders.
+         """
+         raise NotImplementedError
+ 
++    def get_special_page(self, name: str) -> Optional[str]:
++        """Return the output pagename for a special page, or None."""
++        return None
++
+     def get_relative_uri(self, from_: str, to: str, typ: str = None) -> str:
+         """Return a relative URI between two source filenames.
+ 
+--- a/sphinx/builders/html/__init__.py
++++ b/sphinx/builders/html/__init__.py
+@@ -527,8 +527,19 @@
+     # --------- these are overwritten by the serialization builder
+ 
+     def get_target_uri(self, docname: str, typ: str = None) -> str:
+         return quote(docname) + self.link_suffix
+ 
++    def get_special_page(self, name: str) -> Optional[str]:
++        if name == 'genindex' and self.use_index:
++            return 'genindex'
++        elif name == 'search' and self.search:
++            return 'search'
++        elif name == 'modindex':
++            for index_info in self.domain_indices:
++                if index_info[0] == 'py-modindex':
++                    return 'py-modindex'
++        return None
++
+     def handle_page(self, pagename: str, addctx: Dict, templatename: str = 'page.html',
+                     outfilename: Optional[str] = None, event_arg: Any = None) -> None:
+         ctx = self.globalcontext.copy()
+--- a/sphinx/builders/singlehtml.py
++++ b/sphinx/builders/singlehtml.py
+@@ -36,7 +36,11 @@
+         else:
+             # chances are this is a html_additional_page
+             return docname + self.out_suffix
+ 
++    def get_special_page(self, name: str) -> Optional[str]:
++        # no indices or search pages are supported
++        return None
++
+     def get_relative_uri(self, from_: str, to: str, typ: Optional[str] = None) -> str:
+         # ignore source
+         return self.get_target_uri(to, typ)
+--- a/tests/test_toctree.py
++++ b/tests/test_toctree.py
+@@ -37,3 +37,19 @@
+     index = re.sub(':numbered:.*', ':numbered: 1', index)
+     (app.srcdir / 'index.rst').write_text(index, encoding='utf8')
+     app.builder.build_all()
++
++
++@pytest.mark.sphinx('html', testroot='toctree-special-pages')
++def test_toctree_special_pages(app, status, warning):
++    app.build()
++
++    assert 'toctree contains reference to nonexisting document' not in warning.getvalue()
++
++    content = (app.outdir / 'index.html').read_text(encoding='utf8')
++    assert 'href="genindex.html"' in content
++    assert 'href="py-modindex.html"' in content
++    assert 'href="search.html"' in content
++
++    assert (app.outdir / 'genindex.html').exists()
++    assert (app.outdir / 'py-modindex.html').exists()
++    assert (app.outdir / 'search.html').exists()
+--- /dev/null
++++ b/tests/roots/test-toctree-special-pages/conf.py
+@@ -0,0 +1,1 @@
++html_theme = 'basic'
+--- /dev/null
++++ b/tests/roots/test-toctree-special-pages/index.rst
+@@ -0,0 +1,11 @@
++Test
++====
++
++.. toctree::
++   :maxdepth: 1
++
++   genindex
++   modindex
++   search
++
++.. py:module:: example

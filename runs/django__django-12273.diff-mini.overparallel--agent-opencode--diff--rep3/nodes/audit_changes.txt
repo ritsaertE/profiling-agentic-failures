@@ -1,0 +1,84 @@
+The files shown are still the pre-fix versions, so the fix/test diffs as currently reflected are not acceptable. In particular:
+
+- `Model._save_parents()` still synchronizes the parent PK from the stale parent-link value for existing instances; it needs the `self._state.adding` guard.
+- `Model._save_parents()` does not accept or propagate `force_insert` into recursive parent saves, and `_save_table()` for parents ignores a top-level `force_insert`.
+- `save_base()` does not pass `force_insert` into `_save_parents()`.
+- `tests/model_inheritance/tests.py` has no regression test for resetting the inherited parent PK.
+
+The final node must apply these corrections.
+
+In `django/db/models/base.py`, replace `_save_parents()` with:
+
+```python
+    def _save_parents(self, cls, using, update_fields, force_insert=False):
+        """Save all the parents of cls using values from self."""
+        meta = cls._meta
+        inserted = False
+        for parent, field in meta.parents.items():
+            # Make sure the link fields are synced between parent and self.
+            if (
+                field and
+                getattr(self, parent._meta.pk.attname) is None and
+                getattr(self, field.attname) is not None and
+                self._state.adding
+            ):
+                setattr(self, parent._meta.pk.attname, getattr(self, field.attname))
+            parent_inserted = self._save_parents(
+                cls=parent, using=using, update_fields=update_fields,
+                force_insert=force_insert,
+            )
+            updated = self._save_table(
+                cls=parent, using=using, update_fields=update_fields,
+                force_insert=force_insert or parent_inserted,
+            )
+            if not updated:
+                inserted = True
+            # Set the parent's PK value to self.
+            if field:
+                setattr(self, field.attname, self._get_pk_val(parent._meta))
+                # Since we didn't have an instance of the parent handy set
+                # attname directly, bypassing the descriptor. Invalidate
+                # the related object cache, in case it's been accidentally
+                # populated. A fresh instance will be re-built from the
+                # database if necessary.
+                if field.is_cached(self):
+                    field.delete_cached_value(self)
+        return inserted
+```
+
+In `save_base()`, change the `_save_parents()` call to pass `force_insert`:
+
+```python
+            parent_inserted = False
+            if not raw:
+                parent_inserted = self._save_parents(
+                    cls, using, update_fields, force_insert,
+                )
+            updated = self._save_table(
+                raw, cls, force_insert or parent_inserted,
+                force_update, using, update_fields,
+            )
+```
+
+This preserves parent-link synchronization for new (`_state.adding`) instances, prevents an existing child whose parent PK was reset to `None` from restoring the stale link value, propagates `force_insert` recursively, initializes and returns `inserted`, and keeps the child forced to INSERT when its parent was inserted.
+
+For the regression test, no model change is needed. Add a test using valid existing fields on `Restaurant`/inherited `Place` — reset the inherited parent PK field `id`, not `Restaurant.pk` or `place_ptr_id`, since resetting `pk` does not exercise the reported stale-parent-link path. For example, add to `ModelInheritanceDataTests`:
+
+```python
+    def test_reset_parent_pk(self):
+        restaurant = Restaurant.objects.create(
+            name="Demon Dogs II",
+            address="944 W. Fullerton",
+            serves_hot_dogs=True,
+        )
+        old_pk = restaurant.pk
+        restaurant.id = None
+        restaurant.serves_hot_dogs = False
+        restaurant.save()
+        self.assertNotEqual(restaurant.pk, old_pk)
+        self.assertFalse(restaurant.serves_hot_dogs)
+        old_restaurant = Restaurant.objects.get(pk=old_pk)
+        self.assertTrue(old_restaurant.serves_hot_dogs)
+```
+
+Without the fix this updates the existing parent/child row instead of inserting new ones, so both the changed PK assertion and the old-row `serves_hot_dogs` assertion fail.

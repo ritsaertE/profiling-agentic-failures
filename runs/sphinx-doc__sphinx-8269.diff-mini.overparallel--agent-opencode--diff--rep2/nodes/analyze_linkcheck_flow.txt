@@ -1,0 +1,34 @@
+Root cause:
+- In `CheckExternalLinksBuilder.check_uri()`, the anchor-checking branch is:
+  `if anchor and self.app.config.linkcheck_anchors:`
+  It performs `requests.get(req_url, stream=True, ...)`, then immediately calls `check_anchor(response, unquote(anchor))`.
+- That GET response is never validated. For a 404/500 response, `requests.get()` still returns normally.
+- `check_anchor()` parses the error page body. If the requested anchor is absent, it raises the generic `Exception("Anchor '%s' not found")`.
+- Since no `HTTPError` was raised, execution bypasses `except HTTPError as err` and is caught by `except Exception as err`, producing `broken ... - Anchor '...' not found`.
+- With `linkcheck_anchors=False`, the code takes the HEAD/GET path, which already calls `response.raise_for_status()`; that raises `HTTPError` and reports the HTTP error correctly.
+
+Exact required source change:
+- In the anchor-checking branch, immediately after the GET and before `check_anchor()`, add:
+  `response.raise_for_status()`
+- The branch should become:
+  ```
+  response = requests.get(req_url, stream=True, config=self.app.config,
+                          auth=auth_info, **kwargs)
+  response.raise_for_status()
+  found = check_anchor(response, unquote(anchor))
+  if not found:
+      raise Exception(__("Anchor '%s' not found") % anchor)
+  ```
+- Preserve the existing `except HTTPError` handling exactly: 401 -> `working`/` - unauthorized`, 503 -> `ignored`, other HTTP errors -> `broken` with `str(err)`.
+- Preserve the generic `except Exception` handling, including SSL error -> `ignored` and missing-anchor exceptions -> `broken`.
+- Preserve the successful anchor path (`check_anchor`, redirect handling, `response.url`/`response.history`) and the HEAD-first path with its GET retry and `raise_for_status()` calls unchanged.
+
+Test integration approach:
+- Existing tests `test_auth` and `test_linkcheck_request_headers` already suppress network access with:
+  `mock.patch.multiple('requests', get=..., head=...)`.
+  They demonstrate that patching the top-level `requests` module intercepts the builder’s `sphinx.util.requests` calls.
+- Add a network-free regression test using `@pytest.mark.sphinx('linkcheck', ..., freshenv=True)` with `linkcheck_anchors=True` and a URL containing `#anchor`.
+- Have the mocked `get` return a `requests.Response`/mock response with `status_code = 404` (or 500) and a `raise_for_status()` that raises `HTTPError` carrying that response. Ensure `err.response.status_code` is available, since the handler accesses it.
+- Assert via `output.txt` or parsed `output.json` rows that the result is `broken` with `404 Client Error: Not Found ...` / `500 Server Error ...` and that it does not report `Anchor '...' not found`.
+- Also verify the success path remains unchanged: a 200 response whose body contains the anchor should still be `working`; a 200 response without the anchor should still report `Anchor '...' not found`. The mocked anchor branch should call GET only, not HEAD.
+- `test_defaults_json` provides the existing pattern for parsing `output.json` by URI and checking `status` and `info`.

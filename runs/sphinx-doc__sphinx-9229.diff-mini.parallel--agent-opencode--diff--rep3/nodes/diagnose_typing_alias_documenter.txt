@@ -1,0 +1,23 @@
+The inconsistency is caused by autodoc choosing different documenters for Python 3.6 typing aliases, not by the source parser.
+
+On Python 3.6:
+
+- `Dict[str, Any]` and `Callable[[...], ...]` produce subscription objects built by `typing.GenericMeta`. `GenericMeta` is a subclass of `type`, so `isinstance(member, type)` is true for those aliases.
+- `Union[str, None]` produces a `typing._Union`-style object whose type is not a subclass of `type`, so it is not class-like.
+- Consequently, `ClassDocumenter.can_document_member()` claims the `Dict[...]` and `Callable[...]` aliases because it only tests `isinstance(member, type)` and ignores `isattr`. `DataDocumenter.can_document_member()` is also true for all three aliases because all three have a source attr doc and therefore `isattr=True`, but its priority is much lower (`-10` versus ClassDocumenter’s `20`). `document_members()` sorts documenters by priority and takes the last, so ClassDocumenter wins for `ScaffoldOpts` and `FileOp`, while `FileContents` falls through to DataDocumenter.
+
+The source analyzer is not the problem. In `sphinx/pycode/parser.py`, `VariableCommentPicker.visit_Expr()` sees an `ast.Str` expression whose `self.previous` is an `Assign`/`AnnAssign`, extracts the targets with `get_assign_targets()`/`get_lvar_names()`, and calls `add_variable_comment()`. `ModuleAnalyzer.analyze()` in `sphinx/pycode/__init__.py` copies those parser comments into `attr_docs`. Thus all three next-line docstrings are present as `('', 'ScaffoldOpts')`, `('', 'FileContents')`, and `('', 'FileOp')`.
+
+`ModuleDocumenter.get_module_members()` also places those attr docs into each `ObjectMember.docstring`, and `Documenter.filter_members()` sets `isattr=True` for all three because `(namespace, membername) in attr_docs`. However, that `ObjectMember.docstring` is only used while filtering; the selected member documenter is constructed afresh and must recover the source doc itself.
+
+For the two class-like aliases, `ClassDocumenter.import_object()` sets `doc_as_attr=True` because the assigned name differs from the typing object’s `__name__` (or the object has no valid `__name__`). Then:
+
+- `ClassDocumenter.get_doc()` deliberately returns `None` when `doc_as_attr` is true.
+- `ClassDocumenter.add_content()` supplies only the fallback `StringList([_('alias of %s') % restify(self.object)], ...)`.
+- Normally `Documenter.add_content()` would still emit the assignment docstring first, but only if `self.analyzer.find_attr_docs()` is for the module containing the assignment.
+
+That is where it fails. `ClassDocumenter.generate()` intentionally does not pass the parent documenter’s `real_modname` to `Documenter.generate()`. Instead, `Documenter.generate()` computes `guess_modname = self.get_real_modname()`; `ClassDocumenter` inherits `Documenter.get_real_modname()`, which returns the object’s `__module__`. For the Python 3.6 typing alias objects this resolves to `typing`, so `self.analyzer` is built for the `typing` module, not the user module. `Documenter.add_content()` therefore looks for `('', 'ScaffoldOpts')` or `('', 'FileOp')` in the `typing` module’s attr docs, does not find them, skips `get_doc()` because `doc_as_attr` is true, and emits only the injected `alias of ...` content.
+
+`FileContents` is handled by `DataDocumenter` instead. `DataDocumenter.add_content()` disables `self.analyzer`, and `DataDocumenter.get_doc()` calls `get_module_comment(self.objpath[-1])`, which explicitly uses `ModuleAnalyzer.for_module(self.modname)`. Since `self.modname` is the user module, it finds `('', 'FileContents')` and returns the source docstring. That is why the `Union` alias appears correctly documented while the two `GenericMeta`-based aliases do not.
+
+The minimal fix belongs in `sphinx/ext/autodoc/__init__.py`: make `ClassDocumenter` use the module where the alias is assigned when `doc_as_attr` is true, while preserving the object’s own module for real classes. For example, override `ClassDocumenter.get_real_modname()` so that it returns `self.modname` (or otherwise the owning module supplied by the parent documenter) when `getattr(self, 'doc_as_attr', False)` is true, and otherwise delegates to `Documenter.get_real_modname()`. Equivalently, `ClassDocumenter.generate()` can pass `real_modname=self.modname` to `Documenter.generate()` only for the `doc_as_attr` case. That makes `self.analyzer` point at the user module, allowing `Documenter.add_content()` to find the existing attr docs and emit the source docstring before the `alias of ...` line. No parser change is required, and no DataDocumenter change is needed for the `Union` case.

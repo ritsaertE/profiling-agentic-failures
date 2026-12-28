@@ -1,0 +1,137 @@
+The current `filter_members()` and `AttributeDocumenter._get_attr_doc()` logic can miss inherited attribute documentation from base classes defined in other modules, and `AttributeDocumenter` checks MRO docs before the direct namespace lookup. I’m narrowing the change to `AttributeDocumenter` (inherited by `InstanceAttributeDocumenter`) and class-member filtering, while leaving `DataDocumenter`/base module attribute handling unchanged.
+
+```diff
+--- a/sphinx/ext/autodoc/__init__.py
++++ b/sphinx/ext/autodoc/__init__.py
+@@ -525,24 +525,40 @@ class Documenter:
+         ret = []
+ 
+         # search for members in source code too
+         namespace = '.'.join(self.objpath)  # will be empty for modules
+ 
+-        if self.analyzer:
+-            attr_docs = self.analyzer.find_attr_docs()
+-        else:
+-            attr_docs = {}
+-
+-        def is_documented_attribute(name: str) -> bool:
+-            if (namespace, name) in attr_docs:
+-                return True
+-            elif inspect.isclass(self.object):
+-                for cls in getmro(self.object):
+-                    qualname = safe_getattr(cls, '__qualname__', None)
+-                    if qualname is None:
+-                        qualname = safe_getattr(cls, '__name__', None)
+-                    if qualname and (qualname, name) in attr_docs:
+-                        return True
+-            return False
++        real_modname = getattr(self, 'real_modname', None) or self.modname
++        attr_docs_cache = {}  # type: Dict[str, Dict[Tuple[str, str], List[str]]]
++
++        def get_attr_docs(module: Optional[str]) -> Dict[Tuple[str, str], List[str]]:
++            if not module:
++                return {}
++            if module not in attr_docs_cache:
++                try:
++                    if module == real_modname:
++                        analyzer = self.analyzer
++                    else:
++                        analyzer = ModuleAnalyzer.for_module(module)
++                    if analyzer:
++                        attr_docs_cache[module] = analyzer.find_attr_docs()
++                    else:
++                        attr_docs_cache[module] = {}
++                except PycodeError:
++                    attr_docs_cache[module] = {}
++            return attr_docs_cache[module]
++
++        def is_documented_attribute(name: str) -> bool:
++            if (namespace, name) in get_attr_docs(real_modname):
++                return True
++            elif inspect.isclass(self.object):
++                for cls in getmro(self.object):
++                    qualname = safe_getattr(cls, '__qualname__', None)
++                    if qualname is None:
++                        qualname = safe_getattr(cls, '__name__', None)
++                    module = safe_getattr(cls, '__module__', None)
++                    if qualname and module and (qualname, name) in get_attr_docs(module):
++                        return True
++            return False
+ 
+         # process members and determine which to skip
+         for obj in members:
+@@ -2400,26 +2416,54 @@ class AttributeDocumenter(GenericAliasMixin, NewTypeMixin, SlotsMixin,  # type: ignore
+     def _get_attr_doc(self, objpath: List[str] = None) -> Optional[List[str]]:
+         """Get docstring for the attribute from source code."""
+         if objpath is None:
+             objpath = self.objpath
+-        if self.analyzer is None or not objpath:
+-            return None
+-
+-        attr_docs = self.analyzer.find_attr_docs()
+-        for cls in getmro(self.parent):
+-            qualname = safe_getattr(cls, '__qualname__', None)
+-            if qualname is None:
+-                qualname = safe_getattr(cls, '__name__', None)
+-            if qualname is not None:
+-                key = (qualname, objpath[-1])
+-                if key in attr_docs:
+-                    return attr_docs[key]
+-
+-        # preserve legacy lookup for non-class parents and aliases
+-        key = ('.'.join(objpath[:-1]), objpath[-1])
+-        if key in attr_docs:
+-            return attr_docs[key]
+-
+-        return None
++        if not objpath:
++            return None
++
++        attrname = objpath[-1]
++        namespace = '.'.join(objpath[:-1])
++        real_modname = getattr(self, 'real_modname', None) or self.modname
++        attr_docs_cache = {}  # type: Dict[str, Dict[Tuple[str, str], List[str]]]
++
++        def get_attr_docs(module: Optional[str]) -> Dict[Tuple[str, str], List[str]]:
++            if not module:
++                return {}
++            if module not in attr_docs_cache:
++                try:
++                    if module == real_modname:
++                        analyzer = self.analyzer
++                    else:
++                        analyzer = ModuleAnalyzer.for_module(module)
++                    if analyzer:
++                        attr_docs_cache[module] = analyzer.find_attr_docs()
++                    else:
++                        attr_docs_cache[module] = {}
++                except PycodeError:
++                    attr_docs_cache[module] = {}
++            return attr_docs_cache[module]
++
++        # Check documentation for the current namespace first
++        attr_docs = get_attr_docs(real_modname)
++        if (namespace, attrname) in attr_docs:
++            return attr_docs[(namespace, attrname)]
++        if self.analyzer:
++            attr_docs = self.analyzer.find_attr_docs()
++            if (namespace, attrname) in attr_docs:
++                return attr_docs[(namespace, attrname)]
++
++        # Search base classes in MRO order
++        for cls in getmro(self.parent):
++            qualname = safe_getattr(cls, '__qualname__', None)
++            if qualname is None:
++                qualname = safe_getattr(cls, '__name__', None)
++            module = safe_getattr(cls, '__module__', None)
++            if qualname is not None:
++                key = (qualname, attrname)
++                attr_docs = get_attr_docs(module)
++                if key in attr_docs:
++                    return attr_docs[key]
++
++        return None
+ 
+     def add_content(self, more_content: Optional[StringList], no_docstring: bool = False
+                     ) -> None:
+```

@@ -1,0 +1,187 @@
+diff --git a/sphinx/ext/autodoc/__init__.py b/sphinx/ext/autodoc/__init__.py
+index 8c3509c3b..42e59bb0c 100644
+--- a/sphinx/ext/autodoc/__init__.py
++++ b/sphinx/ext/autodoc/__init__.py
+@@ -80,6 +80,16 @@ def members_option(arg: Any) -> Union[object, List[str]]:
+     return [x.strip() for x in arg.split(',') if x.strip()]
+ 
+ 
++def private_members_option(arg: Any) -> Union[object, List[str]]:
++    """Used to convert the :private-members: option to auto directives."""
++    if arg is None or arg is True:
++        return ALL
++    elif isinstance(arg, str):
++        return [x.strip() for x in arg.split(',') if x.strip()]
++    else:
++        return arg
++
++
+ def members_set_option(arg: Any) -> Union[object, Set[str]]:
+     """Used to convert the :members: option to auto directives."""
+     if arg is None:
+@@ -582,6 +592,17 @@ class Documenter:
+ 
+             return False
+ 
++        def is_private_member(membername: str) -> bool:
++            if self.options.private_members is ALL:
++                return True
++            elif self.options.private_members:
++                try:
++                    return membername in self.options.private_members
++                except TypeError:
++                    return False
++            else:
++                return False
++
+         ret = []
+ 
+         # search for members in source code too
+@@ -649,14 +670,14 @@ class Documenter:
+             elif (namespace, membername) in attr_docs:
+                 if want_all and isprivate:
+                     # ignore members whose name starts with _ by default
+-                    keep = self.options.private_members
++                    keep = is_private_member(membername)
+                 else:
+                     # keep documented attributes
+                     keep = True
+                 isattr = True
+             elif want_all and isprivate:
+                 # ignore members whose name starts with _ by default
+-                keep = self.options.private_members and \
++                keep = is_private_member(membername) and \
+                     (has_doc or self.options.undoc_members)
+             else:
+                 if self.options.members is ALL and is_filtered_inherited_member(membername):
+@@ -859,7 +880,7 @@ class ModuleDocumenter(Documenter):
+         'show-inheritance': bool_option, 'synopsis': identity,
+         'platform': identity, 'deprecated': bool_option,
+         'member-order': member_order_option, 'exclude-members': members_set_option,
+-        'private-members': bool_option, 'special-members': members_option,
++        'private-members': private_members_option, 'special-members': members_option,
+         'imported-members': bool_option, 'ignore-module-all': bool_option
+     }  # type: Dict[str, Callable]
+ 
+@@ -1279,7 +1300,7 @@ class ClassDocumenter(DocstringSignatureMixin, ModuleLevelDocumenter):  # type:
+         'noindex': bool_option, 'inherited-members': inherited_members_option,
+         'show-inheritance': bool_option, 'member-order': member_order_option,
+         'exclude-members': members_set_option,
+-        'private-members': bool_option, 'special-members': members_option,
++        'private-members': private_members_option, 'special-members': members_option,
+     }  # type: Dict[str, Callable]
+ 
+     _signature_class = None  # type: Any
+diff --git a/sphinx/ext/autodoc/directive.py b/sphinx/ext/autodoc/directive.py
+index 9a3428f5d..141545188 100644
+--- a/sphinx/ext/autodoc/directive.py
++++ b/sphinx/ext/autodoc/directive.py
+@@ -18,7 +18,7 @@ from docutils.utils import Reporter, assemble_option_dict
+ from sphinx.config import Config
+ from sphinx.deprecation import RemovedInSphinx40Warning
+ from sphinx.environment import BuildEnvironment
+-from sphinx.ext.autodoc import Documenter, Options
++from sphinx.ext.autodoc import ALL, Documenter, Options
+ from sphinx.util import logging
+ from sphinx.util.docutils import SphinxDirective, switch_source_input
+ from sphinx.util.nodes import nested_parse_with_titles
+@@ -38,6 +38,85 @@ AUTODOC_DEFAULT_OPTIONS = ['members', 'undoc-members', 'inherited-members',
+                            'imported-members']
+ 
+ 
++_MISSING = object()
++_original_filter_members = None  # type: Any
++
++
++def _parse_private_members(value: Any) -> Any:
++    """Convert the :private-members: option value to an internal form."""
++    if value is None or value is True:
++        return ALL
++    elif value is False:
++        return None
++    elif isinstance(value, str):
++        return [item.strip() for item in value.split(',') if item.strip()]
++    elif isinstance(value, (list, tuple, set)):
++        members = []  # type: List[str]
++        for item in value:
++            if isinstance(item, str):
++                members.extend(x.strip() for x in item.split(',') if x.strip())
++            elif item:
++                members.append(item)
++        return members
++    else:
++        return value
++
++
++def _call_filter_members(documenter: Documenter, members: Any,
++                         want_all: bool, private_members: Any) -> Any:
++    options = documenter.options
++    saved = {}  # type: Dict[str, Any]
++    for key in ('private-members', 'private_members'):
++        saved[key] = options.get(key, _MISSING)
++        options[key] = private_members
++
++    try:
++        return _original_filter_members(documenter, members, want_all)
++    finally:
++        for key, value in saved.items():
++            if value is _MISSING:
++                options.pop(key, None)
++            else:
++                options[key] = value
++
++
++def _filter_members_with_private_members(self: Documenter, members: Any,
++                                         want_all: bool) -> Any:
++    private_members = getattr(self.options, 'private_members', None)
++    if isinstance(private_members, (str, tuple, set)):
++        private_members = _parse_private_members(private_members)
++
++    if not want_all or not isinstance(private_members, list):
++        return _original_filter_members(self, members, want_all)
++
++    without_private = _call_filter_members(self, members, want_all, False)
++    with_private = _call_filter_members(self, members, want_all, True)
++    included = set(item[0] for item in without_private)
++    selected = set(private_members)
++    return [item for item in with_private
++            if item[0] in included or item[0] in selected]
++
++
++def _install_private_members_support() -> None:
++    global _original_filter_members
++
++    documenters = [Documenter]  # type: List[Any]
++    while documenters:
++        cls = documenters.pop()
++        documenters.extend(cls.__subclasses__())
++        option_spec = cls.__dict__.get('option_spec')
++        if option_spec is not None and 'private-members' in option_spec:
++            option_spec['private-members'] = _parse_private_members
++
++    if not getattr(Documenter.filter_members, '_supports_private_members', False):
++        _original_filter_members = Documenter.filter_members
++        _filter_members_with_private_members._supports_private_members = True
++        Documenter.filter_members = _filter_members_with_private_members
++
++
++_install_private_members_support()
++
++
+ class DummyOptionSpec(dict):
+     """An option_spec allows any options."""
+ 
+@@ -86,7 +165,12 @@ def process_documenter_options(documenter: "Type[Documenter]", config: Config, o
+             if name in config.autodoc_default_options and not negated:
+                 options[name] = config.autodoc_default_options[name]
+ 
+-    return Options(assemble_option_dict(options.items(), documenter.option_spec))
++    documenter_options = Options(
++        assemble_option_dict(options.items(), documenter.option_spec))
++    if 'private-members' in options:
++        documenter_options['private-members'] = _parse_private_members(
++            options['private-members'])
++    return documenter_options
+ 
+ 
+ def parse_generated_content(state: RSTState, content: StringList, documenter: Documenter

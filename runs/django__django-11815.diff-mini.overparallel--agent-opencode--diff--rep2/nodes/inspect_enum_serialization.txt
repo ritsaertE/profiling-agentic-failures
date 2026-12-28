@@ -1,0 +1,34 @@
+Current EnumSerializer behavior
+- In django/db/migrations/serializer.py, EnumSerializer.serialize() takes enum_class = self.value.__class__ and module = enum_class.__module__.
+- It serializes self.value.value through serializer_factory() and builds the expression module.EnumClass(value_string).
+- It imports the enum's defining module with "import %s" % module and also unions in any imports required by the serialized value.
+- Examples in WriterTests.test_serialize_enums currently serialized as migrations.test_writer.TextEnum('a-value'), migrations.test_writer.BinaryEnum(b'a-value'), and migrations.test_writer.IntEnum(2).
+- For a value such as gettext_lazy('Good'), serializer_factory() converts the Promise with str(value), so the generated migration contains the currently translated literal (for example Status('Good')) instead of the stable member name. That is the source of the failure.
+
+Important distinction with models.Choices
+- django/db/models/enums.py defines Choices/TextChoices/IntegerChoices using ChoicesMeta and Choices.
+- The serializer registry checks models.Choices before enum.Enum, so Django's own Choices subclasses use ChoicesSerializer, which serializes the underlying value and is intentionally unchanged. The bug is in plain enum.Enum/IntEnum members handled by EnumSerializer. No change to enums.py is required.
+
+Required serialization change
+- Enum members must be emitted by member name using bracket lookup, not by value using constructor syntax.
+- The generated expression should be of the form:
+  module.EnumClass['MEMBER_NAME']
+  for example Status['GOOD'].
+- Use repr/%r for the member name, so Python supplies the proper quoting and escaping:
+  "%s.%s[%r]" % (module, enum_class.__name__, self.value.name)
+- The required import is the enum module import, "import %s" % module, consistent with existing migration writer conventions.
+- The value should not be serialized just to produce the expression. In particular, avoiding serializer_factory(self.value.value) avoids evaluating lazy/translated values and avoids carrying unnecessary value-derived imports. The clean implementation is effectively:
+  enum_class = self.value.__class__
+  module = enum_class.__module__
+  return "%s.%s[%r]" % (module, enum_class.__name__, self.value.name), {"import %s" % module}
+  If the implementation retains v_imports from the old value serialization, the output still becomes correct, but it unnecessarily evaluates the value and may add unused imports; removing that value serialization is the correct fix.
+
+Test location and pattern
+- Appropriate existing test class: WriterTests in tests/migrations/test_writer.py.
+- Existing method to update/extend: test_serialize_enums, which defines local TextEnum, BinaryEnum, and IntEnum classes.
+- The appropriate exact-output helper is assertSerializedResultEqual(value, target), which asserts MigrationWriter.serialize(value) equals the expected (string, import set) tuple. Existing expected outputs must change from EnumName(value) to EnumName['NAME'], for example:
+  migrations.test_writer.TextEnum['A'] with {'import migrations.test_writer'}
+  migrations.test_writer.BinaryEnum['A']
+  migrations.test_writer.IntEnum['B']
+- The same test also verifies field defaults and choices by calling MigrationWriter.serialize(field)[0] and checking the generated CharField/IntegerField string; those expectations must likewise use bracket lookups for the default and choice labels.
+- For a lazy-value regression, add a case in test_serialize_enums (or a new test method on WriterTests) using the already imported gettext_lazy alias _, with an enum member whose value is _('...'), and assert via assertSerializedResultEqual that the serialization uses EnumClass['MEMBER'] and only the enum module import, not the translated literal. assertSerializedResultEqual is the right helper for local enum classes; serialize_round_trip/assertSerializedEqual would not work for local classes because the generated module-qualified name would not be importable unless the enum is defined at module scope.

@@ -1,0 +1,258 @@
+=== OUTPUT OF UPSTREAM NODE fix_signature_parsing ===
+The defect is in how the domain parser derives the parameter’s default string: the AST-based `signature_from_str()` path loses tuple parentheses from defaults, while the fallback parser naively splits on every comma. I fix both in `sphinx/domains/python.py` by retaining the original raw default expressions when available and making the fallback splitter nesting/quote-aware.
+
+```diff
+--- a/sphinx/domains/python.py
++++ b/sphinx/domains/python.py
+@@
+-from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Tuple
++from typing import Any, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
+ from typing import cast
+@@
+-def _parse_arglist(arglist: str, env: BuildEnvironment = None) -> addnodes.desc_parameterlist:
++def _is_optional_bracket(arglist: str, pos: int) -> bool:
++    """Check whether the bracket at *pos* is an optional-argument marker."""
++    j = pos + 1
++    while j < len(arglist) and arglist[j].isspace():
++        j += 1
++    if j < len(arglist) and arglist[j] in ',]':
++        return True
++    if pos == 0:
++        return True
++    prev = arglist[pos - 1]
++    return prev.isspace() or prev in '([,'
++
++
++def _split_arglist(arglist: str, optional_brackets: bool = False) -> List[str]:
++    """Split an argument list at top-level commas.
++
++    Commas inside parentheses, brackets, braces and string literals are not
++    treated as separators.
++    """
++    args = []  # type: List[str]
++    arg = []  # type: List[str]
++    stack = []  # type: List[str]
++    quote = None  # type: Optional[str]
++    escaped = False
++    default_seen = False
++
++    for i, char in enumerate(arglist):
++        if quote is not None:
++            arg.append(char)
++            if escaped:
++                escaped = False
++            elif char == '\\':
++                escaped = True
++            elif char == quote:
++                quote = None
++        elif char in ('"', "'"):
++            quote = char
++            arg.append(char)
++        elif char == '=':
++            if not stack:
++                default_seen = True
++            arg.append(char)
++        elif char in '([{':
++            if (char == '[' and optional_brackets and not default_seen and
++                    _is_optional_bracket(arglist, i)):
++                arg.append(char)
++            else:
++                stack.append(char)
++                arg.append(char)
++        elif char in ')]}':
++            if stack:
++                stack.pop()
++            arg.append(char)
++        elif char == ',' and not stack:
++            args.append(''.join(arg).strip())
++            arg = []
++            default_seen = False
++        else:
++            arg.append(char)
++    args.append(''.join(arg).strip())
++
++    return [arg for arg in args if arg]
++
++
++def _get_default_from_arg(argument: str) -> Optional[str]:
++    """Extract the raw default value from a parameter string, if any."""
++    stack = []  # type: List[str]
++    quote = None  # type: Optional[str]
++    escaped = False
++
++    for i, char in enumerate(argument):
++        if quote is not None:
++            if escaped:
++                escaped = False
++            elif char == '\\':
++                escaped = True
++            elif char == quote:
++                quote = None
++        elif char in ('"', "'"):
++            quote = char
++        elif char in '([{':
++            stack.append(char)
++        elif char in ')]}':
++            if stack:
++                stack.pop()
++        elif char == '=' and not stack:
++            prev = argument[i - 1] if i > 0 else ''
++            nxt = argument[i + 1] if i + 1 < len(argument) else ''
++            if prev not in '!<>=:' and nxt != '=':
++                return argument[i + 1:].strip()
++    return None
++
++
++def _parse_arglist(arglist: str, env: BuildEnvironment = None) -> addnodes.desc_parameterlist:
+     """Parse a list of arguments using AST parser"""
+     params = addnodes.desc_parameterlist(arglist)
+     sig = signature_from_str('(%s)' % arglist)
++    raw_args = [arg for arg in _split_arglist(arglist) if arg not in ('*', '/')]
++    if len(raw_args) == len(sig.parameters):
++        raw_defaults = [_get_default_from_arg(arg) for arg in raw_args]
++    else:
++        raw_defaults = [None] * len(sig.parameters)  # type: List[Optional[str]]
+     last_kind = None
+-    for param in sig.parameters.values():
++    for i, param in enumerate(sig.parameters.values()):
++        raw_default = raw_defaults[i]
+         if param.kind != param.POSITIONAL_ONLY and last_kind == param.POSITIONAL_ONLY:
+             # PEP-570: Separator for Positional Only Parameter: /
+             params += addnodes.desc_parameter('', '', addnodes.desc_sig_operator('', '/'))
+@@
+         if param.default is not param.empty:
+             if param.annotation is not param.empty:
+                 node += nodes.Text(' ')
+                 node += addnodes.desc_sig_operator('', '=')
+                 node += nodes.Text(' ')
+             else:
+                 node += addnodes.desc_sig_operator('', '=')
+-            node += nodes.inline('', param.default, classes=['default_value'],
++            default = raw_default if raw_default is not None else param.default
++            node += nodes.inline('', default, classes=['default_value'],
+                                  support_smartquotes=False)
+@@
+ def _pseudo_parse_arglist(signode: desc_signature, arglist: str) -> None:
+@@
+     paramlist = addnodes.desc_parameterlist()
+     stack = [paramlist]  # type: List[Element]
+     try:
+-        for argument in arglist.split(','):
++        for argument in _split_arglist(arglist, optional_brackets=True):
+             argument = argument.strip()
+*** End Patch
+```
+=== END OF fix_signature_parsing ===
+
+=== OUTPUT OF UPSTREAM NODE add_domain_regression_tests ===
+I’ll add a fallback-argument parser regression case and two Python-domain signature tests covering tuple, nested-container, and comma-containing string defaults.
+
+```diff
+--- a/tests/test_domain_py.py
++++ b/tests/test_domain_py.py
+@@ -56,6 +56,9 @@
+ 
+     rv = parse('func(a=[][, b=None])')
+     assert rv == '(a=[], [b=None])'
++
++    rv = parse("func(a=(1, 1, 1), b='x,y')")
++    assert rv == "(a=(1, 1, 1), b='x,y')"
+ 
+ 
+ @pytest.mark.sphinx('dummy', testroot='domain-py')
+@@ -294,6 +297,43 @@
+     assert_node(doctree[0], pending_xref, refdomain="py", reftype="obj", reftarget="None")
+ 
+ 
++def test_pyfunction_signature_with_tuple_default(app):
++    text = (".. py:function:: add_lines(lines, color=(1, 1, 1), width=5, "
++            "label=None, name=None)")
++    doctree = restructuredtext.parse(app, text)
++    assert_node(doctree[1][0][1],
++                [desc_parameterlist,
++                 ([desc_parameter, desc_sig_name, "lines"],
++                  [desc_parameter, ([desc_sig_name, "color"],
++                                    [desc_sig_operator, "="],
++                                    [nodes.inline, "(1, 1, 1)"])],
++                  [desc_parameter, ([desc_sig_name, "width"],
++                                    [desc_sig_operator, "="],
++                                    [nodes.inline, "5"])],
++                  [desc_parameter, ([desc_sig_name, "label"],
++                                    [desc_sig_operator, "="],
++                                    [nodes.inline, "None"])],
++                  [desc_parameter, ([desc_sig_name, "name"],
++                                    [desc_sig_operator, "="],
++                                    [nodes.inline, "None"])])])
++
++
++def test_pyfunction_signature_with_nested_defaults(app):
++    text = (".. py:function:: func(mapping={'a': (1, 2), 'b': [3, 4]}, "
++            "sep='a,b')")
++    doctree = restructuredtext.parse(app, text)
++    paramlist = doctree[1][0][1]
++    assert len(paramlist) == 2
++    assert_node(paramlist[0],
++                [desc_parameter, ([desc_sig_name, "mapping"],
++                                  [desc_sig_operator, "="],
++                                  [nodes.inline, "{'a': (1, 2), 'b': [3, 4]}"])])
++    assert_node(paramlist[1],
++                [desc_parameter, ([desc_sig_name, "sep"],
++                                  [desc_sig_operator, "="],
++                                  [nodes.inline, "'a,b'"])])
++
++
+ def test_pyfunction_signature(app):
+     text = ".. py:function:: hello(name: str) -> str"
+     doctree = restructuredtext.parse(app, text)
+```
+=== END OF add_domain_regression_tests ===
+
+=== OUTPUT OF UPSTREAM NODE add_autodoc_regression_test ===
+```diff
+--- a/tests/test_ext_autodoc.py
++++ b/tests/test_ext_autodoc.py
+@@ -18,7 +18,8 @@
+ 
+ from sphinx import addnodes
+ from sphinx.ext.autodoc import ModuleLevelDocumenter, ALL, Options
+ from sphinx.ext.autodoc.directive import DocumenterBridge, process_documenter_options
++from sphinx.testing import restructuredtext
+ from sphinx.testing.util import SphinxTestApp, Struct  # NOQA
+ from sphinx.util.docutils import LoggingReporter
+ 
+@@ -246,8 +247,23 @@ def test_autodoc_process_signature_typehints(app):
+     assert captured == [(app, 'function', 'func', func,
+                          directive.genopt, '(x: int, y: int)', 'int')]
+ 
+ 
++@pytest.mark.sphinx('html', testroot='root')
++def test_autodoc_tuple_default(app):
++    actual = do_autodoc(app, 'function', 'autodoc_tuple_default.add_lines')
++    doctree = restructuredtext.parse(app, '\n'.join(actual))
++
++    params = doctree.traverse(addnodes.desc_parameter)
++    assert [param.astext() for param in params] == [
++        'lines',
++        'color=(1, 1, 1)',
++        'width=5',
++        'label=None',
++        'name=None',
++    ]
++
++
+ def test_get_doc(app):
+     directive = make_directive_bridge(app.env)
+ 
+     def getdocl(objtype, obj):
+--- /dev/null
++++ b/tests/roots/test-root/autodoc_tuple_default.py
+@@ -0,0 +1,2 @@
++def add_lines(lines, color=(1, 1, 1), width=5, label=None, name=None):
++    """Add lines."""
+```
+=== END OF add_autodoc_regression_test ===
+
+YOUR INSTRUCTION:
+Combine the successful dependency changes into the single final deliverable patch against the original repository root. Include the production fix and both sets of regression tests, preserve all dependency changes exactly, and make sure the result applies cleanly with `git apply` and contains no unrelated modifications.
+
+OUTPUT CONTRACT: output a single raw unified diff against the repository root, applying cleanly with git apply. No prose, no fences, no markers.

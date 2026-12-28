@@ -1,0 +1,31 @@
+Parsing/tokenization:
+- There is no separate C++ lexer. Numeric scanning happens in `DefinitionParser._parse_literal` in `sphinx/domains/cpp.py`.
+- It tries regexes imported from `sphinx.util.cfamily` in this order: `float_literal_re`, `binary_literal_re`, `hex_literal_re`, `integer_literal_re`, `octal_literal_re`.
+- After a numeric regex matches, it consumes standard literal suffix characters with `while self.current_char in 'uUlLfF'`, then constructs `ASTNumberLiteral(self.definition[pos:self.pos])`.
+- `DefinitionParser._parse_primary_expression` calls `_parse_literal` first; `_parse_assignment_expression`/`_parse_expression` carry the resulting expression up through initializers. `_parse_expression_fallback` is not sufficient because it only triggers when parsing raises; a partial numeric expression can be returned and leave the suffix to fail `assert_end`.
+- Operator declarations are separate: `_parse_operator` already handles `operator""_udl` via `ASTOperatorLiteral`.
+
+AST/string/render path:
+- `ASTNumberLiteral` stores the complete literal text in `data`.
+- `ASTNumberLiteral._stringify` returns `self.data`.
+- `ASTNumberLiteral.get_id` returns `"L%sE" % self.data`; this flows into expression IDs and template-argument/declaration IDs.
+- `ASTNumberLiteral.describe_signature` renders `str(self)` into `nodes.Text(txt, txt)`.
+- Rendering reaches it through `ASTInitializer.describe_signature`, `ASTTypeWithInit.describe_signature`, `ASTDeclaration.describe_signature`, and `CPPExprRole.run`.
+
+Minimal implementation change:
+- In `_parse_literal`, immediately after the standard `'uUlLfF'` suffix loop and before returning `ASTNumberLiteral`, consume an optional immediate user-defined suffix and include it in the same slice passed to `ASTNumberLiteral`.
+- Conceptually: match the numeric regex from the saved `pos`; consume standard suffix chars; optionally match a suffix like `[a-zA-Z_][a-zA-Z0-9_]*`; return `ASTNumberLiteral(self.definition[pos:self.pos])`.
+- Do not call `skip_ws` before the suffix: UDL suffixes must be adjacent. Preserve the exact matched spelling/case, e.g. `q_J` and `q_s`.
+- Do not use `identifier_re` directly at that position: its leading `\b` fails between the preceding digit and the first suffix letter because both are word characters. Use a suffix-specific immediate identifier rule, or equivalent word-character scanning, beginning with `[a-zA-Z_]`.
+- Do not add suffix handling inside the numeric regexes; match the existing float/integer regex first so exponent text such as `e-34` is consumed correctly, then consume the suffix. Keeping the existing standard suffix loop preserves `u`, `U`, `l`, `L`, `f`, `F` behavior.
+- Appending the suffix to `ASTNumberLiteral.data` is the minimal change: no new AST class or field is needed, and `_stringify`, `get_id`, `describe_signature`, equality, and cloning all preserve it automatically. Resulting IDs include the suffix, e.g. `L6.62607015e-34q_JE` and `L1q_sE`.
+
+Regression tests/helpers:
+- `test_expressions` has inner helper `exprCheck(expr, id, id4=None)`, which disables fallback parsing, round-trips `str(ast)`, and checks the expression ID inside `template<> C<a[expr]>`.
+- Add cases near the existing `# TODO: user-defined lit` marker, for example:
+  - `exprCheck('1q_s', 'L1q_sE')`
+  - `exprCheck('6.62607015e-34q_J', 'L6.62607015e-34q_JE')`
+  - optionally the full expression: `exprCheck('6.62607015e-34q_J * 1q_s', 'mlL6.62607015e-34q_JEL1q_sE')`
+- Keep existing integer/floating suffix loops in `test_expressions` as regressions for exponent and standard-suffix behavior.
+- `check`/`_check` in `tests/test_domain_cpp.py` test declaration stringification, rendering via `ast.describe_signature`, and v1-v4 IDs. Add a declaration/initializer case such as `check('member', 'constexpr auto planck_constant = 6.62607015e-34q_J * 1q_s', ...)` or the corresponding `test_initializers` pattern (`check('member', 'T v = ...', idsMember)`).
+- Existing `test_operators` case `void operator""_udl()` should remain unchanged and continuing to pass.

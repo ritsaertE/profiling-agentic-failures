@@ -1,0 +1,45 @@
+The regression is in Model._save_table():
+
+    if (
+        not force_insert and
+        self._state.adding and
+        self._meta.pk.default and
+        self._meta.pk.default is not NOT_PROVIDED
+    ):
+        force_insert = True
+
+This converts a normal new-instance save into a forced INSERT whenever the primary-key field has a default. It runs before the `if pk_set and not force_insert:` update attempt, so even an explicitly supplied pk (for example `PrimaryKeyUUIDModel(id=existing.pk)`) never tries UPDATE first. It also breaks raw fixture loading, which relies on raw saves being able to update an existing row with an explicit pk.
+
+Implementation recommendation:
+
+Remove the forced-insert block entirely, or equivalently guard it so it can only apply when `not pk_set`:
+
+    if (
+        not force_insert and
+        self._state.adding and
+        not pk_set and
+        self._meta.pk.default and
+        self._meta.pk.default is not NOT_PROVIDED
+    ):
+        force_insert = True
+
+With the existing later condition `if pk_set and not force_insert:`, the `not pk_set` guard makes this block effectively a no-op for values that were explicitly assigned or produced by a default. Removing the block is the simplest and clearest fix. Then:
+
+- An instance with a primary-key value, whether explicitly supplied or default-generated, attempts UPDATE and falls back to INSERT only if no row was updated.
+- An unsaved instance with an auto-generated pk still unset has `pk_set == False`, so no existence check or UPDATE is attempted and INSERT proceeds normally.
+- `force_insert=True` still skips UPDATE regardless of pk presence.
+- `force_update=True` and `update_fields` retain their existing behavior: UPDATE is attempted with a pk, and failure raises DatabaseError; saving with `update_fields` and no pk still raises ValueError; force_insert together with update_fields is still rejected in save().
+- `raw=True` fixture/loaddata saves with explicit pks are no longer forced into INSERT, restoring update-or-insert behavior.
+- `_state.adding` remains managed as before; only the decision to force INSERT is removed.
+
+Test plan:
+
+Use the existing `PrimaryKeyUUIDModel` in tests/model_fields/models.py. It already matches the reported case (`UUIDField(primary_key=True, default=uuid.uuid4)`), so no model change is necessary. The best location is `TestAsPrimaryKey` in tests/model_fields/test_uuid.py.
+
+Add regression tests covering:
+
+1. Explicit existing pk: create `PrimaryKeyUUIDModel`, construct another instance with `pk=existing.pk`, call `save()`, and assert no IntegrityError and that the row count remains one. This fails on the current code because it forces a duplicate INSERT.
+2. Explicit new pk: construct an instance with a fresh explicit UUID, save it, and assert the UPDATE falls back to INSERT and the row is created.
+3. Default-generated pk creation: retain/verify `test_creation` and `test_uuid_pk_on_save` so normal default UUID generation still inserts successfully.
+4. Raw save/loaddata behavior: save an instance with an existing explicit pk using `save_base(raw=True)` (or deserialize/save the same fixture twice) and assert no duplicate key error and the row count remains unchanged.
+5. Optionally verify control paths: `save(force_insert=True)` with an existing pk still raises IntegrityError, and `save(force_update=True)` with a missing pk still raises DatabaseError.

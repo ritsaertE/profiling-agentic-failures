@@ -1,0 +1,28 @@
+Trace of `.. py:function:: foo(a, b=0, /, c=1)`:
+
+1. `PyObject.handle_signature()` extracts `arglist = "a, b=0, /, c=1"` and calls `_parse_arglist(arglist)`.
+2. `_parse_arglist()` calls `signature_from_str("(a, b=0, /, c=1)")`, which parses this as an AST `FunctionDef` for `def func(a, b=0, /, c=1): pass`.
+3. Python's AST stores all positional defaults, including those for positional-only parameters, in `args.defaults`, aligned with the suffix of the combined positional list `args.posonlyargs + args.args`. For this example:
+   - `args.posonlyargs` = `[a, b]`
+   - `args.args` = `[c]`
+   - `args.defaults` = `[0, 1]`
+   The last two entries of the three combined positional parameters, `b` and `c`, have those defaults.
+4. `_parse_arglist()` then renders each returned `Parameter`. A parameter's default is rendered only when `param.default is not param.empty`: it adds `desc_sig_operator('=')` and an inline node containing the default. Thus, if `b`'s `Parameter.default` is empty, the `0` is omitted from its `desc_parameter` node.
+
+The defect is in `signature_from_str()` in `sphinx/util/inspect.py`, not in `_parse_arglist()`:
+
+- The loop over `args.posonlyargs` creates every positional-only `Parameter` with no default at all. It never consults `args.defaults`.
+- The subsequent loop over `args.args` aligns defaults using only the count of `args.args`:
+  `if len(args.args) - i <= len(args.defaults): ... args.defaults[-len(args.args) + i]`
+  This assumes all positional defaults belong to `args.args` and ignores the positional-only parameters that precede them.
+- For `foo(a, b=0, /, c=1)`, this makes `b` have no default while the lone `args.args` entry `c` happens to receive the final default `1`. Hence the visible signature loses `b=0`.
+- It can also assign defaults to the wrong ordinary positional parameter. For example, in `(a=1, /, b, c)`, `b` gets no default and `c` incorrectly gets `1`, because defaults are aligned against `args.args` instead of the combined positional sequence.
+
+Minimal correction:
+
+- Form the combined positional parameter sequence `posonlyargs + args.args` (using `getattr(args, 'posonlyargs', [])` for pre-3.8 compatibility).
+- Align `args.defaults` as a suffix of that combined sequence: compute the starting offset as `len(combined) - len(args.defaults)`. For each positional parameter at index `i`, use `args.defaults[i - offset]` when `i >= offset`; otherwise use `Parameter.empty`.
+- Create the first `len(posonlyargs)` parameters with kind `POSITIONAL_ONLY` and the remaining ones with kind `POSITIONAL_OR_KEYWORD`, preserving the existing annotation handling.
+- Leave the vararg, kw-only, and kwarg handling unchanged.
+
+The best existing test location is `test_pyfunction_signature_full_py38()` in `tests/test_domain_py.py`. It is already guarded by `sys.version_info < (3, 8)` and is specifically dedicated to PEP 570 `/` separator signatures. A case such as `.. py:function:: hello(a, b=0, /, c=1)` should assert that the parameter list contains `a`, then `b` with `desc_sig_name` `"b"`, `desc_sig_operator` `"="`, and inline `"0"`, then the `"/"` separator, then `c` with its `=1` default nodes. Testing a case such as `(a=1, /, b)` there as well would cover the default-alignment bug beyond the reported example.

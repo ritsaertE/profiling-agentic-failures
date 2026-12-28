@@ -1,0 +1,90 @@
+Plain-text analysis:
+
+The resolver has two lookup paths, selected by `PythonDomain.resolve_xref()` from the presence of `refspecific` on the pending-xref node:
+
+    searchmode = 1 if node.hasattr('refspecific') else 0
+
+`PyXrefMixin.make_xref()` always adds `refspecific=True` for docfield-generated xrefs and attaches the current `py:module` / `py:class`. `PyXRefRole.process_link()` only adds `refspecific=True` when the explicit target begins with `.`. `type_to_xref()`/annotation xrefs attach module/class context but do not add `refspecific`.
+
+The important defective ordering is in `PythonDomain.find_obj()`.
+
+1. searchmode 0 (ordinary explicit role targets and annotation xrefs):
+
+    if name in self.objects:
+        newname = name
+    elif type == 'mod':
+        return []
+    elif classname and classname + '.' + name in self.objects:
+        newname = classname + '.' + name
+    elif modname and modname + '.' + name in self.objects:
+        newname = modname + '.' + name
+    elif modname and classname and \
+            modname + '.' + classname + '.' + name in self.objects:
+        newname = modname + '.' + classname + '.' + name
+
+   The fully qualified in-context candidate `modname.classname.name` is checked last, after the bare global name and after `modname.name`. Thus, when both `pkg.mod.limit` (a global/module variable) and `pkg.mod.Item.limit` (the current class member) exist, a generic `:obj:` reference to `limit` inside `Item` returns `pkg.mod.limit`. If a top-level `limit` exists, the very first branch returns that. Object type is not inspected in this mode at all. This is the clearest "global wins over in-context" branch.
+
+2. searchmode 1 (`refspecific`, including docfield variable names):
+
+    if modname and classname:
+        fullname = modname + '.' + classname + '.' + name
+        if fullname in self.objects and objtype in objtypes:
+            newname = fullname
+    if not newname:
+        if modname and modname + '.' + name in self.objects ...:
+            newname = modname + '.' + name
+        elif name in self.objects ...:
+            newname = name
+        else:
+            searchname = '.' + name
+            matches = [(oname, obj) for oname in self.objects
+                       if oname.endswith(searchname) ...]
+
+   This path does return `modname.classname.name` first if that exact key exists and its objtype is permitted. For `type='obj'`, obtypes are not an obstacle: `obj` is listed in every `ObjType`, so `objtypes_for_role('obj')` contains function, data, class, exception, method, classmethod, staticmethod, attribute and module. A generic `obj` reference therefore accepts an `attribute` object. `type=None` likewise expands to all object types.
+
+   The holes are:
+   - There is no check for `classname + '.' + name` when `modname` is absent, or when the member was registered without the module prefix. The first branch is skipped, and `modname.name` or bare `name` can win before the suffix search ever sees `Class.name`.
+   - If no exact context key exists, `modname.name` is preferred over the bare name and then over all suffix matches. That is why an `:ivar limit:` field with no backing `py:attribute` target is auto-linked to a module-level `limit`.
+   - If neither module nor bare match exists, the "fuzzy" suffix search returns every object whose full name ends in `.limit`, including attributes of unrelated classes/packages. Dict insertion order is then used by `resolve_xref()`, which warns only if `len(matches) > 1` and still chooses `matches[0]`. That explains the "random" cross-class/cross-subpackage links.
+   - `resolve_xref()` has an additional fallback from `attr` to `meth` for properties. It runs only when the first lookup has no matches, so it does not override an in-context attribute; it can, however, turn an apparently missing attribute into a link to a same-named method elsewhere when the first lookup fell through to no result.
+
+`resolve_any_xref()` always uses `type=None, searchmode=1`, so it has the same suffix/ambiguity behavior and also lacks the class-only candidate check.
+
+Generated targets matter:
+- `PyTypedField('variable', ..., rolename='obj')` makes `:var:`/`:ivar:`/`:cvar:` field names into `py:obj` pending xrefs, with the current module/class attached and `refspecific=True`.
+- Such a field does not itself define a Python-domain object. If autodoc has not emitted a matching `py:attribute` target, the resolver is free to fall through to module/global/fuzzy matches.
+- `PyXRefRole` for an ordinary unqualified `:obj:`/`:const:`/`:attr:` target does not set `refspecific`, so it uses searchmode 0 and therefore hits the ordering defect above.
+- The `const` role has no mapped object type in `object_types`; in searchmode 0 the type is ignored, while in searchmode 1 `objtypes_for_role('const')` is `None` and lookup is skipped. That is a separate role-map inconsistency, not required to explain the wrong in-context preference.
+
+Minimal behavior-preserving fix:
+
+Resolve candidates by specificity consistently, rather than letting bare/module names precede the full context key. For context `(modname, classname, name)` the order should be:
+
+1. `modname + '.' + classname + '.' + name`
+2. `classname + '.' + name` (when `classname` is set and no module-prefixed key was found)
+3. `modname + '.' + name`
+4. bare `name`
+5. suffix/fuzzy `.name` matching only as a last resort
+
+Apply that order in both searchmode 0 and searchmode 1, retaining the special rule that `type == 'mod'` only accepts an exact module match, and retaining object-type filtering where requested. In particular, do not "fix" this by excluding `obj` or by treating `obj` as an attribute-only role; generic `obj` must continue to map to all object types so that an in-context attribute is eligible.
+
+For the fallback cases that are not exact context hits, do not allow arbitrary global/other-class resolution for an auto-generated field reference: restrict suffix matches to the current module/class prefix when context exists, or return no match for a context-only field xref when no local member exists. If multiple suffix matches remain, choosing `matches[0]` silently in insertion order should not be treated as a valid resolution; either leave it unresolved or apply a deterministic context/shortest-qualified-name rule, not insertion order.
+
+Concrete regression scenario:
+
+Define:
+
+    .. py:module:: pkg.mod
+
+    .. py:data:: limit
+
+    .. py:class:: Item
+
+       .. py:attribute:: limit
+
+Now resolve a generic reference to `limit` while the current context is module `pkg.mod`, class `Item`, with object entries:
+
+    pkg.mod.limit          -> data
+    pkg.mod.Item.limit     -> attribute
+
+For `type='obj'`, `searchmode=0` (an ordinary unqualified role), the old code first checks the bare `limit` if present, then `pkg.mod.limit`, and only last checks `pkg.mod.Item.limit`; it therefore returns the module data instead of the class attribute. In `searchmode=1`, `pkg.mod.Item.limit` is returned first when it is registered under that exact key, but the class-only key `Item.limit` is missed if the module prefix is absent, and if no class member is registered the module data or an unrelated `.limit` suffix match is returned. The regression assertion should be that `find_obj(..., 'pkg.mod', 'Item', 'limit', 'obj', ...)` returns `pkg.mod.Item.limit`, and that in a class-only context `find_obj(..., None, 'Item', 'limit', 'obj', 1)` returns `Item.limit` rather than a bare global or a different class’s `Other.limit`.

@@ -1,0 +1,104 @@
+--- a/django/db/models/deletion.py
++++ b/django/db/models/deletion.py
+@@ -1,5 +1,5 @@
+-from collections import Counter
++from collections import Counter, OrderedDict
+ from itertools import chain
+ from operator import attrgetter
+ 
+ from django.db import IntegrityError, connections, transaction
+@@ -311,13 +311,24 @@
+                     signals.pre_delete.send(
+                         sender=model, instance=obj, using=self.using
+                     )
+ 
+             # fast deletes
++            fast_deletes = OrderedDict()
+             for qs in self.fast_deletes:
++                if hasattr(qs, '_meta'):
++                    model = qs._meta.model
++                    qs = model._base_manager.using(self.using).filter(pk=qs.pk)
++                else:
++                    model = qs.model
++                if model in fast_deletes:
++                    fast_deletes[model] = fast_deletes[model] | qs
++                else:
++                    fast_deletes[model] = qs
++            for model, qs in fast_deletes.items():
+                 count = qs._raw_delete(using=self.using)
+-                deleted_counter[qs.model._meta.label] += count
++                deleted_counter[model._meta.label] += count
+ 
+             # update fields
+             for model, instances_for_fieldvalues in self.field_updates.items():
+                 for (field, value), instances in instances_for_fieldvalues.items():
+                     query = sql.UpdateQuery(model)
+--- a/tests/delete/models.py
++++ b/tests/delete/models.py
+@@ -147,3 +147,16 @@
+     other_referrer = models.ForeignKey(
+         Referrer, models.CASCADE, to_field='unique_field', related_name='+'
+     )
++
++
++class FastDeletePerson(models.Model):
++    friends = models.ManyToManyField('self')
++
++
++class FastDeleteUser(models.Model):
++    pass
++
++
++class FastDeleteEntry(models.Model):
++    created_by = models.ForeignKey(FastDeleteUser, models.CASCADE)
++    updated_by = models.ForeignKey(FastDeleteUser, models.CASCADE)
+--- a/tests/delete/tests.py
++++ b/tests/delete/tests.py
+@@ -3,10 +3,12 @@
+ from django.db import IntegrityError, connection, models
+ from django.db.models.deletion import Collector
+ from django.db.models.sql.constants import GET_ITERATOR_CHUNK_SIZE
+ from django.test import TestCase, skipIfDBFeature, skipUnlessDBFeature
++from django.test.utils import CaptureQueriesContext
+ 
+ from .models import (
+-    MR, A, Avatar, Base, Child, HiddenUser, HiddenUserProfile, M, M2MFrom,
+-    M2MTo, MRNull, Origin, Parent, R, RChild, RChildChild, Referrer, S, T,
+-    User, create_a, get_default_r,
++    MR, A, Avatar, Base, Child, FastDeleteEntry, FastDeletePerson,
++    FastDeleteUser, HiddenUser, HiddenUserProfile, M, M2MFrom, M2MTo, MRNull,
++    Origin, Parent, R, RChild, RChildChild, Referrer, S, T, User, create_a,
++    get_default_r,
+ )
+@@ -391,5 +393,31 @@
+         with self.assertNumQueries(1):
+             self.assertEqual(
+                 User.objects.filter(avatar__desc='missing').delete(),
+                 (0, {'delete.User': 0})
+             )
++
++    def test_fast_delete_combined_relationships(self):
++        # The fast delete path can combine multiple relationships to the same
++        # model into a single query.
++        p1 = FastDeletePerson.objects.create()
++        p2 = FastDeletePerson.objects.create()
++        p1.friends.add(p2)
++        with CaptureQueriesContext(connection) as ctx:
++            p1.delete()
++        num_deletes = sum(
++            1 for query in ctx.captured_queries
++            if query['sql'].strip().upper().startswith('DELETE')
++        )
++        self.assertEqual(num_deletes, 2)
++
++        u1 = FastDeleteUser.objects.create()
++        u2 = FastDeleteUser.objects.create()
++        FastDeleteEntry.objects.create(created_by=u1, updated_by=u2)
++        FastDeleteEntry.objects.create(created_by=u2, updated_by=u1)
++        with CaptureQueriesContext(connection) as ctx:
++            u1.delete()
++        num_deletes = sum(
++            1 for query in ctx.captured_queries
++            if query['sql'].strip().upper().startswith('DELETE')
++        )
++        self.assertEqual(num_deletes, 2)

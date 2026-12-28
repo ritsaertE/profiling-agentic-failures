@@ -1,0 +1,46 @@
+C++ numeric literal handling is concentrated in these places:
+
+1. Token regexes in sphinx/util/cfamily.py
+- Numeric token rules are `float_literal_re`, `binary_literal_re`, `hex_literal_re`, `integer_literal_re`, and `octal_literal_re`.
+- `float_literal_re` already includes decimal exponents (`e/E[+-]?...`) and hexadecimal floating exponents (`p/P[+-]?...`), plus leading optional `[+-]?`.
+- `identifier_re` is not suitable for immediately following a numeric token because its leading `\b` fails between a digit and a following letter/underscore (both are word characters).
+- Add a boundary-free UDL suffix token rule, e.g. `udl_suffix_re = re.compile(r'[a-zA-Z_][a-zA-Z0-9_]*')`, alongside the other literal regexes. A UDL suffix must start with a letter or underscore and then allow letters/digits/underscores.
+
+2. Parsing in sphinx/domains/cpp.py: `DefinitionParser._parse_literal`
+- This is the sole numeric-literal tokenizer/parser.
+- It tries numeric regexes in this order: `float_literal_re`, `binary_literal_re`, `hex_literal_re`, `integer_literal_re`, `octal_literal_re`. Keeping float first is essential so `6.62607015e-34` is consumed as one floating literal, including the exponent, before suffix parsing.
+- After a numeric regex matches, the current code manually consumes standard suffixes with:
+  `while self.current_char in 'uUlLfF': self.pos += 1`
+  and returns `ASTNumberLiteral(self.definition[pos:self.pos])`.
+- Minimal fix: after that standard-suffix loop, optionally match the boundary-free UDL suffix rule and advance `self.pos`. Then construct `ASTNumberLiteral` from the full original slice `self.definition[pos:self.pos]`.
+- Do not use `identifier_re` directly at the start of the suffix because of its leading `\b`.
+- This preserves `q_J`, `q_s`, `_s`, `_km`, etc., including case and underscores. Cases like `1u_s` still preserve the full spelling because the final AST slice is contiguous, regardless of whether `u` was consumed by the standard-suffix loop and `_s` by the UDL suffix match.
+- No new AST node class is required for the minimal fix.
+
+3. AST stringification, IDs, and rendering in sphinx/domains/cpp.py
+- `ASTNumberLiteral` stores only `self.data`.
+- `ASTNumberLiteral._stringify` returns `self.data`.
+- `ASTNumberLiteral.get_id(version)` returns `"L%sE" % self.data` for all versions.
+- `ASTNumberLiteral.describe_signature` appends `nodes.Text(txt, txt)`.
+- Therefore putting the full numeric spelling including the UDL suffix into `ASTNumberLiteral.data` automatically fixes:
+  - `str(ast)` / `get_display_string()`;
+  - ID generation, e.g. `L1q_sE`, `L6.62607015e-34q_JE`;
+  - signature rendering.
+- Parsing flow: `_parse_primary_expression` calls `_parse_literal` before trying `this`, parentheses/folds, or `_parse_nested_name`. Leaving the suffix unmatched previously caused the suffix to remain after the primary expression and produced the `Expected end of definition` error.
+- Initializers reach this through `_parse_initializer` -> `_parse_assignment_expression` -> ... -> `_parse_primary_expression` -> `_parse_literal`. Template constant arguments reach it through `_parse_template_argument_list` -> `_parse_constant_expression`.
+- `ASTTemplateArgConstant.get_id` is noteworthy: version 2 uses `str(self)`, while version 3+ uses `self.value.get_id(version)`. Thus tests should expect raw suffix spelling in v2 IDs and `L...E` in v3/v4 IDs.
+- Do not confuse this with `operator""_udl` declarations, which are already handled separately by `_parse_operator` and `ASTOperatorLiteral`.
+
+4. Tests in tests/test_domain_cpp.py
+- `parse(name, string)` disables fallback expression parsing, so regression tests exercise the real parser.
+- `_check(name, input, idDict, output)` and `check(...)` verify stringification, signature rendering, and IDs with/without a trailing semicolon.
+- `test_expressions` has local helper `exprCheck(expr, id, id4=None)`, which checks both the AST string and the enclosing `template<> C<a[...]>` IDs. Replace/add the existing `# TODO: user-defined lit` area.
+- Recommended expression regressions:
+  - `exprCheck('1q_s', 'L1q_sE')`
+  - `exprCheck('6.62607015e-34q_J', 'L6.62607015e-34q_JE')`
+  - `exprCheck('42_km', 'L42_kmE')`
+  - `exprCheck('1u_s', 'L1u_sE')`
+  - `exprCheck('0x1.8p+1_s', 'L0x1.8p+1_sE')`
+  - Preserve existing exponent and standard-suffix checks: `5e42`, `5e-42`, `0xAp-F`, integer `u/U/l/L/ll/LL` combinations, and float `f/F/l/L` suffixes. These already exist in `test_expressions`.
+- Add an initializer/declaration regression using the issue shape, via `check('member', ...)` or `test_initializers`, e.g. `constexpr auto p = 6.62607015e-34q_J * 1q_s`; member IDs are name-based such as `{2: '1p'}`, with output preserving the exact expression spelling.
+- `test_initializers` is the appropriate pattern for member, function-parameter, and template-parameter initializer coverage.

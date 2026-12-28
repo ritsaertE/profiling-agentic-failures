@@ -1,0 +1,259 @@
+--- a/sphinx/domains/python.py
++++ b/sphinx/domains/python.py
+@@ -208,17 +208,97 @@
+     return params
+ 
+ 
++def _split_arglist(arglist: str) -> List[str]:
++    """Split an argument list at top-level commas."""
++    args = []  # type: List[str]
++    start = 0
++    stack = []  # type: List[str]
++    quote = None
++    escaped = False
++    i = 0
++    while i < len(arglist):
++        char = arglist[i]
++        if quote is not None:
++            if escaped:
++                escaped = False
++            elif char == '\\':
++                escaped = True
++            elif arglist.startswith(quote, i):
++                i += len(quote) - 1
++                quote = None
++        elif char in ('"', "'"):
++            if arglist.startswith(char * 3, i):
++                quote = char * 3
++                i += 2
++            else:
++                quote = char
++        elif char == '(':
++            stack.append(')')
++        elif char == '[':
++            # treat a bracket as a grouping delimiter only when it is part
++            # of an annotation or a default value
++            segment = arglist[start:i]
++            if '=' in segment or ':' in segment:
++                stack.append(']')
++        elif char == '{':
++            stack.append('}')
++        elif stack and char == stack[-1]:
++            stack.pop()
++        elif char == ',' and not stack:
++            args.append(arglist[start:i])
++            start = i + 1
++        i += 1
++
++    if stack or quote is not None:
++        # malformed signature; fallback to the legacy simple splitting
++        args = arglist.split(',')
++    else:
++        args.append(arglist[start:])
++
++    return args
++
++
++def _count_unmatched_closing_brackets(text: str) -> int:
++    """Count unmatched closing square brackets in *text*."""
++    opens = closes = 0
++    quote = None
++    escaped = False
++    i = 0
++    while i < len(text):
++        char = text[i]
++        if quote is not None:
++            if escaped:
++                escaped = False
++            elif char == '\\':
++                escaped = True
++            elif text.startswith(quote, i):
++                i += len(quote) - 1
++                quote = None
++        elif char in ('"', "'"):
++            if text.startswith(char * 3, i):
++                quote = char * 3
++                i += 2
++            else:
++                quote = char
++        elif char == '[':
++            opens += 1
++        elif char == ']':
++            closes += 1
++        i += 1
++    return max(0, closes - opens)
++
++
+ def _pseudo_parse_arglist(signode: desc_signature, arglist: str) -> None:
+     """"Parse" a list of arguments separated by commas.
+ 
+     Arguments can have "optional" annotations given by enclosing them in
+-    brackets.  Currently, this will split at any comma, even if it's inside a
+-    string literal (e.g. default argument value).
++    brackets.  Commas inside parenthesized, bracketed or braced expressions
++    and string literals are not treated as argument separators.
+     """
+     paramlist = addnodes.desc_parameterlist()
+     stack = [paramlist]  # type: List[Element]
+     try:
+-        for argument in arglist.split(','):
++        for argument in _split_arglist(arglist):
+             argument = argument.strip()
+             ends_open = ends_close = 0
+             while argument.startswith('['):
+@@ -227,8 +307,11 @@
+             while argument.startswith(']'):
+                 stack.pop()
+                 argument = argument[1:].strip()
+-            while argument.endswith(']') and not argument.endswith('[]'):
++            unmatched_closes = _count_unmatched_closing_brackets(argument)
++            while (argument.endswith(']') and not argument.endswith('[]') and
++                   unmatched_closes > 0):
+                 ends_close += 1
++                unmatched_closes -= 1
+                 argument = argument[:-1].strip()
+             while argument.endswith('['):
+                 ends_open += 1
+--- a/sphinx/util/inspect.py
++++ b/sphinx/util/inspect.py
+@@ -604,6 +604,34 @@
+     return signature_from_ast(function)
+ 
+ 
++def _unparse_default(node: ast.AST) -> str:
++    """Unparse an AST node for a default value, preserving its delimiters."""
++    if node is None:
++        return ''
++    elif isinstance(node, ast.Tuple):
++        if not node.elts:
++            return '()'
++        elif len(node.elts) == 1:
++            return '(%s,)' % _unparse_default(node.elts[0])
++        else:
++            return '(%s)' % ', '.join(_unparse_default(elt) for elt in node.elts)
++    elif isinstance(node, ast.List):
++        return '[%s]' % ', '.join(_unparse_default(elt) for elt in node.elts)
++    elif isinstance(node, ast.Set):
++        return '{%s}' % ', '.join(_unparse_default(elt) for elt in node.elts)
++    elif isinstance(node, ast.Dict):
++        items = []
++        for key, value in zip(node.keys, node.values):
++            if key is None:
++                items.append('**%s' % _unparse_default(value))
++            else:
++                items.append('%s: %s' % (_unparse_default(key),
++                                         _unparse_default(value)))
++        return '{%s}' % ', '.join(items)
++    else:
++        return ast_unparse(node)
++
++
+ def signature_from_ast(node: ast.FunctionDef) -> inspect.Signature:
+     """Create a Signature object from AST *node*."""
+     args = node.args
+@@ -619,8 +647,8 @@
+         for i, arg in enumerate(args.posonlyargs):  # type: ignore
+             if defaults[i] is Parameter.empty:
+                 default = Parameter.empty
+             else:
+-                default = ast_unparse(defaults[i])
++                default = _unparse_default(defaults[i])
+ 
+             annotation = ast_unparse(arg.annotation) or Parameter.empty
+             params.append(Parameter(arg.arg, Parameter.POSITIONAL_ONLY,
+@@ -630,7 +658,7 @@
+         if defaults[i + posonlyargs] is Parameter.empty:
+             default = Parameter.empty
+         else:
+-            default = ast_unparse(defaults[i + posonlyargs])
++            default = _unparse_default(defaults[i + posonlyargs])
+ 
+         annotation = ast_unparse(arg.annotation) or Parameter.empty
+         params.append(Parameter(arg.arg, Parameter.POSITIONAL_OR_KEYWORD,
+@@ -644,7 +672,7 @@
+                                 annotation=annotation))
+ 
+     for i, arg in enumerate(args.kwonlyargs):
+-        default = ast_unparse(args.kw_defaults[i]) or Parameter.empty
++        default = _unparse_default(args.kw_defaults[i]) or Parameter.empty
+         annotation = ast_unparse(arg.annotation) or Parameter.empty
+         params.append(Parameter(arg.arg, Parameter.KEYWORD_ONLY, default=default,
+                                 annotation=annotation))
+--- a/tests/test_domain_py.py
++++ b/tests/test_domain_py.py
+@@ -57,7 +57,34 @@
+     rv = parse('func(a=[][, b=None])')
+     assert rv == '(a=[], [b=None])'
+ 
+ 
++def test_pyfunction_signature_with_tuple_default(app):
++    text = (".. py:function:: add_lines(lines, color=(1, 1, 1), width=5, "
++            "label=None, name=None)")
++    doctree = restructuredtext.parse(app, text)
++    assert_node(doctree[1][0][1], desc_parameterlist)
++    assert len(doctree[1][0][1]) == 5
++    assert doctree[1][0][1][1].astext() == 'color=(1, 1, 1)'
++
++    text = ".. py:function:: func(a=(1, (2, 3)), b='x, y')"
++    doctree = restructuredtext.parse(app, text)
++    assert_node(doctree[1][0][1], desc_parameterlist)
++    assert len(doctree[1][0][1]) == 2
++    assert doctree[1][0][1][0].astext() == 'a=(1, (2, 3))'
++    assert doctree[1][0][1][1].astext() == "b='x, y'"
++
++
++def test_pyfunction_signature_with_optional_tuple_default(app):
++    text = ".. py:function:: func(color=(1, 1, 1), [width=5])"
++    doctree = restructuredtext.parse(app, text)
++    assert_node(doctree[1][0][1], desc_parameterlist)
++    assert len(doctree[1][0][1]) == 2
++    assert doctree[1][0][1][0].astext() == 'color=(1, 1, 1)'
++    assert_node(doctree[1][0][1][1], desc_optional)
++    assert len(doctree[1][0][1][1]) == 1
++    assert doctree[1][0][1][1][0].astext() == 'width=5'
++
++
+ @pytest.mark.sphinx('dummy', testroot='domain-py')
+ def test_domain_py_xrefs(app, status, warning):
+     """Domain objects have correct prefixes when looking up xrefs"""
+--- a/tests/test_ext_autodoc.py
++++ b/tests/test_ext_autodoc.py
+@@ -18,6 +18,7 @@
+ from sphinx import addnodes
+ from sphinx.ext.autodoc import ModuleLevelDocumenter, ALL, Options
+ from sphinx.ext.autodoc.directive import DocumenterBridge, process_documenter_options
++from sphinx.testing.restructuredtext import parse
+ from sphinx.testing.util import SphinxTestApp, Struct  # NOQA
+ from sphinx.util.docutils import LoggingReporter
+ 
+@@ -404,8 +405,25 @@
+     inst.format_signature()
+     assert captured == [(app, 'function', 'func', func,
+                          directive.genopt, '(x: int, y: int)', 'int')]
+ 
+ 
++@pytest.mark.sphinx('html', testroot='root')
++def test_autodoc_tuple_default(app):
++    actual = do_autodoc(app, 'function', 'autodoc_tuple_default.func')
++    assert list(actual) == [
++        '',
++        '.. py:function:: func(color=(1, 1, 1))',
++        '   :module: autodoc_tuple_default',
++        '',
++        '   docstring',
++        '',
++    ]
++
++    doctree = parse(app, '\n'.join(actual))
++    signode = list(doctree.traverse(addnodes.desc_signature))[0]
++    assert signode.astext() == 'autodoc_tuple_default.func(color=(1, 1, 1))'
++
++
+ def test_get_doc(app):
+     directive = make_directive_bridge(app.env)
+ 
+--- /dev/null
++++ b/tests/roots/test-root/autodoc_tuple_default.py
+@@ -0,0 +1,2 @@
++def func(color=(1, 1, 1)):
++    """docstring"""

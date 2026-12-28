@@ -1,0 +1,19 @@
+`Variable._resolve_lookup()` in django/template/base.py already implements the intended escape hatch: when `current` is callable, it first checks `getattr(current, 'do_not_call_in_templates', False)` and, if true, leaves the object uncalled. Otherwise it attempts `current()`. Since an Enum class is callable through `EnumMeta.__call__`, resolving `YearInSchool` attempts `YearInSchool()`, fails because a value is required, and replaces it with `string_if_invalid`; the following `.FRESHMAN` lookup then fails. No change is needed in template/base.py.
+
+For the enum side, do not place `do_not_call_in_templates = True` in the body of `Choices`, `IntegerChoices`, or `TextChoices`. Enum class bodies are processed by `_EnumDict`, so a public non-descriptor boolean assignment would be registered as an enum member. Adding it to `classdict` before `super().__new__()` has the same risk. That would corrupt `.names`/`.choices` and could prevent subclassing the base enum.
+
+The safe implementation is to attach the attribute to the already-created enum class in `ChoicesMeta.__new__`, after `super().__new__()` and after the label property is installed, before returning `enum.unique(cls)`:
+
+    cls.label = property(lambda self: cls._value2label_map_.get(self.value))
+    cls.do_not_call_in_templates = True
+    return enum.unique(cls)
+
+Post-creation assignment bypasses enum member collection, so it is a normal class attribute and is not added to `_member_names`, `__members__`, `.names`, or `.choices`. It is nevertheless visible to `getattr(enum_class, 'do_not_call_in_templates', False)`. Because this happens in the metaclass, it covers `Choices`, `IntegerChoices`, `TextChoices`, custom mixed-in Choices classes, and classes created with the functional API. It also does not need to be repeated on each concrete enum.
+
+Regression-test design for tests/model_enums/tests.py: import `Context` and `Template` from django.template and add tests using the existing `YearInSchool` and `Suit` enums.
+
+TextChoices template test: define a template such as `{% if year_in_school == YearInSchool.FRESHMAN %}yes{% else %}no{% endif %}`. Render with a context containing both `year_in_school: YearInSchool.FRESHMAN` and `YearInSchool: YearInSchool`; assert `yes`. Render again with `year_in_school: YearInSchool.SOPHOMORE`; assert `no`. Before the fix, the class lookup is treated as an invalid no-argument call and the comparison does not succeed.
+
+IntegerChoices template test: define `{% if suit == Suit.DIAMOND %}yes{% else %}no{% endif %}`. Render with `suit: Suit.DIAMOND` and `Suit: Suit`; assert `yes`, and render with `suit: Suit.SPADE`; assert `no`.
+
+Also add a small guard test that for both `YearInSchool` and `Suit`, `enum_cls.do_not_call_in_templates` is true and `'do_not_call_in_templates'` is not present in `enum_cls.__members__`, confirming the marker is a class attribute rather than an enum member. Optionally, a direct resolution test such as `{{ YearInSchool.FRESHMAN }}` rendering `'FR'` can be included for TextChoices; it fails before the fix for the same reason.

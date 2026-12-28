@@ -1,0 +1,67 @@
+Source change (minimal):
+
+In sphinx/builders/linkcheck.py, the top-level exception import is currently:
+
+    from requests.exceptions import HTTPError
+
+Change it to import TooManyRedirects as well:
+
+    from requests.exceptions import HTTPError, TooManyRedirects
+
+The HEAD-to-GET fallback is the inner try/except inside check_uri():
+
+    try:
+        # try a HEAD request first, which should be easier on
+        # the server and the network
+        response = requests.head(req_url, allow_redirects=True,
+                                 config=self.app.config, auth=auth_info,
+                                 **kwargs)
+        response.raise_for_status()
+    except HTTPError:
+        # retry with GET request if that fails, some servers
+        # don't like HEAD requests.
+        response = requests.get(req_url, stream=True, config=self.app.config,
+                                auth=auth_info, **kwargs)
+        response.raise_for_status()
+
+Change only that inner except clause to:
+
+    except (HTTPError, TooManyRedirects):
+
+This is sufficient because requests.head(..., allow_redirects=True) raises TooManyRedirects before raise_for_status() is reached. Catching it in the inner block routes it to the existing GET retry. If the GET request itself raises TooManyRedirects, it still falls through to the outer generic Exception handler and is reported as broken, preserving current behavior.
+
+Focused regression test without external network access:
+
+Add a test using the existing linkcheck-localserver test root, which links only to http://localhost:7777/, and the existing tests.utils.http_server helper. Define a local BaseHTTPRequestHandler that:
+
+- responds to every do_HEAD request with a 302 redirect back to http://localhost:7777/, causing requests.head(..., allow_redirects=True) to exhaust its redirect limit and raise TooManyRedirects;
+- responds to do_GET with 200 OK (same URL), so the GET fallback succeeds;
+- optionally overrides log_message to avoid emitting the many expected HEAD redirect log lines.
+
+Then build with:
+
+    @pytest.mark.sphinx('linkcheck', testroot='linkcheck-localserver', freshenv=True)
+    def test_fallback_to_get_on_head_redirect_loop(app):
+        class RedirectLoopOnHeadHandler(http.server.BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                self.send_response(302, "Found")
+                self.send_header("Location", "http://localhost:7777/")
+                self.end_headers()
+
+            def do_GET(self):
+                self.send_response(200, "OK")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        with http_server(RedirectLoopOnHeadHandler):
+            app.builder.build_all()
+
+        assert (app.outdir / 'output.txt').read_text() == ''
+        rows = [json.loads(line) for line in
+                (app.outdir / 'output.json').read_text().splitlines()]
+        assert rows[0]['status'] == 'working'
+        assert rows[0]['uri'] == 'http://localhost:7777/'
+
+Without the source change, HEAD raises TooManyRedirects, the inner except does not catch it, and the link is recorded as broken. With the change, the fallback GET returns 200 and the link is recorded as working.

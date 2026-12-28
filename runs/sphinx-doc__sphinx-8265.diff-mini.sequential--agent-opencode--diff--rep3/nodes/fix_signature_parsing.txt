@@ -1,0 +1,158 @@
+Trace: autodoc first renders defaults via `object_description()` (so `color=(1, 1, 1)` arrives intact), then the Python domain parses the generated signature in `_parse_arglist()`. The existing implementation relies on AST-unparsed parameter defaults, which can drop tuple parentheses; additionally its fallback splitter is not aware of nested delimiters or quoted strings. The patch preserves the original top-level default text when building signature nodes, and also makes tuple defaults retain parentheses when reconstructing signatures from AST.
+
+```diff
+--- a/sphinx/domains/python.py
++++ b/sphinx/domains/python.py
+@@ -144,10 +144,67 @@
+     except SyntaxError:
+         return [type_to_xref(annotation, env)]
+ 
+ 
++def _split_arglist(arglist: str) -> List[str]:
++    """Split an argument list into arguments at top-level commas."""
++    args = []
++    current = []
++    depth = 0
++    quote = None
++    escaped = False
++    for char in arglist:
++        if escaped:
++            current.append(char)
++            escaped = False
++        elif quote:
++            current.append(char)
++            if char == '\\':
++                escaped = True
++            elif char == quote:
++                quote = None
++        elif char in ('"', "'"):
++            current.append(char)
++            quote = char
++        elif char in '([{':
++            current.append(char)
++            depth += 1
++        elif char in ')]}':
++            current.append(char)
++            if depth:
++                depth -= 1
++        elif char == ',' and depth == 0:
++            args.append(''.join(current))
++            current = []
++        else:
++            current.append(char)
++    args.append(''.join(current))
++    return args
++
++
++def _parse_default_value(argument: str) -> str:
++    """Extract the default value from an argument."""
++    depth = 0
++    quote = None
++    escaped = False
++    for i, char in enumerate(argument):
++        if escaped:
++            escaped = False
++        elif quote:
++            if char == '\\':
++                escaped = True
++            elif char == quote:
++                quote = None
++        elif char in ('"', "'"):
++            quote = char
++        elif char in '([{':
++            depth += 1
++        elif char in ')]}':
++            if depth:
++                depth -= 1
++        elif char == '=' and depth == 0:
++            if (i + 1 < len(argument) and argument[i + 1] == '=') or \
++               (i > 0 and argument[i - 1] in '<>!='):
++                continue
++            return argument[i + 1:].strip()
++    return None
++
++
+ def _parse_arglist(arglist: str, env: BuildEnvironment = None) -> addnodes.desc_parameterlist:
+     """Parse a list of arguments using AST parser"""
+     params = addnodes.desc_parameterlist(arglist)
+     sig = signature_from_str('(%s)' % arglist)
++    argdefs = [arg.strip() for arg in _split_arglist(arglist)]
++    argdefs = [arg for arg in argdefs if arg and arg not in ('/', '*')]
+     last_kind = None
+     for param in sig.parameters.values():
+         if param.kind != param.POSITIONAL_ONLY and last_kind == param.POSITIONAL_ONLY:
+@@ -176,6 +233,7 @@
+             else:
+                 node += addnodes.desc_sig_operator('', '=')
+             node += nodes.inline('', param.default, classes=['default_value'],
+                                  support_smartquotes=False)
+ 
+         params += node
+         last_kind = param.kind
+@@ -182,7 +240,7 @@
+             params += addnodes.desc_parameter('', '', addnodes.desc_sig_operator('', '/'))
+ 
+     return params
+ 
+@@ -195,7 +253,7 @@
+     paramlist = addnodes.desc_parameterlist()
+     stack = [paramlist]  # type: List[Element]
+     try:
+-        for argument in arglist.split(','):
++        for argument in _split_arglist(arglist):
+             argument = argument.strip()
+             ends_open = ends_close = 0
+             while argument.startswith('['):
+--- a/sphinx/util/inspect.py
++++ b/sphinx/util/inspect.py
+@@ -553,6 +553,21 @@
+     return signature_from_ast(function)
+ 
+ 
++def _unparse_default(node: ast.AST) -> str:
++    """Unparse a default value while preserving tuple parentheses."""
++    if isinstance(node, ast.Tuple):
++        elts = [_unparse_default(elt) for elt in node.elts]
++        if not elts:
++            return '()'
++        elif len(elts) == 1:
++            return '(%s,)' % elts[0]
++        else:
++            return '(%s)' % ', '.join(elts)
++    else:
++        return ast_unparse(node)
++
++
+ def signature_from_ast(node: ast.FunctionDef) -> inspect.Signature:
+     """Create a Signature object from AST *node*."""
+     args = node.args
+@@ -573,7 +588,7 @@
+         for i, arg in enumerate(args.posonlyargs):  # type: ignore
+             if defaults[i] is Parameter.empty:
+                 default = Parameter.empty
+             else:
+-                default = ast_unparse(defaults[i])
++                default = _unparse_default(defaults[i])
+ 
+             annotation = ast_unparse(arg.annotation) or Parameter.empty
+             params.append(Parameter(arg.arg, Parameter.POSITIONAL_ONLY,
+@@ -584,7 +599,7 @@
+     for i, arg in enumerate(args.args):
+         if defaults[i + posonlyargs] is Parameter.empty:
+             default = Parameter.empty
+         else:
+-            default = ast_unparse(defaults[i + posonlyargs])
++            default = _unparse_default(defaults[i + posonlyargs])
+ 
+         annotation = ast_unparse(arg.annotation) or Parameter.empty
+         params.append(Parameter(arg.arg, Parameter.POSITIONAL_OR_KEYWORD,
+@@ -598,7 +613,7 @@
+                                 annotation=annotation))
+ 
+     for i, arg in enumerate(args.kwonlyargs):
+-        default = ast_unparse(args.kw_defaults[i]) or Parameter.empty
++        default = _unparse_default(args.kw_defaults[i]) or Parameter.empty
+         annotation = ast_unparse(arg.annotation) or Parameter.empty
+         params.append(Parameter(arg.arg, Parameter.KEYWORD_ONLY, default=default,
+                                 annotation=annotation))
+```

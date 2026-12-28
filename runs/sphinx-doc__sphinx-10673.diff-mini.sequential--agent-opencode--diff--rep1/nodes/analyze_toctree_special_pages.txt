@@ -1,0 +1,166 @@
+IMPLEMENTATION MEMO
+
+Goal
+----
+Accept the virtual generated-page names `genindex`, `modindex`, and `search` as toctree entries without emitting “nonexisting document” warnings. HTML-family builders must render them as ordinary toctree links to the actual generated pages. These names must remain virtual: they are never added to `env.found_docs`, `env.all_docs`, `env.tocs`, `env.toctree_includes`, or `env.files_to_rebuild`, and they must never be traversed by document-graph or doctree code.
+
+Shared identifiers
+------------------
+Add a constant in `sphinx/util/nodes.py`, which is already imported by both the directive and toctree adapter:
+
+    SPECIAL_TOCTREE_DOCS = ('genindex', 'modindex', 'search')
+
+Do not use `StandardDomain.labels` as the source of truth at resolution time. Those labels are mutable and can be overwritten or removed by user documents. The canonical mapping should mirror the initial standard-domain labels but be kept locally:
+
+    genindex -> canonical target 'genindex', default title _('Index')
+    modindex -> canonical target 'py-modindex', default title _('Module Index')
+    search   -> canonical target 'search', default title _('Search Page')
+
+The default title must be selected with `_()` at resolution time so the configured language applies. If an explicit title is present in the toctree entry (`Title <genindex>`), it must be used verbatim and must replace the localized default.
+
+Builder API contract
+--------------------
+Add to `Builder` in `sphinx/builders/__init__.py`:
+
+    def get_generated_docname(self, name: str) -> Optional[str]:
+        """Return the canonical output docname for a generated page, or None."""
+        return None
+
+Contract:
+
+1. `name` is one of the unqualified magic names `genindex`, `modindex`, or `search`, as written in the toctree. It is not a source-relative path.
+2. The return value is the canonical virtual output name accepted by the builder’s existing `get_target_uri()` and `get_relative_uri()` methods. For `modindex` this is `py-modindex`, not `modindex`.
+3. The builder returns a name only when the corresponding page will actually be generated for the current build/configuration. Otherwise it returns `None`.
+4. The returned name is virtual. Callers must not insert it into the environment as a real document, must not call `env.get_doctree()` or `env.tocs[...]` for it, and must not put it into a toctree’s `includefiles`.
+5. The base implementation returns `None`. Therefore XML, text, LaTeX, manpage, texinfo, dummy, and other non-HTML builders do not claim support.
+6. The method may be called during toctree resolution in the write phase, after `prepare_writing()`. For HTML builders, the build order already satisfies this.
+
+HTML implementation
+-------------------
+Override `get_generated_docname()` in `StandaloneHTMLBuilder` in `sphinx/builders/html/__init__.py`:
+
+    def get_generated_docname(self, name: str) -> Optional[str]:
+        if name == 'genindex' and self.use_index:
+            return 'genindex'
+        elif name == 'modindex':
+            for indexname, _cls, _content, _collapse in self.domain_indices:
+                if indexname == 'py-modindex':
+                    return 'py-modindex'
+        elif name == 'search' and self.search:
+            return 'search'
+        return None
+
+This ensures links are emitted only when the page really exists:
+
+- `genindex` only when `html_use_index` is enabled and `write_genindex()` will run.
+- `search` only when `builder.search` is true and `gen_additional_pages()` writes the search page.
+- `modindex` only when the Python module index is actually in `domain_indices` and `write_domain_indices()` will write `py-modindex`.
+
+No change to `StandaloneHTMLBuilder.get_target_uri()` is required: `genindex`, `py-modindex`, and `search` are already valid HTML pagenames and produce `genindex.html`, `py-modindex.html`, and `search.html`.
+
+`DirectoryHTMLBuilder` inherits this implementation. Its existing `get_target_uri()` and `get_outfilename()` already turn `genindex`, `py-modindex`, and `search` into `genindex/`, `py-modindex/`, and `search/` and write `.../index.html`; therefore relative-link generation and output filenames work without additional special cases.
+
+`SingleFileHTMLBuilder` inherits from `StandaloneHTMLBuilder` but does not generate index or search pages. It must explicitly override:
+
+    def get_generated_docname(self, name: str) -> Optional[str]:
+        return None
+
+This prevents broken `genindex.html`/`search.html` links in singlehtml output.
+
+Any other HTML subclass that suppresses index or search pages should override the same method; the default inherited behavior is intentionally based on the actual page-production flags.
+
+Toctree parsing
+---------------
+Change `TocTree.parse_content()` in `sphinx/directives/other.py`.
+
+After URL/self handling and after the existing real-document check, add a virtual-entry branch. Keep the real-document check first so a genuine document still has priority:
+
+    if url_re.match(ref) or ref == 'self':
+        toctree['entries'].append((title, ref))
+    elif docname in self.env.found_docs:
+        ... existing real-document handling ...
+        toctree['entries'].append((title, docname))
+        toctree['includefiles'].append(docname)
+    elif ref in SPECIAL_TOCTREE_DOCS:
+        # Generated/virtual page. It is a valid entry, but it is not a document.
+        toctree['entries'].append((title, ref))
+        # Deliberately do NOT append to toctree['includefiles'].
+    else:
+        ... existing warning/path ...
+
+Recognition should use the exact unqualified magic name from the entry (`ref`), after an explicit title has been split off. Thus `:ref:` conventions such as `Title <genindex>` work, and `genindex` can be written from a nested toctree while still referring to the root generated page. A relative real document such as `subdir/genindex` still wins because the real-document check uses the joined `docname`. `genindex.rst` is not treated as a magic name.
+
+Because the magic name is not appended to `includefiles`:
+
+- `TocTree.note()` does not add it to `env.toctree_includes`.
+- It does not participate in `files_to_rebuild`.
+- It does not appear in `relations`, `get_toctree_ancestors()`, or `inline_all_toctrees()`.
+- Glob expansion, which only examines `env.found_docs`, never auto-includes generated pages.
+- `TocTree.note()` itself needs no change.
+
+Toctree resolution
+------------------
+Change `_entries_from_toctree()` in `sphinx/environment/adapters/toctree.py`.
+
+Before the generic `self.env.tocs[ref]` branch, add a virtual-page branch. Guard it with `ref not in self.env.found_docs` so a real document with the same name still resolves as a normal document. The rule should be:
+
+    elif (ref in SPECIAL_TOCTREE_DOCS and
+          ref not in self.env.found_docs):
+        target = builder.get_generated_docname(ref)
+        if target is None:
+            # Recognized virtual entry, but this builder does not generate it.
+            # Drop it rather than warning or producing a dead link.
+            continue
+
+        if title is None:
+            if ref == 'genindex':
+                title = _('Index')
+            elif ref == 'modindex':
+                title = _('Module Index')
+            else:
+                title = _('Search Page')
+
+        reference = nodes.reference('', '', internal=True,
+                                    refuri=target, anchorname='',
+                                    *[nodes.Text(title)])
+        para = addnodes.compact_paragraph('', '', reference)
+        item = nodes.list_item('', para)
+        toc = nodes.bullet_list('', item)
+
+This runs before the `try: ... self.env.tocs[ref]` path, so no `KeyError` and no “nonexisting document” warning occurs. `target` is the canonical name (`py-modindex` for `modindex`), and the existing final reference-rewrite pass converts it with:
+
+    builder.get_relative_uri(docname, refnode['refuri']) + refnode['anchorname']
+
+That single conversion is sufficient for html and dirhtml. For singlehtml and non-HTML builders, `get_generated_docname()` returns `None`, so the entry is omitted and no unusable URI is created.
+
+Do not set `refdoc`, do not deep-copy `env.tocs[...]`, and do not attach subtrees for these entries.
+
+Preventing document-graph traversal
+-----------------------------------
+Change `TocTreeCollector.assign_figure_numbers()` in `sphinx/environment/collectors/toctree.py`.
+
+In `_walk_doctree()`, when iterating `subnode['entries']`, skip any entry that is not a real document before calling `_walk_doc()`:
+
+    for _title, subdocname in subnode['entries']:
+        if url_re.match(subdocname) or subdocname == 'self':
+            continue
+        if subdocname not in env.found_docs:
+            # Generated virtual page (or stale/non-document entry)
+            continue
+        _walk_doc(subdocname, secnum)
+
+Without this guard, numfig traversal would call `env.get_doctree('genindex')` and fail.
+
+In `assign_section_numbers()` / `_walk_toctree()`, the existing code already skips anything not in `env.tocs`, so magic entries do not acquire section numbers. For clarity and safety, also skip entries not present in `env.found_docs` before the `assigned`/`env.tocs` checks. A real document named `genindex` remains in `env.found_docs` and is still numbered normally.
+
+`inline_all_toctrees()` needs no change because it iterates only `includefiles`, which never contains virtual names.
+
+Builder behavior matrix
+-----------------------
+- `html` (`StandaloneHTMLBuilder`): emits links only when the corresponding page is generated. `genindex` -> `genindex.html`, `modindex` -> `py-modindex.html`, `search` -> `search.html`.
+- `dirhtml`: inherits HTML support; links become `genindex/`, `py-modindex/`, `search/`, matching `get_outfilename()`.
+- `singlehtml`: returns `None`; entries are silently omitted because no standalone index/search pages are generated.
+- Non-HTML builders: base `Builder` returns `None`; entries are recognized as valid virtual names and silently omitted rather than warned about or traversed.
+- If HTML has `html_use_index=False`, `search=False`, or no generated Python module index, the corresponding virtual entry is omitted rather than linked to a nonexistent page.
+
+No additional changes are needed in `TocTree.note()`, `get_toctree_ancestors()`, `inline_all_toctrees()`, `get_target_uri()`, or the HTML index-writing code. The essential invariant is that these three names may appear in `toctree['entries']`, but never in `toctree['includefiles']` or the environment document tables.

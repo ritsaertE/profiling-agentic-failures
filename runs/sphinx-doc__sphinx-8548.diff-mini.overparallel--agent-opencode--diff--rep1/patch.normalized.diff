@@ -1,0 +1,173 @@
+diff --git a/sphinx/ext/autodoc/__init__.py b/sphinx/ext/autodoc/__init__.py
+--- a/sphinx/ext/autodoc/__init__.py
++++ b/sphinx/ext/autodoc/__init__.py
+@@ -39,8 +39,8 @@
+ from sphinx.pycode import ModuleAnalyzer, PycodeError
+ from sphinx.util import inspect, logging
+ from sphinx.util.docstrings import extract_metadata, prepare_docstring
+-from sphinx.util.inspect import (evaluate_signature, getdoc, object_description, safe_getattr,
+-                                 stringify_signature)
++from sphinx.util.inspect import (evaluate_signature, getdoc, getmro, object_description,
++                                 safe_getattr, stringify_signature)
+ from sphinx.util.typing import get_type_hints, restify
+ from sphinx.util.typing import stringify as stringify_typehint
+ 
+@@ -556,11 +556,16 @@
+         # set sourcename and add content from attribute documentation
+         sourcename = self.get_sourcename()
+         if self.analyzer:
+             attr_docs = self.analyzer.find_attr_docs()
+             if self.objpath:
+                 key = ('.'.join(self.objpath[:-1]), self.objpath[-1])
++                if key not in attr_docs and inspect.isclass(self.parent):
++                    for cls in self.parent.__mro__:
++                        key = (cls.__qualname__, self.objpath[-1])
++                        if key in attr_docs:
++                            break
+                 if key in attr_docs:
+                     no_docstring = True
+                     # make a copy of docstring for attributes to avoid cache
+                     # the change of autodoc-process-docstring event.
+                     docstrings = [list(attr_docs[key])]
+@@ -677,19 +682,44 @@
+         # search for members in source code too
+         namespace = '.'.join(self.objpath)  # will be empty for modules
+ 
++        def is_documented_attr(membername: str) -> bool:
++            if (namespace, membername) in attr_docs:
++                return True
++            if inspect.isclass(self.object):
++                try:
++                    for cls in getmro(self.object):
++                        try:
++                            module = safe_getattr(cls, '__module__')
++                            qualname = safe_getattr(cls, '__qualname__')
++
++                            analyzer = ModuleAnalyzer.for_module(module)
++                            analyzer.analyze()
++                            if qualname and (qualname, membername) in analyzer.attr_docs:
++                                return True
++                        except (AttributeError, PycodeError):
++                            pass
++                except (AttributeError, PycodeError):
++                    pass
++            return False
++
+         if self.analyzer:
+             attr_docs = self.analyzer.find_attr_docs()
+         else:
+             attr_docs = {}
+ 
+         # process members and determine which to skip
+         for obj in members:
+             membername, member = obj
+             # if isattr is True, the member is documented as an attribute
+             if member is INSTANCEATTR:
+                 isattr = True
+             else:
+                 isattr = False
+ 
++            # check if the member has documentation in source code
++            has_attr_doc = is_documented_attr(membername)
++
+             doc = getdoc(member, self.get_attr, self.config.autodoc_inherit_docstrings,
+                          self.parent, self.object_name)
+@@ -742,7 +772,7 @@
+                         keep = has_doc or self.options.undoc_members
+                 else:
+                     keep = False
+-            elif (namespace, membername) in attr_docs:
++            elif has_attr_doc:
+                 if want_all and isprivate:
+                     if self.options.private_members is None:
+                         keep = False
+@@ -2610,21 +2640,4 @@
+     def get_attribute_comment(self, parent: Any) -> Optional[List[str]]:
+-        try:
+-            for cls in inspect.getmro(parent):
+-                try:
+-                    module = safe_getattr(cls, '__module__')
+-                    qualname = safe_getattr(cls, '__qualname__')
+-
+-                    analyzer = ModuleAnalyzer.for_module(module)
+-                    analyzer.analyze()
+-                    if qualname and self.objpath:
+-                        key = (qualname, self.objpath[-1])
+-                        if key in analyzer.attr_docs:
+-                            return list(analyzer.attr_docs[key])
+-                except (AttributeError, PycodeError):
+-                    pass
+-        except (AttributeError, PycodeError):
+-            pass
+-
+-        return None
++        return self._get_attr_doc(parent)
+ 
+     def is_uninitialized_instance_attribute(self, parent: Any) -> bool:
+@@ -2740,8 +2773,29 @@
+     def get_real_modname(self) -> str:
+         return self.get_attr(self.parent or self.object, '__module__', None) \
+             or self.modname
+ 
++    def _get_attr_doc(self, parent: Any) -> Optional[List[str]]:
++        """Get docstring for the attribute from class docstring."""
++        try:
++            for cls in getmro(parent):
++                try:
++                    module = safe_getattr(cls, '__module__')
++                    qualname = safe_getattr(cls, '__qualname__')
++
++                    analyzer = ModuleAnalyzer.for_module(module)
++                    analyzer.analyze()
++                    if qualname and self.objpath:
++                        key = (qualname, self.objpath[-1])
++                        if key in analyzer.attr_docs:
++                            return list(analyzer.attr_docs[key])
++                except (AttributeError, PycodeError):
++                    pass
++        except (AttributeError, PycodeError):
++            pass
++
++        return None
++
+     def add_directive_header(self, sig: str) -> None:
+         super().add_directive_header(sig)
+         sourcename = self.get_sourcename()
+         if self.options.annotation is SUPPRESS or self.should_suppress_directive_header():
+@@ -2771,6 +2825,11 @@
+     def get_doc(self, encoding: str = None, ignore: int = None) -> List[List[str]]:
+         if self.object is INSTANCEATTR:
+             return []
++
++        # obtain docstring from class namespace
++        comment = self._get_attr_doc(self.parent)
++        if comment:
++            return [comment]
+ 
+         try:
+             # Disable `autodoc_inherit_docstring` temporarily to avoid to obtain
+@@ -2800,6 +2859,24 @@
+     def add_content(self, more_content: Optional[StringList], no_docstring: bool = False
+                     ) -> None:
+         if more_content is None:
+             more_content = StringList()
+         self.update_content(more_content)
++
++        if self.objpath:
++            if self.analyzer:
++                attr_docs = self.analyzer.find_attr_docs()
++                key = ('.'.join(self.objpath[:-1]), self.objpath[-1])
++                has_direct_doc = key in attr_docs
++            else:
++                has_direct_doc = False
++
++            if not has_direct_doc:
++                docstring = self.get_attribute_comment(self.parent)
++                if docstring:
++                    sourcename = self.get_sourcename()
++                    docstrings = [docstring]
++                    for i, line in enumerate(self.process_doc(docstrings)):
++                        self.add_line(line, sourcename, i)
++                    no_docstring = True
++
+         super().add_content(more_content, no_docstring)

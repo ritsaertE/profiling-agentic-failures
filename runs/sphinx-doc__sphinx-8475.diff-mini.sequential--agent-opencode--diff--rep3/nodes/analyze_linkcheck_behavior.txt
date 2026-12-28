@@ -1,0 +1,40 @@
+Minimal source change in sphinx/builders/linkcheck.py:
+
+1. Import TooManyRedirects alongside HTTPError:
+
+   from requests.exceptions import HTTPError, TooManyRedirects
+
+2. In check_uri(), the nested HEAD request fallback currently catches only HTTPError. Change it to catch both exceptions:
+
+   try:
+       # try a HEAD request first, which should be easier on
+       # the server and the network
+       response = requests.head(req_url, allow_redirects=True,
+                                config=self.app.config, auth=auth_info,
+                                **kwargs)
+       response.raise_for_status()
+   except (HTTPError, TooManyRedirects):
+       # retry with GET request if that fails, some servers
+       # don't like HEAD requests.
+       response = requests.get(req_url, stream=True, config=self.app.config,
+                               auth=auth_info, **kwargs)
+       response.raise_for_status()
+
+This is the precise minimal change: only the import and the HEAD-exception tuple need modification. TooManyRedirects is not an HTTPError subclass, so it previously escaped this fallback and was ultimately reported as broken by the outer generic exception handler. With the tuple catch, a HEAD redirect loop now falls through to the existing GET retry path. A TooManyRedirects raised by the subsequent GET remains outside this fallback and is still handled by the outer exception handling.
+
+Focused offline regression test:
+
+Add a local HTTP-server test to tests/test_build_linkcheck.py, following the existing test_follows_redirects_on_GET pattern and using http_server plus the existing linkcheck-localserver test root, so only localhost:7777 is contacted.
+
+Create a handler whose HEAD method always redirects back to http://localhost:7777/, producing a redirect loop that makes requests.head raise TooManyRedirects. Its GET method should behave normally: for "/" return 302 to http://localhost:7777/?redirected=1, and for "/?redirected=1" return 204 No Content. The handler can use the same log_date_time_string override as make_redirect_handler to keep log lines deterministic.
+
+Run:
+
+with http_server(TooManyRedirectsOnHeadHandler):
+    app.builder.build_all()
+
+Then assert that the link is not reported broken and followed the GET redirect, for example that output.txt contains:
+
+index.rst:1: [redirected with Found] http://localhost:7777/ to http://localhost:7777/?redirected=1
+
+Also assert stderr shows that GET requests were made, e.g. "GET / HTTP/1.1" and "GET /?redirected=1 HTTP/1.1", rather than requiring an exact count of the repeated HEAD requests. This verifies that HEAD produced TooManyRedirects and that the existing GET fallback was invoked. No external network access is required.

@@ -1,0 +1,35 @@
+The malformed spacing has two related causes in django/db/backends/ddl_references.py.
+
+First, django/db/models/indexes.py builds col_suffixes as one entry per indexed field: '' for ascending order and 'DESC' for descending order. That list is passed through Index.create_sql() to the schema editor, so the entries are present but may be empty strings. They are not omitted.
+
+In Columns.__str__(), the current implementation concatenates the quoted column directly with self.col_suffixes[idx]: quote_name(column) + self.col_suffixes[idx]. With no opclasses and a descending field, col_suffixes is ['DESC'], so this produces "name"DESC instead of "name" DESC. With col_suffixes=[''], the empty string adds nothing, so it happens to produce "name" with no trailing space. Therefore, an unconditional separator before the suffix would fix DESC but introduce a trailing space for empty suffixes; the suffix must be appended only when it is non-empty.
+
+In IndexColumns.__str__(), the first token pair is already formatted as '{} {}'.format(self.quote_name(column), self.opclasses[idx]), so quoted column and opclass are separated by one space. The method then does '{} {}'.format(col, self.col_suffixes[idx]) inside the try block. For an ascending field, col_suffixes[idx] is '' rather than missing, so no IndexError is raised; the code appends a space followed by an empty string. That produces "name" text_pattern_ops with a trailing space, and with multiple columns can produce "first" text_pattern_ops , "second" text_pattern_ops. For a non-empty suffix such as 'DESC', the same branch produces the correctly spaced "name" text_pattern_ops DESC.
+
+The minimal robust formatting is to append a suffix only if its value is truthy. In Columns, start with col = self.quote_name(column), try to fetch suffix = self.col_suffixes[idx], and if suffix is non-empty do col = '{} {}'.format(col, suffix); on IndexError leave col unchanged. In IndexColumns, preserve the existing token order quote_name(column), opclass, suffix. Start with the quoted column and opclass, then fetch the suffix and append it with one space only when suffix is non-empty. For maximum robustness against empty opclasses as well, the opclass token itself can also be appended conditionally, but the key fix is that an empty suffix must not contribute a separator. This preserves the ordering already produced by Index.create_sql().
+
+Expected fragments, assuming quote_name returns a quoted identifier:
+
+(a) No opclasses, col_suffixes=['']:
+    "name"
+
+(b) Opclasses with col_suffixes=['']:
+    "name" text_pattern_ops
+No trailing space after text_pattern_ops.
+
+(c) Opclasses with a non-empty DESC suffix:
+    "name" text_pattern_ops DESC
+Also, for Columns without opclasses and col_suffixes=['DESC']:
+    "name" DESC
+This fixes the original "name"DESC output.
+
+(d) Multiple columns:
+With opclasses and mixed orders such as columns=['first', 'second'], opclasses=['text_pattern_ops', 'varchar_pattern_ops'], col_suffixes=['', 'DESC']:
+    "first" text_pattern_ops, "second" varchar_pattern_ops DESC
+With all ascending suffixes col_suffixes=['', '']:
+    "first" text_pattern_ops, "second" text_pattern_ops
+There must be no space before the comma, no trailing space at the end, and only the comma-space separator between columns. Without opclasses, columns=['first', 'second'] and col_suffixes=['', 'DESC'] should produce:
+    "first", "second" DESC
+In the existing test style where quote_name uppercases names, the same fragments appear as FIRST text_pattern_ops, SECOND varchar_pattern_ops DESC, etc.
+
+Focused regression tests belong in tests/backends/test_ddl_references.py. Add IndexColumns to the existing import from django.db.backends.ddl_references. Extend ColumnsTests, or add a small adjacent suffix-specific test class, with cases for col_suffixes=[''] and col_suffixes=['DESC'], including multiple columns. Add a new IndexColumnsTests class adjacent to ColumnsTests, before IndexNameTests, covering empty suffix plus opclass, non-empty DESC suffix plus opclass, and multiple columns with mixed suffix values so that trailing spaces and missing spaces are both detected.

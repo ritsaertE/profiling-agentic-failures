@@ -1,0 +1,54 @@
+Implementation findings
+
+1. Numeric tokenization
+- The numeric token rules live in sphinx/util/cfamily.py:
+  - float_literal_re (decimal and hex floats, including decimal `e/E` and hex `p/P` exponents)
+  - binary_literal_re
+  - hex_literal_re
+  - integer_literal_re
+  - octal_literal_re
+- BaseParser.match(regex) applies these at the current parser position.
+- identifier_re is not suitable for an immediately adjacent literal suffix: its ordinary-identifier branch requires `\b`, and there is no word boundary between a digit and a following letter/underscore. A dedicated suffix token is needed, e.g. `[A-Za-z_][A-Za-z0-9_]*` (or equivalent ASCII checks). Do not use bare `current_char.isalpha()`/`.isalnum()` without EOF checks: `current_char` returns the string `'EOF'` at end, which is alphabetic/alphanumeric and can misdrive the loop.
+
+2. Parsing into AST
+- The expression literal parser is DefinitionParser._parse_literal in sphinx/domains/cpp.py.
+- Current order is:
+  - nullptr/true/false
+  - regex list: float_literal_re, binary_literal_re, hex_literal_re, integer_literal_re, octal_literal_re
+  - after a numeric match, it consumes standard suffix characters with `while self.current_char in 'uUlLfF'`
+  - then returns ASTNumberLiteral(self.definition[pos:self.pos])
+  - the explicit `# TODO: user-defined lit` is at the end of this method
+- Minimal fix: after the existing standard-suffix scan, and still without skipping whitespace, consume an immediately adjacent UDL identifier suffix and include the exact source slice in ASTNumberLiteral.data. For example, match a dedicated suffix regex/pattern `[A-Za-z_][A-Za-z0-9_]*`.
+- Keeping this logic inside _parse_literal, after the appropriate numeric regex has matched, preserves exponent handling: `6.62607015e-34q_J` first matches `6.62607015e-34` as a float literal and then `q_J` as the suffix; `1e3q_s` first consumes `1e3`; `1q_s` matches integer `1` then suffix `q_s`. Avoid putting suffix handling before exponent recognition or changing shared regexes in a way that lets suffix matching steal `e/E`/`p/P` exponent text.
+- The standard suffix scan may already consume leading `u/U/l/L/f/F`; any remaining immediately adjacent identifier/underscore text should still be consumed so the full raw literal+suffix spelling is retained.
+- _parse_operator already handles literal-operator declarations (`operator""_udl`) via ASTOperatorLiteral and `self.skip_string('""')`; that is a separate path and needs no change.
+
+3. AST representation, stringification, IDs, rendering
+- ASTNumberLiteral is defined in sphinx/domains/cpp.py as an ASTLiteral/ASTExpression.
+  - `_stringify` returns self.data
+  - `get_id` returns "L%sE" % self.data
+  - `describe_signature` appends nodes.Text(txt, txt)
+- ASTBaseBase.__str__ uses `_stringify`, so storing the complete source text (literal plus suffix) in ASTNumberLiteral.data is sufficient for:
+  - stringification/display (`_stringify`)
+  - expression/type IDs (`L<literal+suffix>E`, e.g. `L6.62607015e-34q_JE`, `L1q_sE`)
+  - signature rendering (`describe_signature`), with no special renderer node needed.
+- Therefore no new AST class or renderer change is required for the minimal fix; leave ASTNumberLiteral’s three methods unchanged and pass the full token text as `data`. CPPExprRole/declaration describe_signature call the same AST rendering path.
+
+4. Relevant tests and helpers
+- tests/test_domain_cpp.py helpers:
+  - parse(name, string): builds DefinitionParser with fallback disabled and calls parse_declaration/assert_end.
+  - _check(name, input, idDict, output): checks AST stringification, signature rendering, and IDs for versions 1.._max_id.
+  - check(name, input, idDict, output=None): runs _check with and without a semicolon.
+  - test_expressions.exprCheck(expr, id, id4=None): parses an expression, checks round-trip string, and checks IDs embedded in a template argument; it currently contains the `# TODO: user-defined lit` marker.
+- Add expression regressions to test_expressions via exprCheck, for example:
+  - `exprCheck('1q_s', 'L1q_sE')`
+  - `exprCheck('6.62607015e-34q_J', 'L6.62607015e-34q_JE')`
+  - `exprCheck('1e3q_s', 'L1e3q_sE')`
+  - `exprCheck('1e-3q_s', 'L1e-3q_sE')`
+  - `exprCheck('1.0q_s', 'L1.0q_sE')`
+  - `exprCheck('1.0fq_s', 'L1.0fq_sE')`
+  - optionally integer bases: `0x1q_s`, `0b1q_s`, `075q_s`
+- Add a declaration/initializer regression using check, e.g. in test_initializers or test_member_definitions, for:
+  - `constexpr auto planck_constant = 6.62607015e-34q_J * 1q_s`
+  - expected normalized output equal to the input, and expected IDs without initializer (for a root-level member, v1 `planck_constant__auto`, v2 `15planck_constant`; verify with the helper’s ID conventions).
+- Existing test_operators case `check('function', 'void operator""_udl()', {2: 'li4_udlv'})` should remain unchanged and confirms literal-operator declarations are separate from numeric literal expressions.
