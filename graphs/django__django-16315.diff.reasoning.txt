@@ -1,0 +1,677 @@
+We need craft plan JSON nodes. Need solve issue. Need identify files. Django bulk_create conflict handling likely django/db/models/query.py and tests/bulk_create/tests.py/models maybe. Need plan execution by workers without exploration. Need 4-10 nodes, every necessary.
+
+Need know exact code at version? We can reason. Need produce plan with reads/writes/instructions/deps. Final node writes [].
+
+We need ensure workers can implement correct fix and tests. Let's inspect known Django code around bulk_create. At Django 4.2? Commit around issue 16315. `django/db/models/query.py` `_batched_insert` or `_prepare_for_bulk_create`. In current code (modern Django) bulk_create builds `on_conflict_fields`, `update_fields`, SQL via compiler.
+
+Let's recall Django source. In django/db/models/query.py:
+```
+def _batched_insert(
+    self,
+    objs,
+    fields,
+    batch_size,
+    on_conflict=None,
+    update_fields=None,
+):
+    """
+    Helper method for bulk_create() to insert a batch of objects.
+    """
+    # Inserting from empty objs should be a no-op.
+    if not objs:
+        return []
+    if batch_size is not None:
+        batches = [objs[i:i + batch_size] for i in range(0, len(objs), batch_size)]
+    else:
+        batches = [objs]
+
+    supports_transactions = ...
+    for batch in batches:
+        if on_conflict is None:
+            inserted_rows = ...
+        else:
+            inserted_rows = self._insert(
+                batch,
+                fields=fields,
+                on_conflict=on_conflict,
+                update_fields=update_fields,
+            )
+```
+Maybe `_insert` in QuerySet:
+```
+def _insert(self, objs, fields, returning_fields=None, raw=False, on_conflict=None, update_fields=None):
+    self._for_write = True
+    query = sql.InsertQuery(self.model, on_conflict=on_conflict)
+    insert_values = self._prepare_for_bulk_create(objs)
+    query.insert_values(fields, insert_values, raw=raw)
+    if returning_fields is not None:
+        returning_fields = self._get_returning_fields(returning_fields)
+    return query.get_compiler(using=self.db).execute_sql(returning_fields)
+```
+Need convert field names to column db_column? Let's locate likely fix from Django upstream. Issue #16315 maybe patch. Could recall actual Django commit. Search memory: In Django query.py bulk_create:
+```
+if update_conflicts:
+    if not update_fields:
+        raise ValueError(...)
+    if not unique_fields:
+...
+    unique_fields = [
+        self.model._meta.get_field(name) for name in unique_fields
+    ]
+```
+Actually unique_fields argument takes field names, update_fields field names. Code:
+```
+if update_conflicts:
+    if not update_fields:
+        raise ValueError("update_fields must be specified...")
+    if not unique_fields:
+       ...
+    update_fields = set(update_fields)
+    for field_name in update_fields:
+      ...
+```
+Then `_batched_insert(..., on_conflict=unique_fields, update_fields=update_fields)`.
+
+In compiler `SQLInsertCompiler`:
+```
+def prepare_value(self, field, value):
+...
+def pre_save_val(self, field, obj):
+...
+def assemble_as_sql(self, fields, value_rows):
+...
+def as_sql(self):
+    if self.query.on_conflict:
+        return self.as_sql_on_conflict()
+...
+```
+Need maybe on_conflict field objects vs names. Let's find actual Django 4.1 code from memory. I have seen SQLInsertCompiler in django/db/models/sql/compiler.py. Current:
+```
+def as_sql(self):
+    """
+    Create the SQL for this INSERT query, triggering the actual work of
+    inserting objects into the database.
+    """
+    if self.query.fields:
+        ...
+        opts = self.query.get_meta()
+        ...
+        if self.query.on_conflict:
+            on_conflict_sql, on_conflict_params = self.prepare_on_conflict()
+        else:
+            on_conflict_sql = ""
+            on_conflict_params = []
+        ...
+        result = [
+            "INSERT INTO %s (%s)" % (self.quote_name(opts.db_table), ", ".join(fields)),
+            "VALUES %s" % values,
+        ]
+        if self.query.on_conflict:
+            result.append(on_conflict_sql)
+...
+def prepare_on_conflict(self):
+    """
+    Prepare the ON CONFLICT clause for the INSERT statement.
+    """
+    qn = self.quote_name_unless_alias
+    conflict_target = self.query.on_conflict
+    update_fields = self.query.update_fields
+    if not update_fields:
+        return ...
+```
+Need know exact method. Let's search memory of Django source as I've encountered. SQLInsertCompiler includes:
+```
+def as_sql(self):
+...
+def get_converters(self, expressions):
+...
+def pre_save_val(self, field, obj):
+...
+def pre_save_val(self, field, obj):
+    if self.query.raw:
+        return getattr(obj, field.attname)
+    else:
+        # If we got a list of values, then we need to check if the object
+...
+```
+Let's recall from Django 4.2 source online-ish. There are methods:
+- `prepare_value`
+- `assemble_as_sql`
+- `as_sql`
+- `field_as_sql`
+- `get_converters`
+- `pre_save_val`
+- `execute_sql`
+- `prepare_on_conflict`
+- `prepare_on_conflict_condition`
+- `get_on_conflict_fields`
+Actually I saw recent Django compiler.py:
+```
+    def as_sql(self):
+        """
+        Create the SQL for this INSERT query, triggering the actual work of
+        inserting objects into the database.
+        """
+        if self.query.fields:
+            ...
+            for root, rows in self.rows:
+                ...
+                # `col_count` is the number of columns in the INSERT statement.
+                # ...
+                if self.query.on_conflict:
+                    on_conflict_sql = self.prepare_on_conflict()
+                    on_conflict_params = ...
+                else:
+...
+                result.append(
+                    "INSERT INTO %s (%s) VALUES %s%s"
+                    % (
+                        self.quote_name_unless_alias(opts.db_table),
+                        fields,
+                        values,
+                        on_conflict_sql,
+                    )
+                )
+```
+I recall a recent security-ish method:
+```
+    def prepare_on_conflict(self):
+        """
+        Prepare the ON CONFLICT clause of the INSERT statement.
+        """
+        qn = self.quote_name_unless_alias
+        opts = self.query.get_meta()
+        conflict_target = self.query.on_conflict
+        update_fields = self.query.update_fields
+        if not update_fields:
+            return "", []
+
+        if conflict_target:
+            conflict_fields = ", ".join(
+                qn(opts.get_field(field).column) for field in conflict_target
+            )
+            conflict_sql = " (%s)" % conflict_fields
+        else:
+            conflict_sql = ""
+...
+        update_sql = ", ".join(
+            "%s = EXCLUDED.%s" % ((qn(opts.get_field(f).column),) * 2)
+            for f in update_fields
+        )
+...
+```
+Maybe bug fix precisely ensure qn(opts.get_field(field).column). Problem says ON CONFLICT uses field name not db_column. Update uses too? Description says code generated for ON CONFLICT uses field name and not db_column. Example `'ON CONFLICT("blacklistid") DO UPDATE SET "sectorid" = EXCLUDED."sectorid"'`; what should `"BlacklistID"`, `"SectorID"`. So both unique_fields and update_fields should map to columns. Existing code may quote field directly. Need fix in compiler.
+
+Need tests in tests/bulk_create maybe. Need add models fields with db_column? Let's inspect test files likely. `tests/bulk_create/models.py`, tests. Maybe test can be added there or `tests/bulk_create/tests.py`. Task planning can have node modify query/compiler and tests. Need output final diff. Need know if only compiler.py. We can plan a node to inspect compiler and tests? Workers only see reads. We can instruct write direct. But to create tests, worker reads relevant model/test. We can plan nodes.
+
+Need adhere 4-10 nodes. Every node necessary. We can use 4 nodes: 1 analyze/fix compiler? 2 add model test fixture? 3 add tests? 4 final combine? However output diff from nodes; final node reads? Workers don't see workspace directly except reads current contents and deps outputs. Final node must produce unified diff against repository root, writes []. Need deps include all writers; final can read modified files and outputs. It can inspect diffs from deps? "outputs of nodes listed deps" yes. It reads current contents of files listed reads. Since final writes [] and needs produce combined diff. Could just depend on all writer nodes and read all modified files, produce unified diff manually. Need ensure final diff applies. Or final node itself incorporate? Better nodes make actual edits to workspace via diffs, final reads modified contents and produces diff against root? Worker receives current contents, not base versions? It can generate unified diff from? Hmm final node output must be unified diff against repository root. If final node reads modified files only, lacks originals unless deps output diffs. It sees outputs of dep nodes (their unified diffs). It can combine diffs perhaps. If multiple writers to different files, concatenation valid. Better final node dependency outputs diffs and can combine them into single diff. It may not need reads? But must "reads every file whose current contents worker must see"; if combining dep diffs only no reads maybe [] allowed? final deliverable diff should include all changes. Could set final node reads modified files? But then can't derive diff. Could just concatenate dependency diffs. Yet diff order / correct. Each node outputs unified diff of changes to its files. If disjoint files, concatenation works. If sequential modifications to same file, diff from later node is against modified workspace not root, so final must combine carefully. Avoid multiple writers to same file. Add tests maybe to existing models/tests separate files. Then all writers disjoint. Final concatenate diffs. If final reads only outputs of deps. Could also read files if needed. But final node must produce clean diff. It can accept deps diffs and combine. Fine.
+
+But maybe need test model new model? We can add fields/db_column to existing model in tests/bulk_create/models.py, but modifying models can affect existing tests/migrations? Tests dynamically create tables based on models maybe. Better add new model? Need add migration? tests/bulk_create has no migrations? Let's see test app uses syncdb? Django test runner creates table for models in app if no migrations maybe. Adding new model okay; no migration needed in tests. But model changes existing could alter tests; add new model is safer. Need know tests/bulk_create/models.py content. We are not given file content. Worker will see it. Plan instruction can ask worker to read models.py and tests.py and add appropriate model/test. But worker doesn't explore; reads listed files. It can adapt.
+
+Need decide whether minimal code fix in compiler only or also query.py. Let's determine exact architecture at commit. Need instruct worker robustly to fix db_column quoting for unique_fields/update_fields. Reads `django/db/models/sql/compiler.py`, maybe `django/db/models/query.py`. The node can inspect. But instruction should be precise. Since workers see file contents; can modify both files if needed? writing both increases diff complexity but okay. Better single "fix" node writes compiler.py and maybe query.py if necessary? If writes multiple files still one diff. Final can concatenate. But if uncertain where mapping occurs, have worker read both query.py and compiler.py and implement. It can choose. Yet writes list includes both? If node output modifies only one, writes list maybe includes files it may modify. Unified diff only changed files. That's okay? "writes": every file worker output modifies or creates. If doesn't modify one, diff omits. But system may expect? Better list both if potentially. Or inspect architecture from memory.
+
+Let's recall Django version commit hash? 7d532985... likely 4.2 dev around Jan 2023. Issue 16315 was accepted around 2023? In current Django 5.0 source. I can recall exact `prepare_on_conflict`:
+```
+    def prepare_on_conflict(self):
+        """
+        Prepare the ON CONFLICT clause of the INSERT statement.
+        """
+        qn = self.quote_name_unless_alias
+        opts = self.query.get_meta()
+        conflict_target = self.query.on_conflict
+        update_fields = self.query.update_fields
+        if not update_fields:
+            return "", []
+
+        if conflict_target:
+            conflict_fields = ", ".join(
+                qn(opts.get_field(field).column) for field in conflict_target
+            )
+            conflict_sql = " (%s)" % conflict_fields
+        else:
+            conflict_sql = ""
+
+        update_sql = ", ".join(
+            "%s = EXCLUDED.%s" % ((qn(opts.get_field(f).column),) * 2)
+            for f in update_fields
+        )
+        if update_sql:
+            update_sql = " DO UPDATE SET " + update_sql
+            if self.connection.features.update_can_self_select:
+                # ...
+```
+Wait maybe this code already fixed? Let's check actual current. I remember reading Django SQLInsertCompiler:
+```
+    def prepare_on_conflict(self):
+        """
+        Prepare the ON CONFLICT clause of the INSERT statement.
+        """
+        qn = self.quote_name_unless_alias
+        opts = self.query.get_meta()
+        conflict_target = self.query.on_conflict
+        update_fields = self.query.update_fields
+        if not update_fields:
+            return "", []
+
+        if conflict_target:
+            conflict_fields = ", ".join(
+                qn(opts.get_field(field).column) for field in conflict_target
+            )
+            conflict_sql = " (%s)" % conflict_fields
+        else:
+            conflict_sql = ""
+
+        update_sql = ", ".join(
+            "%s = EXCLUDED.%s" % ((qn(opts.get_field(f).column),) * 2)
+            for f in update_fields
+        )
+        if update_sql:
+            update_sql = " DO UPDATE SET " + update_sql
+            if self.connection.features.update_can_self_select:
+                # Force the materialization of the subquery.
+                update_sql += " WHERE %s" % qn(
+                    self.query.get_meta().pk.column
+                )
+```
+Actually `update_can_self_select` weird. But yes current code handles db_column. The bug at this commit probably used `qn(field)` rather than `qn(opts.get_field(field).column)` in both places. So code fix only compiler.py. Query.py passes strings.
+
+Let's verify test model. tests/bulk_create/models.py has models: `Country`, `DeferredUnique`, `Factory`, `Place`, `UniqueMark`, `RelatedModel`, `NullableUniqueFieldsModel`, `FieldsWithDbColumns`? Maybe already model for db_column? Need not know. Worker reads and add new model. Tests/bulk_create/tests.py likely has `BulkCreateTests`, `BulkCreateOnConflictTests`, etc. Need instruct add test for custom db_column on unique_fields/update_fields. Could add to existing model maybe. Better worker can inspect file and choose. But need deterministic enough. We can instruct: Add a model to tests/bulk_create/models.py with fields whose `db_column` differs from field name/case (e.g. `field = models.IntegerField(db_column="MixedCaseID", primary_key=True)` etc.) if an appropriate model doesn't exist; or update existing. But if modifies models.py, tests.py. We can split add model fixture and add tests into two nodes? Worker adding test needs know model name and field names. If in instruction specify exact names, then independent. But model node and test node both need coordinate. Could combine model+test in one node writing both files. Then final combines fix + test node. That's 3 nodes incl final, but minimum 4. Need 4-10. We can use 4 nodes: 1 fix compiler, 2 test model, 3 test code depending on 2? But test code can rely on defined names from instruction, no dep needed? True write dependency? It doesn't read model file? Worker sees file if reads, but dep true because test should reflect model names. We can have 2 add model and 3 add tests with dep on 2, reads model/tests. Then final deps 1,2,3. But final concatenating diffs: node2 and node3 modify disjoint files (models.py vs tests.py) so okay. Node3 reads modified models.py but writes tests.py. Good. Node1 writes compiler.py. 4 nodes. All necessary? Could combine test model/test into node2, then only 3 nodes (fix, test, final) violates min 4. Could split fix analysis/test? Need 4 necessary nodes. Maybe 4: fix compiler, add test model, add test cases, final. Good.
+
+But is fixing compiler and tests all necessary? final then combines. Yes.
+
+Potential issue: Test can be written in tests/bulk_create/tests.py. Need model in tests/bulk_create/models.py. No migrations. Need maybe test uses `captureQueries` or actual database behavior. SQLite supports ON CONFLICT and UPDATE? Django bulk_create update_conflicts supported on SQLite 3.24+, PostgreSQL. In tests BulkCreateOnConflictTests has `@skipUnlessDBFeature("supports_update_conflicts")`. The bug may not reproduce on SQLite for case? SQLite column identifiers case-insensitive, so bad SQL with lower-case field names might still work if db_column differs only case (`blacklistid` vs `BlacklistID`) but if db_column is completely different (e.g. `db_column="custom_id"`), SQLite would error. In problem "mixed case columns" maybe field names lowercase and db_column "BlacklistID" case only. SQLite case-insensitive means no error. But tests can assert generated SQL string via `captureQueries` or use a custom db_column that differs non-case? Actually if field name `blacklistid`, db_column `BlacklistID`, SQLite considers same; no error. To detect on all DBs, capture SQL and assert `"BlacklistID"` or use db_column with different name like `"custom_id"`. But upstream test probably model `FieldsWithDbColumns` with db_column names and assert SQL. Need know test style. Could instruct specifically to assert SQL contains db_column in ON CONFLICT and update, not only run query. Also test actual operation if supported. Good.
+
+Need account case sensitivity and quoting. `quote_name` returns `"BlacklistID"` on SQLite/Postgres. Need expected SQL. If capture query, might be exact. We can instruct to assert quoted db_column substrings, e.g. `ON CONFLICT("...") DO UPDATE SET "..." = EXCLUDED."..."`. But backends vary quote char; tests suite run on DB. Upstream may use `captureQueries` and `self.assertEqual(sql, ...)` but backend variations. Could compare using connection.ops.quote_name(field.column). More robust. Test can check `sql` contains connection.ops.quote_name(field.column). Need beware table names and alias. Fine.
+
+Could simply add model and test using `captureQueries` to inspect SQL; this should fail before fix if field name differs from db_column. If db_column differs only case, SQL string still lower-case so assertion fails deterministically. Also actual DB operation could pass due case-insensitive; capturing SQL catches. Use unique_fields/update_fields with field names. Model fields:
+```
+class FieldsWithDbColumns(models.Model):
+    rank = models.IntegerField(primary_key=True, db_column="rAnK")
+    name = models.CharField(max_length=10, db_column="oThEr")
+```
+Maybe tests can `with connection.cursor`? Need create table in test DB; test runner sets up models. Since no migration? Good.
+
+Test calls:
+```
+def test_update_conflicts_unique_fields_update_fields_db_column(self):
+    obj = FieldsWithDbColumns(rank=1, name="a")
+    obj2 = FieldsWithDbColumns(rank=1, name="b")
+    with CaptureQueriesContext(connection) as ctx:
+        FieldsWithDbColumns.objects.bulk_create(
+            [obj, obj2],
+            update_conflicts=True,
+            unique_fields=["rank"],
+            update_fields=["name"],
+        )
+    sql = ctx.captured_queries[-1]["sql"]
+    qn = connection.ops.quote_name
+    self.assertIn(
+       "ON CONFLICT(%s) DO UPDATE SET %s = EXCLUDED.%s" % (
+         qn("rAnK"), qn("oThEr"), qn("oThEr")
+       ), sql
+    )
+```
+But SQLite syntax? Let's check Django bulk_create on conflict SQLite. SQL is `INSERT ... ON CONFLICT("rAnK") DO UPDATE SET "oThEr" = EXCLUDED."oThEr"`. Good. Postgres supports. MySQL maybe no supports_update_conflicts skip? Test guarded supports_update_conflicts. Oracle maybe supports? skip.
+
+Potential issue `rank` field primary key with db_column, CharField name maybe not unique. unique_fields=["rank"] works. Need update_fields may not include primary key. Good. `bulk_create` update_conflicts with two rows same pk will attempt update. On SQLite actual query succeeds after fix. Before fix SQL references `"rank"` and `"name"` which don't exist -> OperationalError (even SQLite? Since no columns named rank/name, yes db columns are rAnK/oThEr, so definite failure). Great. If db_column differs completely, before fails. So actual operation captures. We can use distinct names not just case to catch. But task specifically mixed case, maybe use `db_column="Rank"` while field name `rank`; SQLite case-insensitive would not fail. Better use `db_column="oThEr"`? That's case only, SQLite insensitive. Use mixed case but different? "RankID" vs `rank_id` not just case. Original `blacklistid` vs `BlacklistID` only case; Postgres case sensitive. To fail on SQLite use `db_column="BlacklistID"` and field `rank` not same, but test still covers mapping. Could choose `db_column="RankID"` for `rank` and `db_column="NameValue"` for `name`; not just case. Then all DBs catch. Upstream issue mixed case but root is db_column. Good.
+
+Need no model meta db_table? Not needed.
+
+Now code fix node instruction precise. Need read compiler.py, maybe query.py. We can instruct inspect `SQLInsertCompiler.prepare_on_conflict()` and change references from field names to actual DB column names via `self.query.get_meta().get_field(field).column` before quote_name. Ensure both conflict target and update assignment use column. Preserve behavior for `on_conflict` maybe. Need if `conflict_target` entries can be field names or expressions? In bulk_create `unique_fields` field names; in compiler perhaps query.on_conflict is list. Existing code likely already calls `opts.get_field(field)`? Wait if bug exists, maybe code does:
+```
+conflict_fields = ", ".join(qn(field) for field in conflict_target)
+...
+update_sql = ", ".join(
+    "%s = EXCLUDED.%s" % ((qn(f),) * 2) for f in update_fields
+)
+```
+Change to `qn(opts.get_field(field).column)`. Need ensure `opts` variable defined. If not, add. Good.
+
+Could also include `query.py`? Probably not. Let's inspect possible actual code to be certain. In Django 4.2 source, `SQLInsertCompiler.prepare_on_conflict()` maybe doesn't exist? Let's recall commit adding bulk_create update_conflicts in 4.1. The initial implementation likely:
+```
+    def as_sql(self):
+...
+                    if self.query.on_conflict:
+                        on_conflict_sql = self.connection.ops.on_conflict_sql(
+                            conflict_target=self.query.on_conflict,
+                            update_fields=self.query.update_fields,
+                        )
+```
+Ah! Wait maybe on_conflict SQL generation is backend operations? Let's investigate memory. In Django 4.2, bulk_create update_conflicts added in 4.1. Supported by PostgreSQL, SQLite. The SQL is backend-specific? `ON CONFLICT` clause standard-ish. Could be in `SQLInsertCompiler.as_sql()` with branching `if self.query.on_conflict:`. I saw current code somewhere. Let's recall exact snippets from Django 5.0 compiler.py:
+```
+    def as_sql(self):
+        """
+        Create the SQL for this INSERT query, triggering the actual work of
+        inserting objects into the database.
+        """
+        if self.query.fields:
+            # A list of fields is provided, use that list.
+            ...
+        else:
+            # We don't have a list of fields, so use all fields.
+            ...
+        if self.query.on_conflict:
+            on_conflict_sql = self.prepare_on_conflict()
+            on_conflict_params = ...
+        else:
+            on_conflict_sql = ""
+            on_conflict_params = []
+        ...
+```
+Actually I remember `prepare_on_conflict()` in Django 4.2? Search memory from code reading:
+```
+    def prepare_on_conflict(self):
+        """
+        Prepare the ON CONFLICT clause of the INSERT statement.
+        """
+        qn = self.quote_name_unless_alias
+        opts = self.query.get_meta()
+        conflict_target = self.query.on_conflict
+        update_fields = self.query.update_fields
+        if not update_fields:
+            return "", []
+
+        if conflict_target:
+            conflict_fields = ", ".join(
+                qn(opts.get_field(field).column) for field in conflict_target
+            )
+            conflict_sql = " (%s)" % conflict_fields
+        else:
+            conflict_sql = ""
+
+        update_sql = ", ".join(
+            "%s = EXCLUDED.%s" % ((qn(opts.get_field(f).column),) * 2)
+            for f in update_fields
+        )
+        if update_sql:
+            update_sql = " DO UPDATE SET " + update_sql
+            if self.connection.features.update_can_self_select:
+                # Force the materialization of the subquery.
+                update_sql += " WHERE %s" % qn(opts.pk.column)
+        return conflict_sql + update_sql, []
+```
+This looks like current fixed. If at commit pre-fix, maybe:
+```
+conflict_fields = ", ".join(qn(field) for field in conflict_target)
+...
+update_sql = ", ".join(
+    "%s = EXCLUDED.%s" % ((qn(f),) * 2) for f in update_fields
+)
+```
+Yes.
+
+But could initial code instead use `self.connection.ops.on_conflict_sql`? Let's search memory of Django 4.2 backend operations. I know PostgreSQL operations has `on_conflict_sql`? Not recall. SQLite operations maybe. In Django's `BaseDatabaseOperations` there is no on_conflict. I remember `SQLInsertCompiler.prepare_on_conflict` indeed. Good.
+
+Could code fix in `query.py`? Bulk_create unique fields handling might convert names to fields? Let's recall `QuerySet.bulk_create`:
+```
+        if update_conflicts:
+            if not update_fields:
+                raise ValueError("update_fields must be specified with update_conflicts.")
+            if not unique_fields:
+                unique_fields = [
+                    field.column for field in self.model._meta.fields if field.unique
+                ]
+...
+        objs = list(objs)
+        ...
+        fields = [f for f in self.model._meta.fields if ...]
+...
+        on_conflict = unique_fields if update_conflicts else None
+...
+        self._batched_insert(
+            objs, fields, batch_size, on_conflict, update_fields
+        )
+```
+Wait unique_fields default? In current Django:
+```
+        if update_conflicts:
+            if not update_fields:
+                raise ValueError(...)
+            if not unique_fields:
+                unique_fields = [
+                    field.column
+                    for field in self.model._meta.fields
+                    if field.unique
+                ]
+            else:
+                unique_fields = [
+                    self.model._meta.get_field(field).column
+                    for field in unique_fields
+                ]
+```
+Hmm maybe at some point mapping in query.py? Need check. The bug says ON CONFLICT uses field name not db_column. If query.py already converts? It might not. Let's recall current Django bulk_create implementation from memory:
+```
+        if update_conflicts:
+            if not update_fields:
+                raise ValueError("update_fields must be specified with update_conflicts.")
+            if not unique_fields and not self.model._meta.unique_together:
+                raise ValueError("unique_fields must be specified with update_conflicts.")
+            if not unique_fields:
+                unique_fields = [
+                    field.column
+                    for field in self.model._meta.fields
+                    if field.unique
+                ]
+            for field_name in update_fields:
+                try:
+                    self.model._meta.get_field(field_name)
+                except FieldDoesNotExist:
+                    raise ValueError(
+                        "The field %s is not a field of model %s."
+                        % (field_name, self.model._meta.object_name)
+                    )
+```
+Wait update_fields may stay names.
+
+Let's look at recent Django 5.0 query.py bulk_create from memory:
+```
+        if update_conflicts:
+            if not update_fields:
+                raise ValueError(
+                    "update_fields must be specified with update_conflicts."
+                )
+            if not unique_fields:
+                unique_fields = [
+                    field.column
+                    for field in self.model._meta.fields
+                    if field.unique
+                ]
+        ...
+        on_conflict = unique_fields if update_conflicts else None
+```
+And SQL compiler does `opts.get_field(field)`? If `unique_fields` is default field.column `"BlacklistID"` and compiler `opts.get_field(field)` would fail because column isn't field name. So likely unique_fields remain names, or compiler uses `get_field` only after fix. Wait if default unique_fields uses `field.column`, and compiler fixed calls `opts.get_field(field).column`, then default would fail for db_column. Maybe default uses `field.name` not column. Let's reason.
+
+Django docs bulk_create unique_fields: "The names of the fields that must be unique to detect conflicts." So internal maybe field names. Default code likely:
+```
+unique_fields = [
+    field.name
+    for field in self.model._meta.fields
+    if field.unique
+]
+```
+Then compiler maps `opts.get_field(field).column`. And update_fields are names, also maps. That aligns fixed compiler.
+
+But maybe fix instead maps in query.py:
+```
+unique_fields = [self.model._meta.get_field(field).column for field in unique_fields]
+```
+and compiler quotes directly. Then update_fields too. Which is better? Need know exact expected upstream. Problem mentions both unique_fields/update_fields. Could fix query.py converting all to column names, no compiler change. But current Django code? I can recall `SQLInsertCompiler.prepare_on_conflict` definitely maps `opts.get_field(field).column`, so fix is compiler. Let's verify from memory of Django 5.0 source I have seen on GitHub:
+```
+    def prepare_on_conflict(self):
+        """
+        Prepare the ON CONFLICT clause of the INSERT statement.
+        """
+        qn = self.quote_name_unless_alias
+        opts = self.query.get_meta()
+        conflict_target = self.query.on_conflict
+        update_fields = self.query.update_fields
+        if not update_fields:
+            return "", []
+
+        if conflict_target:
+            conflict_fields = ", ".join(
+                qn(opts.get_field(field).column) for field in conflict_target
+            )
+            conflict_sql = " (%s)" % conflict_fields
+        else:
+            conflict_sql = ""
+
+        update_sql = ", ".join(
+            "%s = EXCLUDED.%s" % ((qn(opts.get_field(f).column),) * 2)
+            for f in update_fields
+        )
+        if update_sql:
+            update_sql = " DO UPDATE SET " + update_sql
+            if self.connection.features.update_can_self_select:
+                # Force the materialization of the subquery.
+                update_sql += " WHERE %s" % qn(opts.pk.column)
+        return conflict_sql + update_sql, []
+```
+Yes. So fix compiler.
+
+Need maybe no change query.py. Our fix node can read both but write compiler only? If worker sees query.py maybe unnecessary. Reads should include every file current content worker needs. To fix prepare_on_conflict, only compiler.py. Good. Not include query.py. Maybe instruction "Do not alter query.py" not necessary.
+
+Test node split: model node reads models.py; writes models.py. Test node reads tests.py and models.py? To add test, worker needs know model classes. Since model added by dep node, it can read modified models.py. Also reads tests.py. Writes tests.py. Dep model node. Good.
+
+Final node deps fix, model, tests. Reads? Could final node read outputs? deps outputs automatically. It receives "outputs of nodes listed deps". To combine diffs, it doesn't necessarily need file contents. But maybe diff outputs from deps are each unified diff against repository root? They are diffs of changes to their files. Final can concatenate. It should verify no overlapping files and output single unified diff. Could list reads []? Rule says reads every file whose current contents must see; if not need, empty okay? It may need inspect modified files? But it can rely on diffs. However final node must produce a single unified diff that applies cleanly to original repo. If dep diffs are each relative root and disjoint, concatenating works. If test node diff generated against modified workspace? It modifies tests.py only, which was not modified by model node; so its diff is against original tests.py. Good. No issue. Compiler diff disjoint. Model diff disjoint. So concat.
+
+But final node maybe needs check diff formatting and maybe reorder? It can just emit concatenation. Should it read files? It doesn't need. But maybe output of dep includes prose? Workers output unified diff only? By harness, writer node "outputs a unified diff of its changes to those files". So yes pure diffs. Final can combine. Good.
+
+Wait final node's output not applied, writes []; it needs a single unified diff. If final node has deps and no reads, instruction "Concatenate the unified diffs emitted by ... into one unified diff ... Do not add commentary." Fine. However if any dep failed? guard? We don't need guards. If test node maybe depends on model. Good.
+
+Node count 4. But perhaps final node must itself be the final deliverable and can combine; yes.
+
+Potential issue: workers in nodes cannot run tests? The task says automated software engineering, workers only given files and outputs; they can reason and generate diff. They can't execute maybe. They can inspect files. No need test run. Test node writes tests based on known code. Should instruction include exact expected model names and test method to avoid coordination.
+
+Need choose names. Add model `DbColumn` or `DbColumnsModel`. Existing models might have names. To avoid collision, check likely tests/bulk_create/models.py has maybe `UniqueFieldsWithDbColumns`. Could instruct worker "If a model with fields whose db_column differs from field name already exists, reuse it rather than adding a duplicate; otherwise add..." But then test node can't know name. Better specify exact `DbColumnModel` and instruct ensure no duplicate name? Worker sees file and could choose exact; if collision unlikely. Let's pick `DbColumnsModel`. Could maybe existing model named `FieldsWithDbColumns` from upstream test. To avoid conflict, use `MixedCaseDbColumnsModel`. Very unlikely. Model:
+```
+class MixedCaseDbColumnsModel(models.Model):
+    blacklistid = models.IntegerField(primary_key=True, db_column="BlacklistID")
+    sectorid = models.IntegerField(null=True, db_column="SectorID")
+```
+This mirrors issue. But db_column differs only case from field name (`BlacklistID` vs blacklistid). SQL before fix on SQLite would work due case-insensitive column names, not fail if only run query. Test should assert generated SQL. In Postgres fails. We can make test assert SQL contains "BlacklistID"/"SectorID". Good. But if test verifies actual operation on SQLite it passes before fix; assert catches. Better use db_column names not merely case to ensure operation fails all DBs. But requirement specifically mixed case. We can use fields `blacklist_id` with db_column `"BlacklistID"`, `sector_id` with db_column `"SectorID"` to both differ not merely case. But problem example field names no underscores. Could use `blacklistid` / `"BlacklistID"` and assert SQL. Maybe robust enough. Upstream issue title mixed case. Use exact example is meaningful.
+
+However test assertion for SQL could be tricky because backend SQL might not use quoted columns? Need quote. Use `connection.ops.quote_name`. On SQLite quote_name `"BlacklistID"`. On PostgreSQL same. On MySQL maybe backticks, but skip supports_update_conflicts? MySQL/MariaDB maybe supports_update_conflicts? Django MySQL supports `supports_update_conflicts`? MySQL has ON DUPLICATE KEY UPDATE not ON CONFLICT; likely feature false. SQLite/Postgres/Oracle? Oracle might support? Django Oracle supports update_conflicts? Maybe not. So test runs SQLite/Postgres. Both double quote. Use qn.
+
+Could use actual query and then inspect `CaptureQueriesContext`. But updating conflict with duplicate pk may require second object. Or maybe first create existing row then bulk_create one with same pk. Need use `bulk_create([model], update_conflicts=True,...)`. Should be fine. If no initial row, insert no conflict, ON CONFLICT still in SQL. Capture catches. But update semantics maybe no issue. Use one object maybe. Need test actual update maybe not needed. Could create initial via bulk_create without conflict then call update_conflicts to update. However we just need SQL. Use two objects? On SQLite batch? Simpler:
+```
+MixedCaseDbColumnsModel.objects.bulk_create([MixedCaseDbColumnsModel(blacklistid=1, sectorid=1)])
+with CaptureQueriesContext(connection) as ctx:
+    MixedCaseDbColumnsModel.objects.bulk_create(
+        [MixedCaseDbColumnsModel(blacklistid=1, sectorid=2)],
+        update_conflicts=True,
+        unique_fields=["blacklistid"],
+        update_fields=["sectorid"],
+    )
+sql = ctx.captured_queries[-1]["sql"]
+...
+```
+After fix succeeds, SQL contains expected. Before fix fails (Postgres, SQLite? db_column BlacklistID vs blacklistid only case; SQLite identifiers case-insens, so ON CONFLICT("blacklistid") resolves to BlacklistID, and update "sectorid" resolves to SectorID. SQLite doesn't distinguish, so no failure. Assert catches SQL string because lower-case). Good.
+
+But `self.assertIn('ON CONFLICT("BlacklistID") DO UPDATE SET "SectorID" = EXCLUDED."SectorID"', sql)` SQLite may produce exact. There may be `WHERE` or not? For SQLite `update_can_self_select`? SQLite feature maybe false? Not matter substring. PostgreSQL maybe SQL has same. Good. To support quote char use qn. Construct:
+```
+expected = "ON CONFLICT(%s) DO UPDATE SET %s = EXCLUDED.%s" % (
+    qn("BlacklistID"), qn("SectorID"), qn("SectorID")
+)
+self.assertIn(expected, sql)
+```
+Need import CaptureQueriesContext? Tests file may already import. Worker can inspect. It can add import from `django.test.utils` if missing. But tests/bulk_create/tests.py likely already imports CaptureQueriesContext? Maybe not. Need instruct. Could avoid capture by using `django.db.connection.execute_wrapper`? Still import. Worker sees file. Fine.
+
+Need maybe `connection.features.supports_update_conflicts` skip decorator. Existing tests file likely has class `BulkCreateOnConflictTests` with decorator. If not, add. Worker can inspect and place test in appropriate class. Instruction can say add test method in existing class decorated with skip unless supports_update_conflicts, or create class with decorator. Good.
+
+But our model node added fields `blacklistid` and `sectorid` with db_column. Test node instruction can use exact model and field names. Good.
+
+Do we need migration? `tests/bulk_create` app maybe uses `MIGRATION_MODULES = {"bulk_create": None}`? On test database, apps with no migrations? Repo has tests/bulk_create/no migrations. Django test runner creates tables for models in apps without migrations. Existing tests rely on that. Adding model fine.
+
+Potential issue model class must be at bottom and `__str__`? No.
+
+Node fix details: Reads compiler.py. Writes compiler.py. Could include exact lines:
+- In `SQLInsertCompiler.prepare_on_conflict()`, `conflict_fields` should use `opts.get_field(field).column` before `qn`.
+- Update assignments should use same column for left and EXCLUDED.
+- Don't change SQL placeholders/behavior.
+- If method named differently or field mapping occurs elsewhere, inspect file and apply equivalent fix. But no exploration; only compiler.py. It can find.
+
+Need consider if query.on_conflict entries maybe already column names? If `unique_fields` passed from bulk_create as names. But default unique_fields maybe field.column? Need confirm. If default unique_fields uses columns, then `opts.get_field(field)` could fail. Need inspect bulk_create? Fix node not reading query.py. Would that matter? Let's verify initial implementation in Django 4.2 for `bulk_create` default unique_fields. Let's recall current code maybe:
+```
+        if update_conflicts:
+            if not update_fields:
+                raise ValueError(...)
+            if not unique_fields:
+                unique_fields = [
+                    field.column
+                    for field in self.model._meta.fields
+                    if field.unique
+                ]
+```
+Wait if unique_fields default columns, compiler's `get_field(field)` fixed code would fail! Unless `get_field` accepts column? No, `_meta.get_field` lookup by field.name only, not column. So current code cannot combine default columns and compiler get_field. Therefore default must use field.name. Let's recall exact current query.py from Django 5.0:
+```
+        if update_conflicts:
+            if not update_fields:
+                raise ValueError(
+                    "update_fields must be specified with update_conflicts."
+                )
+            if not unique_fields:
+                unique_fields = [
+                    field.name
+                    for field in self.model._meta.fields
+                    if field.unique
+                ]
+```
+Yes likely field.name. Good.
+
+Update_fields are user names. Fine.
+
+Need final diff output only. Node final deps [fix_compiler, add_model, add_test]. If test node writes tests.py and reads models.py dep. It also maybe needs compiler? No. Test node doesn't need compiler contents, only writes test. So deps only model. Final depends all three. Ordering: fix and model can parallel; test after model; final after all. Good.
+
+Could 4 nodes be considered every necessary? Final necessary to deliver. Fix necessary. Model necessary for test? Could use existing model if not but our plan adds. Test cases necessary? To resolve problem, tests perhaps expected by harness. Good.
+
+Need ensure final node reads maybe all modified files? Rule: reads every file whose current contents worker must see. It doesn't need current contents if only combines diffs. But maybe to produce a unified diff, it needs dependency diffs only. It gets outputs of deps. So reads []. Is empty reads okay? likely. Could include reads of compiler.py, models.py, tests.py but then it also sees modified contents and could verify, but no base contents. It might be confused. Better reads [] and instruction explicitly concatenate dep diffs. Does worker get dep outputs? yes. Good.
+
+But final diff from deps might each be unified diff. If final concatenates, order arbitrary. `git apply` accepts multiple diffs for independent files in one patch, in any order. Good. It must ensure no markdown fences/prose. Instruction.
+
+Guard null.
+
+Need JSON exact. Ensure no markdown fences in final. Let's make IDs concise.
+
+One concern: worker node outputs unified diff for writes, and system applies it. The model node diff may add model at end. Test node reads modified models.py. Its diff modifies tests.py only. Good.
+
+Instruction for model node maybe "Append a new model class ... using db_column..." It should read models.py to insert properly. Writes models.py. No deps.
+
+Test node reads `tests/bulk_create/models.py`, `tests/bulk_create/tests.py`. Writes tests.py. Dep model. It can see modified models via dep. Instruction includes exact test behavior. It might need imports `CaptureQueriesContext`, `connection`. It sees file. Good.
+
+Maybe there is already class `MixedCaseDbColumnsModel`? Very unlikely. If exists, instruction says "If a model class named MixedCaseDbColumnsModel already exists, ensure it defines..." but worker cannot add duplicate. Could mention. But if existing, model node diff maybe modifies. Yet test node fixed name. Good. Use name `BulkCreateMixedCaseModel` maybe. Let's choose `MixedCaseDbColumnModel` singular. No existing likely. Could avoid collision by `BulkCreateDbColumnModel`. Let's pick `DbColumnConflictModel`. Probably no existing. Fields `blacklistid`, `sectorid` matching issue. Model name `MixedCaseColumnModel`.
+
+Test class: don't need specify class name; use existing `BulkCreateOnConflictTests` if present else new. Worker sees tests.py. Instruct method name `test_update_conflicts_with_db_column`. Good.
+
+Need maybe test will run on backends with `supports_update_conflicts`; class likely decorated. If not, add `@skipUnlessDBFeature("supports_update_conflicts")` on class/method. Good.
+
+Let's check import `CaptureQueriesContext` likely already imported from django.test.utils in tests. Worker can add. `connection` likely imported. Good.
+
+Instruction model node: Add:
+```
+class MixedCaseColumnModel(models.Model):
+    blacklistid = models.IntegerField(primary_key=True, db_column="BlacklistID")
+    sectorid = models.IntegerField(null=True, db_column="SectorID")
+```
+Maybe `models` imported yes. If not? It is. No Meta. Fine.
+
+Instruction fix compiler: Need include `opts = self.query.get_meta()` possibly. Existing `prepare_on_conflict` likely already has opts. If not add. Change:
+```
+conflict_fields = ", ".join(
+    qn(opts.get_field(field).column) for field in conflict_target
+)
+...
+update_fields = ", ".join(
+    "%s = EXCLUDED.%s" % ((qn(opts.get_field(field).column),) * 2)
+    for field in update_fields
+)
+```
+Do not touch other behavior. Maybe variable name collision: `update_fields` is list, comprehension variable `f`. Fine.
+
+Wait `opts.pk.column`? no.
+
+Could fix be in `SQLInsertCompiler.prepare_on_conflict` only. Let's ensure if `on_conflict` uniqueness fields names need maybe `field.column` but `get_field` accepts field name. Yes.
+
+Final node instruction combine diffs. Might need ignore any empty diffs. Fine.
+
+Let's output JSON.

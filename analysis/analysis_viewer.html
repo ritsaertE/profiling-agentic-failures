@@ -175,9 +175,10 @@
 <div class="filters hidden" id="filters">
   <label>Task <select id="fTask"></select></label>
   <span><span class="lbl">Topology</span> <span class="chips" id="fTopo"></span></span>
+  <label title="Only the SWE-bench Verified Mini run: runs whose plan label (planner_label) is exactly “diff-mini”. The task list then shows only the Mini tasks."><input type="checkbox" id="fMini"> mini run only</label>
   <label><input type="checkbox" id="fMock"> include mock runs</label>
-  <label title="Only tasks where at least one sequential run is “Fixed” (all target tests pass, no other tests broken). All runs of those tasks stay visible. Counts only runs left by the mock and “diff” label filters."><input type="checkbox" id="fSeq"> sequential passed</label>
-  <label title="Only tasks that were run at least once with each of sequential, parallel and over-parallel, graded or not. Counts only runs left by the mock and “diff” label filters."><input type="checkbox" id="fAll3"> all three topologies run</label>
+  <label title="Only tasks where at least one sequential run is “Fixed” (all target tests pass, no other tests broken). All runs of those tasks stay visible. Counts only runs left by the mini, mock and “diff” label filters."><input type="checkbox" id="fSeq"> sequential passed</label>
+  <label title="Only tasks that were run at least once with each of sequential, parallel and over-parallel, graded or not. Counts only runs left by the mini, mock and “diff” label filters."><input type="checkbox" id="fAll3"> all three topologies run</label>
   <button id="fDiff"></button>
   <span class="muted" id="fCount"></span>
 </div>
@@ -414,7 +415,7 @@ $("main").addEventListener("scroll", () => { if (Date.now() - (S.popAt || 0) > 3
 const S = {
   dir: null, root: null, files: {}, lastChange: null,
   tab: "overview",
-  f: { task: "all", topos: new Set(), mock: false, diffOnly: false, seqPassed: false, allTopos: false },
+  f: { task: "all", topos: new Set(), mini: false, mock: false, diffOnly: false, seqPassed: false, allTopos: false },
   runSort: { col: null, desc: false },
   open: new Set(),        // expanded run ids (Runs tab)
   openNodes: new Set(),   // expanded "run¦node" ids
@@ -467,8 +468,11 @@ function derive() {
 }
 // the plan label (planner_label), e.g. diff, diff2, diffrerun; not the "diff" tag, which is the write format
 const hasDiffLabel = x => x.label.toLowerCase().includes("diff");
+// the SWE-bench Verified Mini run (mini.ps1) has its own plan label
+const MINI_LABEL = "diff-mini";
+const isMini = x => x.label === MINI_LABEL;
 function filtered(runs) {
-  const pool = runs.filter(x => (S.f.mock || !x.mock) && (!S.f.diffOnly || hasDiffLabel(x)));
+  const pool = runs.filter(x => (!S.f.mini || isMini(x)) && (S.f.mock || !x.mock) && (!S.f.diffOnly || hasDiffLabel(x)));
   // these two select whole tasks, judged on the pool and not on the topology chips:
   // otherwise choosing one topology would leave no task with all three
   const seqPassed = new Set(pool.filter(x => x.topo === "sequential" && x.outcome === "resolved").map(x => x.task));
@@ -525,7 +529,7 @@ function renderTabs() {
       onclick: () => { S.tab = id; hidePop(); render(); $("main").scrollTop = 0; } }, label));
 }
 function renderFilters(runs) {
-  const tasks = [...new Set(runs.map(r => r.task))].sort();
+  const tasks = [...new Set(runs.filter(r => !S.f.mini || isMini(r)).map(r => r.task))].sort();
   if (S.f.task !== "all" && !tasks.includes(S.f.task)) S.f.task = "all";
   const sel = $("fTask"); sel.innerHTML = "";
   sel.append(el("option", { value: "all" }, `All tasks (${tasks.length})`));
@@ -538,14 +542,16 @@ function renderFilters(runs) {
   for (const t of topos)
     box.append(el("span", { class: "chip" + (S.f.topos.has(t) ? " on" : ""), title: TOPO[t]?.[1],
       onclick: () => { S.f.topos.has(t) ? S.f.topos.delete(t) : S.f.topos.add(t); render(); } }, topoLabel(t)));
-  $("fMock").checked = S.f.mock; $("fSeq").checked = S.f.seqPassed; $("fAll3").checked = S.f.allTopos;
+  $("fMini").checked = S.f.mini; $("fMock").checked = S.f.mock; $("fSeq").checked = S.f.seqPassed; $("fAll3").checked = S.f.allTopos;
   const others = runs.filter(r => (S.f.mock || !r.mock) && !hasDiffLabel(r));
   const b = $("fDiff");
+  b.classList.toggle("hidden", S.f.mini); // every mini run has a “diff” label, so the button would do nothing
   b.textContent = S.f.diffOnly ? `Show runs without “diff” label (${others.length})` : `Remove runs without “diff” label (${others.length})`;
   b.title = "Looks at the plan label (planner_label). Only hides the runs in this viewer; no files are deleted. "
     + `Labels without “diff”: ${[...new Set(others.map(r => r.label || "(none)"))].sort().join(", ") || "none"}.`;
 }
 $("fTask").onchange = e => { S.f.task = e.target.value; render(); };
+$("fMini").onchange = e => { S.f.mini = e.target.checked; render(); };
 $("fMock").onchange = e => { S.f.mock = e.target.checked; render(); };
 $("fSeq").onchange = e => { S.f.seqPassed = e.target.checked; render(); };
 $("fAll3").onchange = e => { S.f.allTopos = e.target.checked; render(); };
@@ -1294,15 +1300,82 @@ function plannedWrites(n) {
   if (/declared writes/.test(n.error || "")) return { files: null, how: "failed-writer" };
   return { files: null, how: "unknown" };
 }
+/* Edits not planned. Two kinds of file: planned for another subtask of the same
+   run ("other"), or planned for no subtask at all ("nobody"). Workers' edits
+   outside their plan are dropped; the final subtask's are in its patch. */
+const EMIT = new Map();   // run → files changed by the final subtask's patch.diff, null = no such file
+const EMIT_BUSY = new Set();
+function patchFiles(text) {
+  const out = new Set();
+  for (const m of pyText(text).matchAll(/^--- (\S+).*\n\+\+\+ (\S+)/gm)) {
+    const f = m[2] === "/dev/null" ? m[1].replace(/^a\//, "") : m[2].replace(/^b\//, "");
+    if (f !== "/dev/null") out.add(f);
+  }
+  return [...out].sort();
+}
+const emittedFiles = r => "emitted_files" in r.r ? list(r.r.emitted_files) : EMIT.get(r.run) ?? null;
+/* read the final subtasks' patches of these runs once, then draw again */
+async function loadEmitted(runs) {
+  const todo = runs.filter(r => !("emitted_files" in r.r) && !EMIT.has(r.run) && !EMIT_BUSY.has(r.run));
+  if (!S.root || !todo.length) return;
+  const root = S.root;
+  for (const r of todo) EMIT_BUSY.add(r.run);
+  const got = await Promise.all(todo.map(async r => { const t = await textAt(`runs/${r.run}/patch.diff`); return [r.run, t == null ? null : patchFiles(t)]; }));
+  for (const r of todo) EMIT_BUSY.delete(r.run);
+  if (S.root !== root) return;   // another folder was opened meanwhile
+  for (const [run, files] of got) EMIT.set(run, files);
+  if (S.tab === "plan") render();
+}
+function plannedFor(r) {
+  const by = new Map();
+  for (const n of r.nodes) if (!isTrue(n.is_final))
+    for (const p of plannedWrites(n).files || []) { if (!by.has(p)) by.set(p, []); by.get(p).push(n.node); }
+  for (const p of list(r.r.planned_files)) if (!by.has(p)) by.set(p, []);
+  return by;
+}
+/* one entry per subtask and file; final = edit in the final subtask's patch */
+function unplannedEdits(r) {
+  const by = plannedFor(r), out = [];
+  const add = (n, path, final) => out.push({ node: n.node, path, final, kind: by.has(path) ? "other" : "nobody", owners: by.get(path) || [] });
+  for (const n of r.nodes) {
+    if (isTrue(n.is_final)) { for (const p of emittedFiles(r) || []) if (!by.has(p)) add(n, p, true); continue; }
+    const own = plannedWrites(n).files || [];
+    const att = "undeclared_writes" in n ? list(n.undeclared_writes)
+      : "attempted_writes" in n ? list(n.attempted_writes).filter(x => !own.includes(x)) : [];
+    for (const p of att) add(n, p, false);
+  }
+  return out;
+}
+function unplannedPills(xs, emitted) {
+  const k = f => xs.filter(f).length;
+  const nobody = k(x => !x.final && x.kind === "nobody"), other = k(x => !x.final && x.kind === "other"), fin = k(x => x.final);
+  const out = [nobody && pill(`${nobody} in no plan`, "bad", "A worker edited a file that no subtask was planned to edit. Dropped."),
+    other && pill(`${other} another subtask's file`, "warn", "A worker edited a file that the plan gives to another subtask. Dropped."),
+    fin && pill(`${fin} in final patch`, "bad", "The final subtask's patch changes a file that no subtask was planned to edit.")].filter(Boolean);
+  return el("div", { class: "badges" }, out.length ? out : el("span", { class: "muted" }, "none"),
+    emitted ? null : el("span", { class: "muted", title: "patch.diff was not read, so the final subtask's patch is not included." }, "(final patch not read)"));
+}
+function unplannedSummary(rs, extra, G) {
+  const files = new Map();
+  for (const r of rs) for (const x of extra.get(r.run)) if (x.kind === "nobody") {
+    if (!files.has(x.path)) files.set(x.path, { worker: new Set(), final: new Set() });
+    files.get(x.path)[x.final ? "final" : "worker"].add(r.run);
+  }
+  if (!files.size) return "none";
+  return [...files].sort(([a], [b]) => a.localeCompare(b)).map(([p, f]) => el("div", {}, p, " ",
+    G ? pill(G.has(p) ? "needed" : "not needed", G.has(p) ? "warn" : "neutral", G.has(p) ? "The reference fix changes this file, so the plan missed it." : "The reference fix does not change this file.") : null,
+    el("span", { class: "muted" }, " " + [f.worker.size && `workers: ${f.worker.size} of ${rs.length} runs`, f.final.size && `final patch: ${f.final.size} of ${rs.length} runs`].filter(Boolean).join(" · "))));
+}
 function viewPlan(c, runs) {
+  loadEmitted(runs);
   const N = S.files["nodes.csv"]?.data.header || [], R = S.files["runs.csv"]?.data.header || [];
   const has = k => N.includes(k) || R.includes(k);
   c.append(el("p", { class: "note" },
-    "What the planner said each subtask would edit, compared with what it actually edited. Workers can only write files that the plan lists for them; edits to other files are dropped by the executor, so “actually edited” can never contain more files than planned. Dropped edits are listed under “Tried outside plan”."));
+    "What the planner said each subtask would edit, compared with what it actually edited, in both directions: planned edits that were not made, and edits that were not planned. The executor drops a worker's edits to files outside its own plan, so they never reach the workspace patch. The final subtask has no planned files; its patch counts as “not planned” where it changes a file that no subtask was planned to edit."));
   const missing = [
     !has("planned_writes") && "which files each subtask was planned to edit (now reconstructed only for subtasks that succeeded: edited + planned-but-not-edited)",
     !has("planned_reads") && "which files each subtask was planned to read",
-    !has("attempted_writes") && "files a subtask tried to edit outside its plan (recorded by execute_graph and exported by run_task.py since 2026-11-30; re-run run_task.py --collect-only)",
+    !has("attempted_writes") && !has("undeclared_writes") && "files a subtask tried to edit outside its plan (recorded by execute_graph and exported by run_task.py since 2026-11-30; re-run run_task.py --collect-only)",
     !has("gold_files") && "which files the reference fix (gold patch) changes, to compare the plan with what actually needed to change",
     !has("changed_files") && "which files the workspace patch and the final subtask's patch actually changed",
   ].filter(Boolean);
@@ -1314,6 +1387,20 @@ function viewPlan(c, runs) {
       el("span", { class: "mono" }, "planned_reads, planned_writes, attempted_writes"), " in nodes.csv and ",
       el("span", { class: "mono" }, "planned_files, gold_files, changed_files, emitted_files"), " in runs.csv.")));
 
+  const extra = new Map(runs.map(r => [r.run, unplannedEdits(r)]));
+  const noEmit = runs.filter(r => emittedFiles(r) == null).length;
+  if (runs.length) {
+    const nRuns = f => runs.filter(r => extra.get(r.run).some(f)).length;
+    c.append(el("div", { class: "tiles" },
+      [[x => !x.final && x.kind === "nobody", "a worker edited a file that no subtask was planned to edit"],
+       [x => !x.final && x.kind === "other", "a worker edited a file planned for another subtask"],
+       [x => x.final, "the final patch changes a file that no subtask was planned to edit"]].map(([f, k], i) =>
+        el("div", { class: "tile" }, el("div", { class: "v" }, i === 2 && noEmit === runs.length ? "–" : `${nRuns(f)} / ${runs.length}`), el("div", { class: "k" }, "runs where " + k)))));
+    if (noEmit) c.append(el("p", { class: "note" }, S.root && runs.some(r => EMIT_BUSY.has(r.run)) ? "Reading the final subtasks' patches…"
+      : S.root ? `${noEmit} run(s) have no patch.diff, so their final patch is not included.`
+      : "The final subtasks' patches are not included: open the repository folder instead of only the CSV files or analysis/."));
+  }
+
   for (const [task, rs] of group(runs, r => r.task)) {
     c.append(el("h2", {}, shortTask(task)));
     const R0 = rs[0].r;
@@ -1323,20 +1410,21 @@ function viewPlan(c, runs) {
         el("dt", {}, "Planner planned to edit"), el("dd", { class: "files" }, [...P].join("  ") || "–"),
         el("dt", {}, "Reference fix edits"), el("dd", { class: "files" }, [...G].join("  ") || "–"),
         el("dt", {}, "Needed, not planned"), el("dd", { class: "files" }, [...G].filter(x => !P.has(x)).join("  ") || "none"),
-        el("dt", {}, "Planned, not needed"), el("dd", { class: "files" }, [...P].filter(x => !G.has(x)).join("  ") || "none"))));
+        el("dt", {}, "Planned, not needed"), el("dd", { class: "files" }, [...P].filter(x => !G.has(x)).join("  ") || "none"),
+        el("dt", {}, "Edited, not planned", info("Edited, not planned", "Files that no subtask was planned to edit, but that a worker or the final subtask edited anyway. Workers' edits were dropped; the final subtask's are in its patch only. Counted in runs of this task. Edits to files planned for another subtask are listed per run below.")),
+        el("dd", { class: "files" }, unplannedSummary(rs, extra, "gold_files" in R0 ? G : null)))));
     }
     const t = el("table");
-    const extraAttempt = N.includes("attempted_writes");
     t.append(el("thead", {}, el("tr", {}, el("th", {}), el("th", {}, "Topology"), el("th", {}, "Result"),
       el("th", { class: "num" }, "Planned edits made", info("Planned edits made", "Files edited / files planned, summed over the subtasks whose plan is known.")),
-      el("th", {}, "Mismatches", info("Mismatches", "Planned edits that were not made (including subtasks that were planned to edit files but failed), edits that were overwritten by another subtask, and (when recorded) edits attempted outside the plan.")))));
+      el("th", {}, "Edits not planned", info("Edits not planned", "Counted per subtask and file. “In no plan”: no subtask was planned to edit the file. “Another subtask's file”: the plan gives the file to a different subtask. Both are workers' edits and were dropped. “Final patch”: files changed by the final subtask's patch that no subtask was planned to edit.")),
+      el("th", {}, "Mismatches", info("Mismatches", "Planned edits that were not made (including subtasks that were planned to edit files but failed), edits that were overwritten by another subtask, and (when recorded) workers' edits outside their plan. Files in the final patch are not counted here.")))));
     const tb = el("tbody");
     for (const r of rs) {
       const rows = r.nodes.map(n => {
         const p = plannedWrites(n), done = list(n.files_written);
-        const att = "undeclared_writes" in n ? list(n.undeclared_writes)
-          : extraAttempt ? list(n.attempted_writes).filter(x => !(p.files || []).includes(x)) : [];
-        return { n, p, done, notDone: p.files ? p.files.filter(x => !done.includes(x)) : [], att,
+        const unpl = extra.get(r.run).filter(x => x.node === n.node), att = unpl.filter(x => !x.final);
+        return { n, p, done, notDone: p.files ? p.files.filter(x => !done.includes(x)) : [], att, unpl,
                  lost: list(n.overwritten_by) };
       });
       const known = rows.filter(x => x.p.files);
@@ -1350,12 +1438,13 @@ function viewPlan(c, runs) {
         el("td", {}, topoLabel(r.topo), r.tag ? el("span", { class: "muted" }, " " + r.tag) : null),
         el("td", {}, resultPill(r.outcome)),
         el("td", { class: "num" }, `${made} / ${planned}`, unknown ? el("span", { class: "muted", title: "Subtasks that failed: which files they were planned to edit is not recorded in the CSV, so they are not counted here." }, ` + ${unknown} failed subtask${unknown > 1 ? "s" : ""}`) : null),
+        el("td", {}, unplannedPills(extra.get(r.run), emittedFiles(r))),
         el("td", {}, mism ? pill(`${mism}`, "warn") : el("span", { class: "muted" }, "none"))));
       if (open) {
         const it = el("table");
         it.append(el("thead", {}, el("tr", {}, el("th", {}, "Subtask"), el("th", {}, "Status"),
           el("th", {}, "Planned to edit"), el("th", {}, "Actually edited"), el("th", {}, "Planned, not edited"),
-          extraAttempt ? el("th", {}, "Tried outside plan") : null, el("th", {}, "Edit overwritten by"),
+          el("th", {}, "Edited, not planned"), el("th", {}, "Edit overwritten by"),
           el("th", {}, "Read problems", info("Read problems", "Problems with what the subtask saw when it started: too early, old versions, inputs that were never written, unplanned data flow.")))));
         const ib = el("tbody");
         const fl = (xs, cls) => xs && xs.length ? el("div", { class: "files" + (cls ? " " + cls : "") }, xs.map(x => el("div", {}, x))) : el("span", { class: "muted" }, "–");
@@ -1368,13 +1457,17 @@ function viewPlan(c, runs) {
             el("td", { class: "mono" }, x.n.node),
             el("td", {}, pill(x.n.status === "failure" ? "failed" : x.n.status, x.n.status === "failure" ? "bad" : "good")),
             el("td", {}, plannedCell), el("td", {}, fl(x.done)),
-            el("td", {}, x.notDone.length ? el("span", { class: "pill warn" }, x.notDone.join(" ")) : fl([])),
-            extraAttempt ? el("td", {}, x.att.length ? el("span", { class: "pill warn" }, x.att.join(" ")) : fl([])) : null,
+            el("td", {}, x.notDone.length ? x.notDone.map(p => el("div", {}, pill(p, "warn"))) : fl([])),
+            el("td", {}, x.unpl.length ? el("div", { class: "files" }, x.unpl.map(u => el("div", { style: "margin-bottom:4px" }, u.path, el("br"),
+              u.kind === "nobody" ? pill("in no plan", "bad", "No subtask was planned to edit this file.") : pill("planned for " + (u.owners.join(", ") || "another subtask"), "warn", "The plan gives this file to another subtask."),
+              list(r.r.gold_files).includes(u.path) ? [" ", pill("needed", "warn", "The reference fix changes this file.")] : null,
+              el("span", { class: "muted" }, u.final ? " in the final patch" : " dropped"))))
+              : isTrue(x.n.is_final) && !emittedFiles(r) ? el("span", { class: "muted" }, "patch not read") : fl([])),
             el("td", {}, fl(x.lost.map(s => s.replace("->", " → ")))),
             el("td", {}, issueBadges(x.n.issues.filter(i => ["premature_read", "stale_read", "upstream_not_written", "undeclared_read", "read_not_found"].includes(i.issue.key))))));
         }
         it.append(ib);
-        tb.append(el("tr", { class: "detail" }, el("td", { colspan: 5 }, el("div", { class: "card tablewrap" }, it))));
+        tb.append(el("tr", { class: "detail" }, el("td", { colspan: 6 }, el("div", { class: "card tablewrap" }, it))));
       }
     }
     t.append(tb);
@@ -1868,6 +1961,7 @@ async function readDir(force) {
     return;
   }
   if (changed.length) {
+    EMIT.clear();   // runs may have been redone; the final patches are read again
     S.lastChange = new Date().toLocaleTimeString();
     const st = $("main").scrollTop;
     render();
@@ -1882,6 +1976,7 @@ async function useDir(handle) {
   let sub = null;
   try { sub = await handle.getDirectoryHandle("analysis"); } catch {}
   S.root = sub ? handle : null; S.dir = sub || handle; S.files = {};
+  EMIT.clear(); EMIT_BUSY.clear();
   await saveHandle(handle);
   $("btnReconnect").classList.add("hidden");
   $("btnOpen").classList.add("primary");
@@ -1897,7 +1992,7 @@ $("btnOpen").onclick = async () => {
 };
 $("btnFiles").onclick = () => $("fileInput").click();
 $("fileInput").onchange = async e => {
-  S.dir = null; S.root = null; S.files = {};
+  S.dir = null; S.root = null; S.files = {}; EMIT.clear(); EMIT_BUSY.clear();
   for (const f of e.target.files) S.files[f.name] = { data: parseCSV(await f.text()), stamp: "" };
   S.lastChange = new Date().toLocaleTimeString();
   render(); setStatus(`${e.target.files.length} file(s), no auto-refresh – re-open after an update`, false);
