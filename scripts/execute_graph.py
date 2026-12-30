@@ -59,8 +59,10 @@ OPENAI_COMPAT_MODELS = {
     "opencode": ("https://opencode.ai/zen/v1", "OPENCODE_API_KEY",
                  "deepseek-v4.1-flash"),
 }
+# USD per 1M input / output / cached input tokens. opencode: discounted Zen
+# price paid for the Mini run (60% off 0.30 / 1.20 / 0.006), 2026-12-22
 RATES = {"opus": (5.0, 25.0, 0.5), "haiku": (1.0, 5.0, 0.1),
-         "opencode": (0.30, 1.20, 0.006)}
+         "opencode": (0.12, 0.48, 0.0024)}
 MAX_TOKENS = 128000
 
 # Edit from original code: writer nodes output a diff instead of

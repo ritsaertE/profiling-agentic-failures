@@ -519,13 +519,27 @@ def deliverable(prefix: str, d: dict, run: str, task_f2p: list,
     return row
 
 
+def token_cost(rates, agent, rec: dict, cache_key: str, saved):
+    """Cost from the saved token counts at the current RATES, so that runs
+    made before a price change are comparable with later ones. The cost in
+    trace.json / meta.json keeps the price that was set at the time."""
+    if agent not in rates:
+        return saved
+    inp, out, cache = rates[agent]
+    return round(((rec.get("input_tokens") or 0) * inp
+                  + (rec.get("output_tokens") or 0) * out
+                  + (rec.get(cache_key) or 0) * cache) / 1e6, 5)
+
+
 def collect():
     sys.path.insert(0, str(SCRIPTS))
     import task_env
     try:
-        from execute_graph import MAX_TOKENS
-    except Exception:
-        MAX_TOKENS = 128000
+        from execute_graph import MAX_TOKENS, RATES
+    except Exception as e:
+        MAX_TOKENS, RATES = 128000, {}
+        print(f"warning: no RATES ({e!r}); costs are the saved ones, "
+              "at the prices set when each run was made")
     grades = {r["run"]: r for r in (rjson(RUNS / "grades.json") or [])}
     run_rows, node_rows, test_rows = [], [], []
     gold_cache, mech_by_run = {}, {}
@@ -594,7 +608,9 @@ def collect():
                 "input_tokens": rec.get("input_tokens"),
                 "cache_read_tokens": rec.get("cache_read_tokens"),
                 "output_tokens": rec.get("output_tokens"),
-                "cost_usd": rec.get("cost_usd"),
+                "cost_usd": token_cost(RATES, trace.get("agent"), rec,
+                                       "cache_read_tokens",
+                                       rec.get("cost_usd")),
                 "status": rec.get("status"), "error": rec.get("error") or "",
                 "files_written": " ".join(rec.get("files_written", [])),
                 # recorded start/end (newer traces); the viewer reconstructs
@@ -625,7 +641,9 @@ def collect():
             "plan_input_tokens": plan.get("input_tokens"),
             "plan_cache_read": plan.get("cache_read"),
             "plan_output_tokens": plan.get("output_tokens"),
-            "plan_cost_usd": plan.get("cost_usd"),
+            "plan_cost_usd": (token_cost(RATES, plan.get("agent"), plan,
+                                         "cache_read", plan.get("cost_usd"))
+                              if plan else None),
             "plan_finish_reason": plan.get("finish_reason"),
             "setup_s": pipe.get("setup_s"),
             "gold_check_s": pipe.get("gold_check_s", pipe.get("env_s")),
@@ -638,7 +656,9 @@ def collect():
                                    for r in nrecs),
             "exec_output_tokens": sum(r.get("output_tokens", 0)
                                       for r in nrecs),
-            "exec_cost_usd": trace.get("total_cost_usd"),
+            "exec_cost_usd": round(sum(
+                token_cost(RATES, trace.get("agent"), r, "cache_read_tokens",
+                           r.get("cost_usd")) or 0 for r in nrecs), 4),
             "grade_s": pipe.get("grade_s"),
             "nodes_failed": " | ".join(
                 f"{r['node']}: {r.get('error')}" for r in nrecs
